@@ -1,0 +1,175 @@
+/* TalkType design tokens — Option A: Tactile Studio (docs/plan-ui.md) */
+
+:root {
+  /* Color — Light (Chalk & Graphite) */
+  --color-bg-canvas: #F4F3EF;
+  --color-bg-surface: #FFFFFF;
+  --color-bg-recessed: #EAE8E1;
+  --color-bg-tint-warning: #FEF3C7;
+  --color-bg-tint-error: #FEE2E2;
+
+  --color-border-subtle: #D6D3C9;
+  --color-border-control: #78746C;
+
+  --color-ink-primary: #171715;
+  --color-ink-secondary: #52504A;
+  --color-ink-tentative: #5C5952;
+  --color-ink-on-accent: #FFFFFF;
+
+  --color-accent-record: #B82B14;
+  --color-accent-command: #0F5EC7;
+  --color-accent-translate: #0B6E66;
+
+  --color-status-warning: #92400E;
+  --color-status-error: #B91C1C;
+  --color-status-success: #157347;
+
+  /* Font */
+  --font-family-latin: "IBM Plex Sans";
+  --font-family-mono: "IBM Plex Mono";
+  --font-family-bengali: "Noto Sans Bengali";
+  --font-family-chinese-simplified: "Noto Sans SC";
+  --font-family-chinese-traditional: "Noto Sans TC";
+  --font-family-cantonese: "Noto Sans HK";
+
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+
+  --font-letter-spacing-wordmark: -0.02em;
+
+  /* Type scale */
+  --type-badge-mono-size: 11px;
+  --type-badge-mono-line-height: 14px;
+  --type-badge-mono-weight: 600;
+
+  --type-caption-size: 12px;
+  --type-caption-line-height: 16px;
+  --type-caption-weight: 400;
+  --type-caption-weight-emphasis: 500;
+
+  --type-preview-compact-size: 14px;
+
+  --type-preview-size: 15px;
+  --type-preview-line-height: 22px;
+  --type-preview-line-height-bengali: 24px;
+  --type-preview-weight: 400;
+  --type-preview-weight-emphasis: 500;
+
+  --type-preview-large-size: 18px;
+  --type-preview-large-line-height-bengali: 28px;
+
+  --type-body-size: 15px;
+  --type-body-line-height: 22px;
+  --type-body-weight: 400;
+  --type-body-weight-strong: 600;
+
+  --type-section-header-size: 18px;
+  --type-section-header-line-height: 24px;
+  --type-section-header-weight: 600;
+
+  --type-onboarding-title-size: 24px;
+  --type-onboarding-title-line-height: 30px;
+  --type-onboarding-title-weight: 600;
+
+  /* Line height multipliers */
+  --line-height-latin: 1.35;
+  --line-height-bengali: 1.55;
+
+  /* Icon sizing */
+  --icon-size-sm: 16px;
+  --icon-size-md: 20px;
+  --icon-size-lg: 24px;
+
+  /* Spacing */
+  --spacing-bengali-padding-y: 3px;
+  --spacing-keyboard-gutter-min: 4px;
+  --spacing-keyboard-gutter: 6px;
+  --spacing-overlay-bottom-offset: 48px;
+
+  /* Radii */
+  --radius-keycap: 4px;
+
+  /* Border widths */
+  --border-width-default: 1px;
+  --border-width-tentative-underline: 1px;
+  --border-width-active: 1.5px;
+  --border-width-command: 2px;
+  --border-width-focus: 2px;
+  --border-width-high-contrast: 2px;
+
+  /* Motion */
+  --motion-duration-instant: 0ms;
+  --motion-duration-mode-transition: 90ms;
+  --motion-duration-tentative-lock-in: 120ms;
+  --motion-duration-erase-settle: 160ms;
+  --motion-duration-overlay-idle-hide: 1200ms;
+  --motion-duration-toast-hold: 2500ms;
+
+  --motion-easing-mode-transition: ease-out;
+
+  /* Touch & hit target minimums */
+  --touch-target-android-min: 48px;
+  --touch-target-android-primary-pad-height: 56px;
+  --touch-target-ios-min: 44px;
+  --touch-target-desktop-app-min: 40px;
+  --touch-target-desktop-overlay-min: 32px;
+  --touch-target-desktop-overlay-click-box: 36px;
+}
+
+/* Color — Dark (Graphite & Phosphor) */
+[data-theme="dark"] {
+  --color-bg-canvas: #141413;
+  --color-bg-surface: #20201E;
+  --color-bg-active: #2C2C29;
+  --color-bg-recessed: #0D0D0C;
+
+  --color-border-subtle: #302F2C;
+  --color-border-control: #7A776E;
+
+  --color-ink-primary: #F5F4F0;
+  --color-ink-secondary: #ABA89F;
+  --color-ink-tentative: #B8B5AC;
+  --color-ink-on-accent: #141413;
+
+  --color-accent-record: #FF5A3D;
+  --color-accent-command: #5CA3FF;
+  --color-accent-translate: #38D3C4;
+
+  --color-status-warning: #FBBF24;
+  --color-status-error: #F87171;
+  --color-status-success: #34D399;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --color-bg-canvas: #141413;
+    --color-bg-surface: #20201E;
+    --color-bg-active: #2C2C29;
+    --color-bg-recessed: #0D0D0C;
+
+    --color-border-subtle: #302F2C;
+    --color-border-control: #7A776E;
+
+    --color-ink-primary: #F5F4F0;
+    --color-ink-secondary: #ABA89F;
+    --color-ink-tentative: #B8B5AC;
+    --color-ink-on-accent: #141413;
+
+    --color-accent-record: #FF5A3D;
+    --color-accent-command: #5CA3FF;
+    --color-accent-translate: #38D3C4;
+
+    --color-status-warning: #FBBF24;
+    --color-status-error: #F87171;
+    --color-status-success: #34D399;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-duration-mode-transition: 0ms;
+    --motion-duration-tentative-lock-in: 0ms;
+    --motion-duration-erase-settle: 0ms;
+  }
+}
