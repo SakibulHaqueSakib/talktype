@@ -1,83 +1,289 @@
-//! sherpa-onnx streaming Zipformer (English) and its adapter to core's words.
+//! The recognizers (sherpa-onnx streaming models, and Canary re-decoding the
+//! utterance so far) and their adapters to core's words.
 
 use std::path::Path;
 
-use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, RecognizerResult};
+use sherpa_onnx::{
+    OfflineRecognizer, OfflineRecognizerConfig, OnlineRecognizer, OnlineRecognizerConfig,
+    OnlineStream, RecognizerResult,
+};
 use talktype_core::{AudioTime, Capture, Word};
 
 use crate::Result;
+use crate::audio::SAMPLE_RATE;
+use crate::lang::Lang;
+use crate::opencc::OpenCc;
+use crate::punct::is_han;
 
 /// Pause length that ends an utterance.
-const PAUSE_S: f32 = 0.6;
+pub const PAUSE_S: f32 = 0.6;
 /// Zipformer timestamps mark the start of a token's 40 ms frame.
 const TOKEN_FRAME_S: f32 = 0.04;
+/// How much new audio Canary waits for before it decodes again.
+const CADENCE: usize = SAMPLE_RATE as usize / 2;
+/// Canary's cost grows with the utterance, so cut it here (plan §1.5).
+const MAX_UTTERANCE: usize = 20 * SAMPLE_RATE as usize;
 
-pub fn load(dir: &Path) -> Result<OnlineRecognizer> {
-    let file = |name: &str| -> Result<Option<String>> {
-        let path = dir.join(name);
-        if !path.is_file() {
-            return Err(format!("missing model file {}", path.display()).into());
-        }
-        Ok(Some(
-            path.to_str().ok_or("model path must be UTF-8")?.into(),
-        ))
-    };
-    let mut config = OnlineRecognizerConfig {
-        decoding_method: Some("greedy_search".into()),
-        enable_endpoint: true,
-        rule1_min_trailing_silence: 2.4,
-        rule2_min_trailing_silence: PAUSE_S,
-        rule3_min_utterance_length: 20.0,
-        ..Default::default()
-    };
-    config.model_config.num_threads = 2;
-    config.model_config.tokens = file("tokens.txt")?;
-    config.model_config.transducer.encoder = file("encoder-epoch-99-avg-1.int8.onnx")?;
-    config.model_config.transducer.decoder = file("decoder-epoch-99-avg-1.onnx")?;
-    config.model_config.transducer.joiner = file("joiner-epoch-99-avg-1.int8.onnx")?;
-    OnlineRecognizer::create(&config).ok_or_else(|| "could not create the recognizer".into())
+pub enum Recognizer {
+    Streaming(OnlineRecognizer),
+    Canary(OfflineRecognizer),
 }
 
-/// The words of `result` after those `capture` has already reserved.
-/// `now` is the audio time fed so far.
-pub fn suffix(result: &RecognizerResult, capture: Capture, now: AudioTime) -> Vec<Word> {
-    let word = |text: String, timestamps| Word {
-        text,
-        timestamps,
-        first_seen: now,
+/// The recognizer's state for one utterance.
+pub enum Utterance {
+    Streaming(OnlineStream),
+    Canary {
+        audio: Vec<f32>,
+        /// Decode again once `audio` is this long.
+        next: usize,
+        aligner: Aligner,
+    },
+}
+
+impl Recognizer {
+    pub fn load(lang: Lang, dir: &Path) -> Result<Self> {
+        let file = |name: &str| -> Result<Option<String>> {
+            let path = dir.join(name);
+            if !path.is_file() {
+                return Err(format!("missing model file {}", path.display()).into());
+            }
+            Ok(Some(
+                path.to_str().ok_or("model path must be UTF-8")?.into(),
+            ))
+        };
+        if lang == Lang::Es {
+            let mut config = OfflineRecognizerConfig::default();
+            config.model_config.num_threads = 2;
+            config.model_config.tokens = file("tokens.txt")?;
+            config.model_config.canary.encoder = file("encoder.int8.onnx")?;
+            config.model_config.canary.decoder = file("decoder.int8.onnx")?;
+            config.model_config.canary.src_lang = Some("es".into());
+            config.model_config.canary.tgt_lang = Some("es".into());
+            config.model_config.canary.use_pnc = true;
+            return OfflineRecognizer::create(&config)
+                .map(Self::Canary)
+                .ok_or_else(|| "could not create the recognizer".into());
+        }
+        let mut config = OnlineRecognizerConfig {
+            decoding_method: Some("greedy_search".into()),
+            enable_endpoint: true,
+            rule1_min_trailing_silence: 2.4,
+            rule2_min_trailing_silence: PAUSE_S,
+            rule3_min_utterance_length: 20.0,
+            ..Default::default()
+        };
+        config.model_config.num_threads = 2;
+        config.model_config.tokens = file("tokens.txt")?;
+        let transducer = match lang {
+            Lang::En => Some([
+                "encoder-epoch-99-avg-1.int8.onnx",
+                "decoder-epoch-99-avg-1.onnx",
+                "joiner-epoch-99-avg-1.int8.onnx",
+            ]),
+            Lang::Zh => Some([
+                "encoder-epoch-20-avg-1-chunk-16-left-128.int8.onnx",
+                "decoder-epoch-20-avg-1-chunk-16-left-128.onnx",
+                "joiner-epoch-20-avg-1-chunk-16-left-128.int8.onnx",
+            ]),
+            Lang::Bn => Some(["encoder.onnx", "decoder.onnx", "joiner.onnx"]),
+            Lang::Yue | Lang::Es => None,
+        };
+        match transducer {
+            Some([encoder, decoder, joiner]) => {
+                config.model_config.transducer.encoder = file(encoder)?;
+                config.model_config.transducer.decoder = file(decoder)?;
+                config.model_config.transducer.joiner = file(joiner)?;
+            }
+            None => {
+                config.model_config.paraformer.encoder = file("encoder.int8.onnx")?;
+                config.model_config.paraformer.decoder = file("decoder.int8.onnx")?;
+            }
+        }
+        OnlineRecognizer::create(&config)
+            .map(Self::Streaming)
+            .ok_or_else(|| "could not create the recognizer".into())
+    }
+
+    pub fn start(&self) -> Utterance {
+        match self {
+            Self::Streaming(recognizer) => Utterance::Streaming(recognizer.create_stream()),
+            Self::Canary(_) => Utterance::Canary {
+                audio: Vec::new(),
+                next: 0,
+                aligner: Aligner::default(),
+            },
+        }
+    }
+}
+
+impl Utterance {
+    pub fn accept(&mut self, samples: &[f32]) {
+        match self {
+            Self::Streaming(stream) => stream.accept_waveform(SAMPLE_RATE as i32, samples),
+            Self::Canary { audio, .. } => audio.extend_from_slice(samples),
+        }
+    }
+
+    /// No more audio is coming.
+    pub fn finish(&mut self) {
+        if let Self::Streaming(stream) = self {
+            // Trailing silence lets the model emit the last word.
+            stream.accept_waveform(SAMPLE_RATE as i32, &[0.0; SAMPLE_RATE as usize / 2]);
+            stream.input_finished();
+        }
+    }
+
+    pub fn too_long(&self) -> bool {
+        matches!(self, Self::Canary { audio, .. } if audio.len() >= MAX_UTTERANCE)
+    }
+
+    /// Run the recognizer one step, if it has work, and return the words after
+    /// those `capture` has reserved. `now` is the audio time fed so far.
+    /// `idle` says no more audio is waiting: Canary skips a decode while it is
+    /// behind. `last` forces the final decode, after `finish`.
+    pub fn decode(
+        &mut self,
+        recognizer: &Recognizer,
+        script: Option<&OpenCc>,
+        capture: Capture,
+        now: AudioTime,
+        (idle, last): (bool, bool),
+    ) -> Option<Vec<Word>> {
+        match (self, recognizer) {
+            (Self::Streaming(stream), Recognizer::Streaming(recognizer)) => {
+                while recognizer.is_ready(stream) {
+                    recognizer.decode(stream);
+                    if let Some(result) = recognizer.get_result(stream) {
+                        return Some(suffix(&result, script, capture, now));
+                    }
+                }
+                None
+            }
+            (
+                Self::Canary {
+                    audio,
+                    next,
+                    aligner,
+                },
+                Recognizer::Canary(recognizer),
+            ) => {
+                let due = idle && audio.len() >= (*next).max(CADENCE);
+                if audio.is_empty() || !(due || last) {
+                    return None;
+                }
+                *next = audio.len() + CADENCE;
+                let stream = recognizer.create_stream();
+                stream.accept_waveform(SAMPLE_RATE as i32, audio);
+                recognizer.decode(&stream);
+                let text = stream.get_result()?.text;
+                // A final decode happens once.
+                if last {
+                    audio.clear();
+                }
+                Some(aligner.suffix(&text, capture, now))
+            }
+            _ => unreachable!("an utterance belongs to the recognizer that started it"),
+        }
+    }
+}
+
+/// Finds where the uncommitted text starts in a decode of the whole utterance.
+/// There are no timestamps, and a new decode may re-word or re-split what was
+/// already committed, so match the committed text itself.
+#[derive(Default)]
+pub struct Aligner {
+    /// Words core has reserved, as they were offered.
+    reserved: Vec<String>,
+    /// The suffix last offered.
+    offered: Vec<String>,
+}
+
+impl Aligner {
+    fn suffix(&mut self, text: &str, capture: Capture, now: AudioTime) -> Vec<Word> {
+        let newly = capture
+            .committed_words
+            .saturating_sub(self.reserved.len())
+            .min(self.offered.len());
+        self.reserved.extend(self.offered.drain(..newly));
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let skip = committed_prefix(&self.reserved, &words);
+        self.offered = words[skip..].iter().map(|&w| w.to_owned()).collect();
+        self.offered
+            .iter()
+            .map(|text| Word {
+                text: text.clone(),
+                timestamps: None,
+                // Core keeps the earliest time while the word stays put.
+                first_seen: now,
+            })
+            .collect()
+    }
+}
+
+/// How many of `words` cover the `reserved` text: the prefix with the smallest
+/// edit distance to it, counting letters and digits only. Ties go to the one
+/// closest in word count.
+fn committed_prefix(reserved: &[String], words: &[&str]) -> usize {
+    let letters = |word: &str| -> Vec<char> {
+        word.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
     };
+    if reserved.is_empty() {
+        return 0;
+    }
+    let old: Vec<char> = reserved.iter().flat_map(|w| letters(w)).collect();
+    // row[i]: distance between old[..i] and the new letters so far.
+    let mut row: Vec<usize> = (0..=old.len()).collect();
+    let mut best = (old.len(), reserved.len(), 0);
+    for (count, word) in words.iter().enumerate() {
+        for c in letters(word) {
+            let mut diagonal = row[0];
+            row[0] += 1;
+            for i in 1..=old.len() {
+                let cost = (diagonal + usize::from(old[i - 1] != c))
+                    .min(row[i] + 1)
+                    .min(row[i - 1] + 1);
+                diagonal = std::mem::replace(&mut row[i], cost);
+            }
+        }
+        let count = count + 1;
+        best = best.min((row[old.len()], count.abs_diff(reserved.len()), count));
+    }
+    best.2
+}
+
+/// The words of a streaming `result` after those `capture` has already
+/// reserved, converted to the output script. A Chinese character is a word.
+fn suffix(
+    result: &RecognizerResult,
+    script: Option<&OpenCc>,
+    capture: Capture,
+    now: AudioTime,
+) -> Vec<Word> {
     let times = result
         .timestamps
         .as_ref()
         .filter(|times| times.len() == result.tokens.len());
-    let Some(times) = times else {
-        return result
-            .text
-            .split_whitespace()
-            .skip(capture.committed_words)
-            .map(|text| word(text.into(), None))
-            .collect();
-    };
-
-    let offset = result.start_time.unwrap_or_default();
-    let ms = |seconds: f32| (seconds * 1_000.0).round() as AudioTime;
-    let mut words: Vec<Word> = Vec::new();
-    let mut boundary = true;
-    for (token, &time) in result.tokens.iter().zip(times) {
-        let start = ms(offset + time);
-        let end = ms(offset + time + TOKEN_FRAME_S);
-        for c in token.chars() {
-            if c.is_whitespace() || c == '▁' {
-                boundary = true;
-                continue;
-            }
-            if std::mem::take(&mut boundary) {
-                words.push(word(String::new(), Some(start..end)));
-            }
-            let last = words.last_mut().unwrap();
-            last.text.push(c);
-            last.timestamps.as_mut().unwrap().end = end;
+    let mut words = match times {
+        Some(times) => {
+            let offset = result.start_time.unwrap_or_default();
+            let ms = |seconds: f32| (seconds * 1_000.0).round() as AudioTime;
+            split(
+                result.tokens.iter().zip(times).map(|(token, &time)| {
+                    let span = ms(offset + time)..ms(offset + time + TOKEN_FRAME_S);
+                    (token.as_str(), Some(span))
+                }),
+                now,
+            )
         }
+        // The Paraformer has no timestamps, and only ever appends.
+        None => split([(result.text.as_str(), None)].into_iter(), now),
+    };
+    // Convert the whole hypothesis: the right character depends on its phrase.
+    if let Some(script) = script {
+        convert(script, &mut words);
     }
     match capture.committed_audio_end {
         Some(committed) => words.retain(|w| w.timestamps.as_ref().unwrap().end > committed),
@@ -88,9 +294,113 @@ pub fn suffix(result: &RecognizerResult, capture: Capture, now: AudioTime) -> Ve
     words
 }
 
+/// Join tokens into words at spaces, "▁" and around each Chinese character.
+/// "<0xE9>" tokens are single bytes of a character.
+fn split<'a>(
+    tokens: impl Iterator<Item = (&'a str, Option<std::ops::Range<AudioTime>>)>,
+    now: AudioTime,
+) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    let mut boundary = true;
+    let mut chinese = false;
+    let mut bytes = Vec::new();
+    let mut bytes_start = None;
+    for (token, span) in tokens {
+        let byte = token
+            .strip_prefix("<0x")
+            .and_then(|hex| hex.strip_suffix('>'))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        let (text, start) = match byte {
+            Some(byte) => {
+                if bytes.is_empty() {
+                    bytes_start = span.as_ref().map(|s| s.start);
+                }
+                bytes.push(byte);
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => (text.to_owned(), bytes_start),
+                    // The character needs more bytes.
+                    Err(e) if e.error_len().is_none() => continue,
+                    Err(_) => {
+                        bytes.clear();
+                        continue;
+                    }
+                }
+            }
+            None => (token.to_owned(), span.as_ref().map(|s| s.start)),
+        };
+        bytes.clear();
+        for c in text.chars() {
+            if c.is_whitespace() || c == '▁' {
+                boundary = true;
+                continue;
+            }
+            let han = is_han(c);
+            chinese |= han;
+            if std::mem::take(&mut boundary) || han {
+                words.push(Word {
+                    text: String::new(),
+                    timestamps: span.as_ref().map(|s| start.unwrap_or(s.start)..s.end),
+                    first_seen: now,
+                });
+            }
+            let last = words.last_mut().unwrap();
+            last.text.push(c);
+            if let (Some(times), Some(span)) = (&mut last.timestamps, &span) {
+                times.end = span.end;
+            }
+            boundary = han;
+        }
+    }
+    // Core joins Chinese words without spaces, so two English words in a
+    // Chinese sentence have to bring their own.
+    if chinese {
+        for i in 1..words.len() {
+            let han = |word: &Word| word.text.chars().any(is_han);
+            if !han(&words[i - 1]) && !han(&words[i]) {
+                words[i].text.insert(0, ' ');
+            }
+        }
+    }
+    words
+}
+
+fn convert(script: &OpenCc, words: &mut [Word]) {
+    let text: String = words.iter().map(|w| w.text.as_str()).collect();
+    let converted = match script.convert(&text) {
+        Ok(converted) => converted,
+        Err(e) => return eprintln!("{e}"),
+    };
+    // The character conversions used here keep the length; if one ever does
+    // not, convert word by word.
+    if converted.chars().count() == text.chars().count() {
+        let mut chars = converted.chars();
+        for word in words {
+            let length = word.text.chars().count();
+            word.text = chars.by_ref().take(length).collect();
+        }
+    } else {
+        for word in words {
+            if let Ok(converted) = script.convert(&word.text) {
+                word.text = converted;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn texts(words: Vec<Word>) -> Vec<String> {
+        words.into_iter().map(|w| w.text).collect()
+    }
+
+    fn reserved(committed_words: usize) -> Capture {
+        Capture {
+            committed_words,
+            ..Capture::default()
+        }
+    }
 
     #[test]
     fn suffix_starts_after_the_committed_audio() {
@@ -102,18 +412,70 @@ mod tests {
             start_time: Some(2.0),
             is_final: false,
         };
-        let texts = |capture| -> Vec<String> {
-            suffix(&result, capture, 0)
-                .into_iter()
-                .map(|w| w.text)
-                .collect()
-        };
-        assert_eq!(texts(Capture::default()), ["I'M", "HERE", "NOW"]);
+        let run = |capture| texts(suffix(&result, None, capture, 0));
+        assert_eq!(run(Capture::default()), ["I'M", "HERE", "NOW"]);
         let committed = Capture {
             generation: 0,
             committed_words: 2,
             committed_audio_end: Some(2640),
         };
-        assert_eq!(texts(committed), ["NOW"]);
+        assert_eq!(run(committed), ["NOW"]);
+    }
+
+    #[test]
+    fn chinese_characters_are_words_even_from_bytes() {
+        // 发 as three byte tokens, then 展 and two English words.
+        let result = RecognizerResult {
+            text: "发展 OK GO".into(),
+            tokens: ["<0xE5>", "<0x8F>", "<0x91>", "展", "▁OK", "▁GO"]
+                .map(String::from)
+                .to_vec(),
+            timestamps: Some(vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5]),
+            segment: Some(0),
+            start_time: Some(0.0),
+            is_final: false,
+        };
+        let words = suffix(&result, None, Capture::default(), 0);
+        assert_eq!(words[0].timestamps, Some(0..240));
+        assert_eq!(texts(words), ["发", "展", "OK", " GO"]);
+        // Without timestamps, converted, after one committed character.
+        let result = RecognizerResult {
+            text: "头发 ok go".into(),
+            tokens: Vec::new(),
+            timestamps: None,
+            ..result
+        };
+        let hk = OpenCc::open("s2hk.json").unwrap();
+        assert_eq!(
+            texts(suffix(&result, Some(&hk), reserved(1), 0)),
+            ["髮", "ok", " go"]
+        );
+    }
+
+    #[test]
+    fn re_decodes_align_to_the_committed_text() {
+        let mut aligner = Aligner::default();
+        let mut run = |text, committed| texts(aligner.suffix(text, reserved(committed), 0));
+        assert_eq!(
+            run("El ice cream se derrite", 0),
+            ["El", "ice", "cream", "se", "derrite"]
+        );
+        // Three words committed. They merge, and change case and punctuation.
+        assert_eq!(
+            run("el icecream, se derrite pronto", 3),
+            ["se", "derrite", "pronto"]
+        );
+        // They split again.
+        assert_eq!(
+            run("El ice cream se derrite pronto.", 3),
+            ["se", "derrite", "pronto."]
+        );
+        // One more commits; a committed word is re-heard differently.
+        assert_eq!(
+            run("El ice crin se derrite pronto hoy", 4),
+            ["derrite", "pronto", "hoy"]
+        );
+        // A decode that stops short offers nothing.
+        assert!(run("El ice", 4).is_empty());
     }
 }

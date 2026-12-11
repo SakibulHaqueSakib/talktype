@@ -5,9 +5,14 @@ Runs on a private Xvfb display, types into GTK text views, and "speaks" by
 playing FLEURS WAVs into a temporary PipeWire sink whose monitor is the mic.
 Unloads the audio modules it loads; the default devices are not changed.
 
-Needs: a release build, Xvfb, python3-gi (GTK 3), pactl, pw-play, xmodmap.
+English gets the detailed checks; then one clip in each of the five languages
+(with its error rate and the process's peak memory), then language switching.
+
+Needs: a release build, all models, Xvfb, python3-gi (GTK 3), pactl, pw-play,
+xmodmap, uconv.
 Run: /usr/bin/python3 core/talktype-desktop/tests/live_x11.py
 """
+import ast
 import ctypes
 import os
 import re
@@ -16,12 +21,24 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 BIN = ROOT / "core/target/release/talktype-dictate"
-FLEURS = ROOT / "models/cache/fleurs/en_us"
-SINK, SOURCE = "talktype_test_sink", "talktype_test_mic"
+CORPORA = ROOT / "models/cache/fleurs"
+FLEURS = CORPORA / "en_us"
+# In the order Ctrl+Shift+L cycles. The error bar only catches a broken
+# pipeline: one clip says little about accuracy.
+LANGUAGES = {  # code: (FLEURS subset, name, highest error rate)
+    "en": ("en_us", "English", 0.35),
+    "bn": ("bn_in", "Bengali", 0.50),
+    "es": ("es_419", "Spanish", 0.35),
+    "zh": ("cmn_hans_cn", "Mandarin", 0.40),
+    "yue": ("yue_hant_hk", "Cantonese", 0.60),
+}
+# Per process, so that two runs of this test don't share an audio device.
+SINK, SOURCE = f"talktype_test_sink_{os.getpid()}", f"talktype_test_mic_{os.getpid()}"
 failures = []
 
 
@@ -49,6 +66,35 @@ def wer(reference, hypothesis):
     return row[-1] / len(r)
 
 
+def units(lang, text):
+    """What an error rate counts, normalised as in talktype-cli: words, or for
+    Chinese, characters in Simplified script."""
+    text = unicodedata.normalize("NFC", text).lower()
+    punctuation = lambda c: unicodedata.category(c).startswith("P")
+    if lang in ("zh", "yue"):
+        text = subprocess.run(["uconv", "-f", "UTF-8", "-t", "UTF-8", "-x", "Hant-Hans"],
+                              input=text, capture_output=True, text=True, check=True).stdout
+        return [c for c in text if not c.isspace() and not punctuation(c)]
+    return "".join(" " if punctuation(c) and c not in "'’" else c for c in text).split()
+
+
+def error_rate(lang, reference, hypothesis):
+    r, h = units(lang, reference), units(lang, hypothesis)
+    row = list(range(len(h) + 1))
+    for i, a in enumerate(r, 1):
+        diagonal, row[0] = row[0], i
+        for j, b in enumerate(h, 1):
+            diagonal, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, diagonal + (a != b))
+    return row[-1] / len(r)
+
+
+def committed(log):
+    """The text core committed, from the "typed:" lines (Rust string literals)."""
+    unicode_escape = lambda m: chr(int(m[1], 16))
+    return "".join(ast.literal_eval(re.sub(r"\\u\{([0-9a-f]+)\}", unicode_escape, literal))
+                   for literal in re.findall(r'typed: (".*")\n', log))
+
+
 read_fd, write_fd = os.pipe()
 xvfb = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd)], pass_fds=[write_fd],
                         stderr=subprocess.DEVNULL)
@@ -56,7 +102,7 @@ os.close(write_fd)
 os.environ.update(DISPLAY=":" + os.read(read_fd, 16).decode().strip(),
                   GDK_BACKEND="x11", GTK_IM_MODULE="gtk-im-context-simple", NO_AT_BRIDGE="1")
 os.environ.pop("WAYLAND_DISPLAY", None)
-modules, dictate = [], None
+modules, processes = [], []
 try:
     import gi
     gi.require_version("Gtk", "3.0")
@@ -154,23 +200,40 @@ try:
     modules.append(run("pactl", "load-module", "module-null-sink", f"sink_name={SINK}"))
     modules.append(run("pactl", "load-module", "module-remap-source",
                        f"source_name={SOURCE}", f"master={SINK}.monitor"))
-    log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
-    dictate = subprocess.Popen([BIN], stderr=log, env={**os.environ, "PIPEWIRE_NODE": SOURCE})
+    def wait(condition, seconds):
+        deadline = time.time() + seconds
+        while not condition() and time.time() < deadline:
+            pump(0.02)
+        return condition()
 
-    def output():
-        return Path(log.name).read_text()
+    def start(*args):
+        """Run talktype-dictate; returns it and a function reading its stderr."""
+        log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
+        child = subprocess.Popen([BIN, *args], stderr=log,
+                                 env={**os.environ, "PIPEWIRE_NODE": SOURCE})
+        processes.append(child)
+        output = lambda: Path(log.name).read_text()
+        wait(lambda: "ready:" in output() or child.poll() is not None, 30)
+        return child, output
 
-    deadline = time.time() + 30
-    while "ready:" not in output() and time.time() < deadline and dictate.poll() is None:
-        pump(0.1)
+    def quit(child):
+        child.send_signal(signal.SIGINT)
+        wait(lambda: child.poll() is not None, 10)
+        return child.poll()
+
+    dictate, output = start()
     check("starts and grabs the hotkey", "ready:" in output(), output())
 
-    def play(name):
-        child = subprocess.Popen(["pw-play", f"--target={SINK}", str(FLEURS / name)])
+    def play(name, corpus=FLEURS):
+        child = subprocess.Popen(["pw-play", f"--target={SINK}", str(corpus / name)])
         while child.poll() is None:
             pump(0.05)
 
-    references = dict(line.split("\t")[:2] for line in (FLEURS / "references.tsv").read_text().splitlines())
+    def read_references(corpus):
+        lines = (corpus / "references.tsv").read_text().splitlines()
+        return dict(line.split("\t")[:2] for line in lines)
+
+    references = read_references(FLEURS)
     clips = ["10471564175308895403.wav", "10492135991603561867.wav"]
 
     focus(first)
@@ -186,7 +249,7 @@ try:
     hotkey()  # stop right away: stop has to flush the last words
     pump(3.0)
     typed = text(first)
-    logged = "".join(eval(m) for m in re.findall(r"typed: ('.*?'|\".*?\")\n", output()))
+    logged = committed(output())
     reference = " ".join(references[c] for c in clips)
     print(f"     reference: {reference}\n     typed:     {typed}")
     check("types during dictation, before stop", len(at_pause.split()) > 5, repr(at_pause))
@@ -239,12 +302,8 @@ try:
     hotkey()
     pump(1.0)
     play(clips[0])
-    dictate.send_signal(signal.SIGINT)
-    deadline = time.time() + 10
-    while dictate.poll() is None and time.time() < deadline:
-        pump(0.05)
+    code = quit(dictate)
     pump(0.5)
-    code = dictate.poll()
     flushed = text(first).strip()
     print(f"     flushed:   {flushed}")
     check("Ctrl+C during dictation types the last words",
@@ -253,9 +312,85 @@ try:
     check("Ctrl+C quits cleanly", code == 0, f"exit {code}")
     check("keymap still intact", run("xmodmap", "-pke") == keymap_before)
     print("\n--- talktype-dictate output ---\n" + output().replace("\r\x1b[K", "\n"))
+
+    # --- One clip in each language ---
+    def dictate_clip(output, lang, label):
+        """Dictate the language's first FLEURS clip into window 1 and check it."""
+        subset, _, bar = LANGUAGES[lang]
+        corpus = CORPORA / subset
+        name, reference = next(iter(read_references(corpus).items()))
+        focus(first)
+        clear(first)
+        logged_before = len(committed(output()))
+        stops = output().count("dictation off")
+        hotkey()
+        pump(1.0)
+        play(name, corpus)
+        hotkey()
+        stopped = wait(lambda: output().count("dictation off") > stops, 60)
+        pump(1.0)
+        typed, logged = text(first), committed(output())[logged_before:]
+        rate = error_rate(lang, reference, typed)
+        metric = "CER" if lang in ("zh", "yue") else "WER"
+        print(f"     reference: {reference}\n     typed:     {typed}")
+        check(f"{label}: window text is byte for byte what core committed",
+              stopped and typed.encode() == logged.encode(), f"committed {logged!r}")
+        check(f"{label}: {metric} {rate:.1%} on {name} (bar {bar:.0%})", rate <= bar)
+        return typed
+
+    peaks = {}
+    for lang, (_, language, _) in LANGUAGES.items():
+        child, output = start("--lang", lang)
+        check(f"{lang}: starts in {language}", f"language: {language} ({lang})" in output())
+        typed = dictate_clip(output, lang, lang)
+        if lang == "zh":
+            check("zh: Traditional script outside the zh_CN and zh_SG locales",
+                  any(c in typed for c in "這個開結"), typed)
+        status = Path(f"/proc/{child.pid}/status").read_text()
+        peaks[lang] = int(re.search(r"VmHWM:\s+(\d+)", status)[1]) / 1024
+        check(f"{lang}: quits cleanly, peak RSS {peaks[lang]:.0f} MiB", quit(child) == 0)
+
+    # --- Switching language with Ctrl+Shift+L ---
+    child, output = start()
+    order = list(LANGUAGES)[1:] + ["en"]
+    switches = []
+    for count, lang in enumerate(order, 1):
+        pressed = time.time()
+        press(0xffe3, 0xffe1, 0x6c)  # Ctrl+Shift+L
+        wait(lambda: output().count("switched in") >= count, 30)
+        wall = (time.time() - pressed) * 1000
+        found = re.findall(r"language: \w+ \((\w+)\), switched in (\d+) ms", output())
+        ok = len(found) == count and found[-1][0] == lang
+        load = int(found[-1][1]) if ok else -1
+        switches.append((lang, load, wall))
+        check(f"switch to {lang}: unload and load {load} ms, {wall:.0f} ms from key press", ok, "" if ok else output())
+        if lang in ("bn", "zh"):
+            dictate_clip(output, lang, f"{lang} after switching")
+    # Switching in the middle of dictation types what was said, then switches.
+    focus(first)
+    clear(first)
+    hotkey()
+    pump(1.0)
+    play(clips[0])
+    press(0xffe3, 0xffe1, 0x6c)
+    wait(lambda: output().count("switched in") > len(order), 30)
+    pump(1.0)
+    flushed = text(first)
+    check("switching during dictation types the last words first",
+          error_rate("en", references[clips[0]], flushed) <= 0.35
+          and output().rfind("dictation off") < output().rfind("switched in"), repr(flushed))
+    status = Path(f"/proc/{child.pid}/status").read_text()
+    cycle_peak = int(re.search(r"VmHWM:\s+(\d+)", status)[1]) / 1024
+    check(f"one process through all five languages, peak RSS {cycle_peak:.0f} MiB", quit(child) == 0)
+    check("keymap intact after all languages", run("xmodmap", "-pke") == keymap_before)
+
+    print("\nlanguage  peak RSS MiB  switch to it ms (load / from key press)")
+    for lang, load, wall in switches:
+        print(f"{lang:8}  {peaks[lang]:12.0f}  {load} / {wall:.0f}")
 finally:
-    if dictate and dictate.poll() is None:
-        dictate.kill()
+    for child in processes:
+        if child.poll() is None:
+            child.kill()
     for module in reversed(modules):
         subprocess.run(["pactl", "unload-module", module])
     if modules:

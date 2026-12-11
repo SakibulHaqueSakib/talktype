@@ -14,14 +14,17 @@ use crate::audio::SAMPLE_RATE;
 const THRESHOLD: f32 = 0.3;
 const GAIN: f32 = 4.0;
 const SPEECH_S: f32 = 0.15;
-/// Longer than the recognizer's pause rule, so that rule normally ends the
-/// utterance before the gate closes.
-const SILENCE_S: f32 = 0.8;
-/// Kept from before the VAD fires: 300 ms of pre-roll plus the time it takes
-/// to detect speech.
-const PREROLL: usize = SAMPLE_RATE as usize / 2;
+/// Longer than a streaming recognizer's pause rule, so that rule normally ends
+/// the utterance before the gate closes. Canary has no such rule: its gate uses
+/// the pause length itself.
+pub const SILENCE_S: f32 = 0.8;
+/// Kept from before the VAD fires. The recognizers want a long lead-in: going
+/// from 0.5 s to 1 s took gated FLEURS CER from 31.0% to 28.3% for the
+/// Cantonese Paraformer, and helped Mandarin, Bengali and English by up to 1
+/// point.
+const PREROLL: usize = SAMPLE_RATE as usize;
 
-pub fn load(model: &Path) -> Result<VoiceActivityDetector> {
+pub fn load(model: &Path, silence_s: f32) -> Result<VoiceActivityDetector> {
     if !model.is_file() {
         return Err(format!("missing model file {}", model.display()).into());
     }
@@ -29,7 +32,7 @@ pub fn load(model: &Path) -> Result<VoiceActivityDetector> {
         silero_vad: SileroVadModelConfig {
             model: Some(model.to_str().ok_or("model path must be UTF-8")?.into()),
             threshold: THRESHOLD,
-            min_silence_duration: SILENCE_S,
+            min_silence_duration: silence_s,
             min_speech_duration: SPEECH_S,
             window_size: 512,
             max_speech_duration: 20.0,

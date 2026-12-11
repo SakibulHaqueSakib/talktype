@@ -33,7 +33,11 @@ enum Model {
 /// Global because core's `format` hook is a plain function pointer.
 static MODEL: OnceLock<Model> = OnceLock::new();
 
+/// Loads once: the model stays through language switches.
 pub fn load(backend: Backend, cache: &Path) -> Result<()> {
+    if MODEL.get().is_some() {
+        return Ok(());
+    }
     let model = match backend {
         Backend::Multi => Model::Multi(Punct47::load(&cache.join("punct47"))?),
         Backend::English => {
@@ -113,7 +117,10 @@ fn format_with(
             *first = capital_i(&first.to_lowercase());
         }
     }
-    join(&chunk)
+    // A space between two English words in Chinese text is part of the chunk:
+    // core adds none.
+    let space = if stable.starts_with(' ') { " " } else { "" };
+    format!("{space}{}", join(&chunk))
 }
 
 /// The models take lower-case words without punctuation. Each Chinese
@@ -220,5 +227,7 @@ mod tests {
             Some(words.to_vec())
         };
         assert_eq!(format_with(echo, "他来了。", "我们", "走吧好吗"), "我们");
+        let echo = |words: &[String]| Some(words.to_vec());
+        assert_eq!(format_with(echo, "我说 ok", " go", ""), " go");
     }
 }
