@@ -425,6 +425,16 @@ An erase or undo runs only when **all three** hold. Otherwise it is **refused**,
   - The ledger only holds text that was acknowledged and, where the route can read text back, confirmed by reading it back.
   - Unconfirmed segments are marked unverified and are never erased.
   - The ledger is cleared when the editor identity changes. **No blind backspaces anywhere.**
+- **X11 (AT-SPI) route as built (M0 slice, tasks 24–30):**
+  - Editor identity is the window plus the AT-SPI focused object. Ownership is by position, not by matching text: the caret offset and character count are recorded after each verified op. Every typed key must show exactly one inserted character, in order.
+  - Any text change that wasn't ours, and any focus event, invalidates the ledger. Command key edges carry the editor focused when the key event arrived.
+  - Edits are allowed only in GTK 3 (offsets in code points). Every other toolkit is refused ("use the app's Undo") until its offset units are validated.
+  - A timeout after the edit is sent is reported as uncertain, never as success.
+  - The command key needs XInput 2.1 raw events (no grab). Right Ctrl together with another key or a click counts as a shortcut, not a command.
+  - **Accepted limits** (AT-SPI has no compare-and-set):
+    1. A change made by the app in the few milliseconds between the last check and the app carrying out the edit. It is detected afterwards and reported as uncertain.
+    2. A silent swap to another empty buffer in the same widget, which emits no events.
+  - Per-key claiming costs about 50 ms at p50 of typing latency (task 30); recheck under G1.
 - **G8 test matrix:**
   - a focus change between two fields in the same window;
   - programmatic edits (autocorrect, autocomplete, app-side formatting);
