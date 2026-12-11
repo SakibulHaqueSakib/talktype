@@ -73,6 +73,7 @@ bn=sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09
 zh=sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12
 bilingual=sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16
 es=zipformer-30m-es-rioplatense-streaming
+canary=sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8
 yue=sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en
 
 release_model "$bn" encoder.onnx decoder.onnx joiner.onnx
@@ -85,5 +86,6 @@ hub_model surus-ai "$es" 6a6d7bfe214ae13c634bd6c5d6aea75ca4650754 \
 # The upstream licence is unstated. Cache these weights for local benchmarking only.
 hub_model csukuangfj "$yue" 86931b152d37c908528b44d30b431c24a19770da \
     encoder.int8.onnx decoder.int8.onnx
-find "$cache/$bn" "$cache/$zh" "$cache/$bilingual" "$cache/$es" "$cache/$yue" \
+release_model "$canary" encoder.int8.onnx decoder.int8.onnx
+find "$cache/$bn" "$cache/$zh" "$cache/$bilingual" "$cache/$es" "$cache/$yue" "$cache/$canary" \
     -type f -print0 | sort -z | xargs -0 sha256sum

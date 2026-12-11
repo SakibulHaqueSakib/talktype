@@ -22,7 +22,7 @@ impl Metric {
         }
     }
 
-    fn normalize(self, text: &str) -> Result<String> {
+    pub fn normalize(self, text: &str) -> Result<String> {
         let mut normalized = ComposingNormalizer::new_nfc()
             .normalize(text)
             .to_lowercase();

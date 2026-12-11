@@ -2,6 +2,7 @@ use hound::{SampleFormat, WavReader};
 use serde_json::json;
 use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, RecognizerResult};
 mod agc;
+mod canary;
 mod scoring;
 use scoring::{Metric, References};
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ const SAMPLE_RATE: u32 = 16_000;
 const CHUNK_SAMPLES: usize = SAMPLE_RATE as usize / 10;
 const TAIL_SAMPLES: usize = SAMPLE_RATE as usize / 2;
 const TOKEN_FRAME_S: f64 = 0.04;
-const USAGE: &str = "Usage: talktype-cli bench --model <dir> --wav <file or dir> --threads <N> [--agc on|off] [--wer <ref> | --cer <ref>]\n\
+const USAGE: &str = "Usage: talktype-cli bench --model <dir> --wav <file or dir> --threads <N> [--agc on|off] [--wer <ref> | --cer <ref>] [--canary-vad <silero.onnx> --cadence-ms <300|500>]\n\
      AGC defaults to on.\n\
      References can be plain text or TSV (WAV basename, tab, transcript). CER uses ICU uconv (Hant-Hans).";
 
@@ -29,6 +30,7 @@ struct Options {
     threads: i32,
     agc: bool,
     reference: Option<(Metric, PathBuf)>,
+    canary: Option<(PathBuf, usize)>,
 }
 
 impl Options {
@@ -43,7 +45,14 @@ impl Options {
             let flag = flag.to_string_lossy().into_owned();
             if !matches!(
                 flag.as_str(),
-                "--model" | "--wav" | "--threads" | "--agc" | "--wer" | "--cer"
+                "--model"
+                    | "--wav"
+                    | "--threads"
+                    | "--agc"
+                    | "--wer"
+                    | "--cer"
+                    | "--canary-vad"
+                    | "--cadence-ms"
             ) {
                 return Err(format!("unknown option {flag}").into());
             }
@@ -79,12 +88,28 @@ impl Options {
             (None, Some(path)) => Some((Metric::Cer, path.into())),
             (None, None) => None,
         };
+        let canary = match (flags.remove("--canary-vad"), flags.remove("--cadence-ms")) {
+            (Some(vad), Some(cadence)) => {
+                let cadence = cadence
+                    .to_str()
+                    .and_then(|value| value.parse().ok())
+                    .filter(|&value| matches!(value, 300 | 500))
+                    .ok_or("--cadence-ms must be 300 or 500")?;
+                if matches!(reference, Some((Metric::Cer, _))) {
+                    return Err("Spanish Canary mode scores words; use --wer".into());
+                }
+                Some((vad.into(), cadence))
+            }
+            (None, None) => None,
+            _ => return Err("--canary-vad and --cadence-ms must be provided together".into()),
+        };
         Ok(Self {
             model,
             wav,
             threads,
             agc,
             reference,
+            canary,
         })
     }
 }
@@ -112,15 +137,16 @@ fn wav_paths(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+fn model_path(path: &Path) -> Result<Option<String>> {
+    if !path.is_file() {
+        return Err(format!("missing model file {}", path.display()).into());
+    }
+    let utf8 = path.to_str().ok_or("model paths must be UTF-8")?;
+    Ok(Some(utf8.into()))
+}
+
 fn load_model(path: &Path, threads: i32) -> Result<(OnlineRecognizer, Duration, bool)> {
-    let model_file = |name| -> Result<Option<String>> {
-        let file = path.join(name);
-        if !file.is_file() {
-            return Err(format!("missing model file {}", file.display()).into());
-        }
-        let utf8 = file.to_str().ok_or("model paths must be UTF-8")?;
-        Ok(Some(utf8.into()))
-    };
+    let model_file = |name| model_path(&path.join(name));
     let mut config = OnlineRecognizerConfig {
         decoding_method: Some("greedy_search".into()),
         enable_endpoint: true,
@@ -178,7 +204,11 @@ fn latency_units(text: &str, characters: bool) -> Vec<String> {
 
 impl Partials {
     fn observe(&mut self, text: &str, elapsed: f64, characters: bool) {
-        for (index, unit) in latency_units(text, characters).into_iter().enumerate() {
+        self.observe_units(latency_units(text, characters), elapsed);
+    }
+
+    fn observe_units(&mut self, units: Vec<String>, elapsed: f64) {
+        for (index, unit) in units.into_iter().enumerate() {
             if index == self.0.len() {
                 self.0.push(HashMap::new());
             }
@@ -187,15 +217,26 @@ impl Partials {
         }
     }
 
-    fn finish(&mut self, result: &RecognizerResult, latencies: &mut Vec<f64>, characters: bool) {
-        if let Some(ends) = unit_ends(result, characters) {
-            for (index, (unit, end)) in ends.into_iter().enumerate() {
-                if let Some(first_seen) = self.0.get(index).and_then(|words| words.get(&unit)) {
+    fn finish(
+        &mut self,
+        result: &RecognizerResult,
+        latencies: &mut Vec<f64>,
+        characters: bool,
+    ) -> Option<f64> {
+        let ends = unit_ends(result, characters);
+        if let Some(ends) = &ends {
+            for (index, (unit, end)) in ends.iter().enumerate() {
+                if let Some(first_seen) = self.first_seen(index, unit) {
                     latencies.push((first_seen - end).max(0.0) * 1_000.0);
                 }
             }
         }
         self.0.clear();
+        ends?.last().map(|&(_, end)| end)
+    }
+
+    fn first_seen(&self, index: usize, unit: &str) -> Option<f64> {
+        self.0.get(index)?.get(unit).copied()
     }
 }
 
@@ -280,9 +321,34 @@ fn pcm_samples(path: &Path) -> Result<impl Iterator<Item = hound::Result<f32>>> 
     Ok(samples)
 }
 
+fn read_chunk(
+    samples: &mut impl Iterator<Item = hound::Result<f32>>,
+    chunk: &mut Vec<f32>,
+) -> Result<()> {
+    chunk.clear();
+    for sample in samples.take(CHUNK_SAMPLES) {
+        let sample = sample?;
+        if !sample.is_finite() {
+            return Err("WAV contains a non-finite sample".into());
+        }
+        chunk.push(sample);
+    }
+    Ok(())
+}
+
+fn audio_seconds(samples: usize) -> f64 {
+    samples as f64 / f64::from(SAMPLE_RATE)
+}
+
+fn await_audio(playback: Instant, fed: usize) {
+    let due = Duration::from_secs_f64(audio_seconds(fed));
+    thread::sleep(due.saturating_sub(playback.elapsed()));
+}
+
 struct Measurement {
     transcript: String,
     latencies_ms: Vec<f64>,
+    segment_final_ms: Vec<f64>,
     audio_s: f64,
     rtf: f64,
     first_partial_ms: Option<f64>,
@@ -301,31 +367,24 @@ fn measure(
     let mut partial = Partials::default();
     let mut first_partial = None;
     let mut latencies = Vec::new();
+    let mut segment_final_ms = Vec::new();
     let mut processing = Duration::ZERO;
     let mut fed = 0;
+    let mut level = agc::Agc::default();
     let mut chunk = Vec::with_capacity(CHUNK_SAMPLES);
     let playback = Instant::now();
 
     loop {
-        chunk.clear();
-        for sample in samples.by_ref().take(CHUNK_SAMPLES) {
-            let sample = sample?;
-            if !sample.is_finite() {
-                return Err("WAV contains a non-finite sample".into());
-            }
-            chunk.push(sample);
-        }
+        read_chunk(&mut samples, &mut chunk)?;
         if chunk.is_empty() {
             break;
         }
-
         fed += chunk.len();
-        let due = Duration::from_secs_f64(fed as f64 / f64::from(SAMPLE_RATE));
-        thread::sleep(due.saturating_sub(playback.elapsed()));
+        await_audio(playback, fed);
 
         let work = Instant::now();
         if agc {
-            agc::apply(&mut chunk);
+            level.apply(&mut chunk);
         }
         stream.accept_waveform(SAMPLE_RATE as i32, &chunk);
         while recognizer.is_ready(&stream) {
@@ -339,7 +398,9 @@ fn measure(
             }
             partial.observe(&result.text, elapsed, characters);
             if recognizer.is_endpoint(&stream) {
-                partial.finish(&result, &mut latencies, characters);
+                if let Some(end) = partial.finish(&result, &mut latencies, characters) {
+                    segment_final_ms.push((elapsed - end).max(0.0) * 1_000.0);
+                }
                 if !result.text.trim().is_empty() {
                     segments.push(result.text);
                 }
@@ -358,18 +419,21 @@ fn measure(
     let result = recognizer
         .get_result(&stream)
         .ok_or("could not read final result")?;
-    partial.finish(&result, &mut latencies, characters);
+    if let Some(end) = partial.finish(&result, &mut latencies, characters) {
+        segment_final_ms.push((playback.elapsed().as_secs_f64() - end).max(0.0) * 1_000.0);
+    }
     if !result.text.trim().is_empty() {
         segments.push(result.text);
     }
     processing += work.elapsed();
     let finalized_s = playback.elapsed().as_secs_f64();
 
-    let audio_s = fed as f64 / f64::from(SAMPLE_RATE);
+    let audio_s = audio_seconds(fed);
     latencies.sort_by(f64::total_cmp);
     Ok(Measurement {
         transcript: segments.join(" "),
         latencies_ms: latencies,
+        segment_final_ms,
         audio_s,
         rtf: processing.as_secs_f64() / audio_s,
         first_partial_ms: first_partial,
@@ -393,6 +457,11 @@ fn peak_rss_kib() -> Result<u64> {
         .parse()?)
 }
 
+enum BenchModel {
+    Online(OnlineRecognizer, bool),
+    Canary(canary::Canary),
+}
+
 fn run(options: Options) -> Result<()> {
     let files = wav_paths(&options.wav)?;
     let metric = options.reference.as_ref().map(|(metric, _)| *metric);
@@ -411,7 +480,17 @@ fn run(options: Options) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let characters = matches!(metric, Some(Metric::Cer));
 
-    let (recognizer, load_time, timestamped) = load_model(&options.model, options.threads)?;
+    let (recognizer, load_time) = match &options.canary {
+        Some((vad, cadence)) => {
+            let start = Instant::now();
+            let model = canary::Canary::load(&options.model, vad, options.threads, *cadence)?;
+            (BenchModel::Canary(model), start.elapsed())
+        }
+        None => {
+            let (model, time, timestamped) = load_model(&options.model, options.threads)?;
+            (BenchModel::Online(model, timestamped), time)
+        }
+    };
     let load_ms = load_time.as_secs_f64() * 1_000.0;
     eprintln!(
         "{:>7} {:>9} {:>9} {:>12} {:>11} {:>11} {:>11} {:>7} {:>9} {:>10} {:>9}  WAV",
@@ -430,11 +509,15 @@ fn run(options: Options) -> Result<()> {
 
     let display = |value: Option<f64>| value.map_or_else(|| "-".into(), |n| format!("{n:.2}"));
     for (path, reference) in files.into_iter().zip(references) {
-        let result = measure(&recognizer, &path, characters, options.agc)
-            .map_err(|err| format!("{}: {err}", path.display()))?;
+        let result = match &recognizer {
+            BenchModel::Online(model, _) => measure(model, &path, characters, options.agc),
+            BenchModel::Canary(model) => model.measure(&path, options.agc),
+        }
+        .map_err(|err| format!("{}: {err}", path.display()))?;
         let partial_p50 = percentile(&result.latencies_ms, 0.50);
         let partial_p95 = percentile(&result.latencies_ms, 0.95);
         let (p50, p95, latency_kind) = match (partial_p50, partial_p95) {
+            _ if options.canary.is_some() => (partial_p50, partial_p95, "segment end"),
             (Some(_), Some(_)) => (
                 partial_p50,
                 partial_p95,
@@ -444,7 +527,7 @@ fn run(options: Options) -> Result<()> {
                     "word frame"
                 },
             ),
-            _ if !timestamped => (
+            _ if matches!(recognizer, BenchModel::Online(_, false)) => (
                 result.audio_end_to_final_ms,
                 result.audio_end_to_final_ms,
                 "estimated",
@@ -459,8 +542,19 @@ fn run(options: Options) -> Result<()> {
                 },
             ),
         };
-        let word_count = result.transcript.split_whitespace().count();
-        let unit_count = latency_units(&result.transcript, characters).len();
+        let word_count = if options.canary.is_some() {
+            Metric::Wer
+                .normalize(&result.transcript)?
+                .split_whitespace()
+                .count()
+        } else {
+            result.transcript.split_whitespace().count()
+        };
+        let unit_count = if characters {
+            latency_units(&result.transcript, true).len()
+        } else {
+            word_count
+        };
         let timed_units = result.latencies_ms.len();
         let rss = peak_rss_kib()?;
         let score = metric
@@ -497,6 +591,8 @@ fn run(options: Options) -> Result<()> {
                 "latency_kind": latency_kind,
                 "first_partial_ms": result.first_partial_ms,
                 "audio_end_to_final_ms": result.audio_end_to_final_ms,
+                "segment_end_to_final_samples_ms": result.segment_final_ms,
+                "cadence_ms": options.canary.as_ref().map(|(_, ms)| ms),
                 "timed_units": timed_units,
                 "units": unit_count,
                 "timed_words": (!characters).then_some(timed_units),
