@@ -1,3 +1,6 @@
+//! Smoothed streaming gain for quiet microphones. Feed it 100 ms chunks of
+//! 16 kHz mono audio, one `Agc` per stream.
+
 const TARGET_RMS: f64 = 0.04;
 const MAX_GAIN: f64 = 64.0;
 const NOISE_FLOOR: f64 = 0.00012;

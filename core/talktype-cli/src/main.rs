@@ -1,7 +1,7 @@
 use hound::{SampleFormat, WavReader};
 use serde_json::json;
 use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, RecognizerResult};
-mod agc;
+use talktype_core::agc::Agc;
 mod canary;
 mod scoring;
 use scoring::{Metric, References};
@@ -370,7 +370,7 @@ fn measure(
     let mut segment_final_ms = Vec::new();
     let mut processing = Duration::ZERO;
     let mut fed = 0;
-    let mut level = agc::Agc::default();
+    let mut level = Agc::default();
     let mut chunk = Vec::with_capacity(CHUNK_SAMPLES);
     let playback = Instant::now();
 

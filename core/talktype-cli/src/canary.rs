@@ -1,6 +1,6 @@
 use crate::{
-    Measurement, Metric, Partials, Result, SAMPLE_RATE, agc::Agc, audio_seconds, await_audio,
-    model_path, pcm_samples, read_chunk,
+    Measurement, Metric, Partials, Result, SAMPLE_RATE, audio_seconds, await_audio, model_path,
+    pcm_samples, read_chunk,
 };
 use sherpa_onnx::{
     OfflineRecognizer, OfflineRecognizerConfig, SileroVadModelConfig, VadModelConfig,
@@ -8,6 +8,7 @@ use sherpa_onnx::{
 };
 use std::path::Path;
 use std::time::{Duration, Instant};
+use talktype_core::agc::Agc;
 
 const WINDOW: usize = 512;
 const SPEECH_SECONDS: f32 = 0.15;

@@ -988,3 +988,31 @@ fn refused_edit_leaves_ledger_and_spacing_intact() {
         [tent(" again"), commit(" again", "")]
     );
 }
+
+#[test]
+fn seeded_ledger_spaces_the_first_commit_after_earlier_text() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    policy.seed_ledger("Earlier session.");
+    let capture = policy.capture();
+    let words = vec![Word {
+        text: "Next".into(),
+        timestamps: None,
+        first_seen: 0,
+    }];
+    policy.handle(Event::Hypothesis(capture, words));
+    // The tentative op is still pending; acknowledge it to get the commit.
+    policy.handle(Event::Endpoint(capture.generation));
+    let op = policy
+        .handle(Event::Sink(SinkAck::Ack {
+            seq: 1,
+            delivered: " Next".into(),
+        }))
+        .unwrap();
+    assert_eq!(
+        op.kind,
+        TextOpKind::Commit {
+            stable: " Next".into(),
+            rest: String::new()
+        }
+    );
+}

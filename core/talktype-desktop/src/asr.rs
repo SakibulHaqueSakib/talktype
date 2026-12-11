@@ -88,32 +88,6 @@ pub fn suffix(result: &RecognizerResult, capture: Capture, now: AudioTime) -> Ve
     words
 }
 
-/// The model emits capitals without punctuation: lower-case it, keeping "I".
-pub fn lowercase(_before: &str, stable: &str, _after: &str) -> String {
-    stable
-        .to_lowercase()
-        .split(' ')
-        .map(|word| match word.strip_prefix('i') {
-            Some(rest) if rest.is_empty() || rest.starts_with('\'') => format!("I{rest}"),
-            _ => word.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Per-chunk gain. Without it, quiet microphones decode to nothing
-/// (English WER 59% -> 13%, task 12).
-// ponytail: copy of talktype-cli's agc.rs, which task 15 is reworking; share it once that settles.
-pub fn agc(chunk: &mut [f32]) {
-    let peak = chunk.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
-    if peak == 0.0 {
-        return;
-    }
-    let rms = (chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32).sqrt();
-    let gain = (0.04 / rms).min(64.0).min(1.0 / peak);
-    chunk.iter_mut().for_each(|s| *s *= gain);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +115,5 @@ mod tests {
             committed_audio_end: Some(2640),
         };
         assert_eq!(texts(committed), ["NOW"]);
-        assert_eq!(lowercase("", "I'M SURE I IS", ""), "I'm sure I is");
     }
 }

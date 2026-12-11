@@ -1291,6 +1291,7 @@ dependencies = [
  "icu_properties",
  "serde_json",
  "sherpa-onnx",
+ "talktype-core",
 ]
 
 [[package]]

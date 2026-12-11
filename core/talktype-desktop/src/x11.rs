@@ -1,5 +1,6 @@
 //! X11: the focused window, the toggle hotkey, and typing with XTest.
 
+use std::collections::HashMap;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -105,6 +106,11 @@ pub struct X11 {
     active_window: u32,
     space: u8,
     remap: Remap,
+    /// The last text typed into each window.
+    // ponytail: X11 cannot read the field back, so a session started after the
+    // user moved the caret or cleared the field still adds a space. Fix with
+    // AT-SPI read-back (plan §4.5).
+    typed: HashMap<Window, String>,
 }
 
 impl X11 {
@@ -124,6 +130,7 @@ impl X11 {
             root,
             active_window,
             space: 0,
+            typed: HashMap::new(),
             remap: Remap {
                 scratch: Vec::new(),
                 used: Vec::new(),
@@ -385,6 +392,28 @@ impl Drop for X11 {
         if let Err(e) = self.restore_keymap() {
             eprintln!("could not restore the keymap: {e}");
         }
+    }
+}
+
+impl crate::Sink for X11 {
+    fn focused(&self) -> u32 {
+        X11::focused(self)
+    }
+
+    fn type_text(&mut self, window: u32, text: &str) -> std::result::Result<(), (usize, String)> {
+        let result = X11::type_text(self, window, text);
+        let sent = match &result {
+            Ok(()) => text,
+            Err((bytes, _)) => &text[..*bytes],
+        };
+        if !sent.is_empty() {
+            self.typed.insert(window, sent.to_owned());
+        }
+        result
+    }
+
+    fn typed_before(&self, window: u32) -> &str {
+        self.typed.get(&window).map_or("", String::as_str)
     }
 }
 

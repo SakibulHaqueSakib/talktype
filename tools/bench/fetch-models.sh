@@ -69,6 +69,18 @@ fi
 find "$cache/$model" -type f -print0 | sort -z | xargs -0 sha256sum
 sha256sum "$cache/silero_vad.onnx"
 
+# English online punctuation and casing (CNN-BiLSTM, Edge-Punct-Casing, Apache-2.0).
+punct=sherpa-onnx-online-punct-en-2024-08-06
+if [[ ! -d "$cache/$punct" ]]; then
+    fetch "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/$punct.tar.bz2" \
+        "$staging/$punct.tar.bz2"
+    echo "9f5e5a72c7d2829635bd074fce92b6bbd5b78da8a52e7ad8ed1be933f366b99d  $staging/$punct.tar.bz2" |
+        sha256sum --check --quiet
+    tar -xjf "$staging/$punct.tar.bz2" -C "$staging" "./$punct/model.int8.onnx" "./$punct/bpe.vocab"
+    mv -T "$staging/$punct" "$cache/$punct"
+fi
+find "$cache/$punct" -type f -print0 | sort -z | xargs -0 sha256sum
+
 bn=sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09
 zh=sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12
 bilingual=sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16

@@ -193,11 +193,26 @@ try:
     check("window text equals the committed transcript", typed == logged, f"committed {logged!r}")
     check("transcript is close to the reference", wer(reference, typed) <= 0.35,
           f"WER {wer(reference, typed):.0%}")
+    check("starts with a capital, no leading space", typed[:1].isupper(), repr(typed[:20]))
+    check("has punctuation", re.search(r"[.?!]", typed) and not typed.isupper(), repr(typed))
     check("dictation turned off", "dictation off" in output())
 
     play(clips[0])
     pump(1.0)
     check("nothing is typed while off", text(first) == typed)
+
+    # A second session in the same window carries on after the first.
+    hotkey()
+    pump(1.0)
+    play(clips[0])
+    hotkey()
+    pump(3.0)
+    added = text(first)[len(typed):]
+    check("next session adds a space after the earlier text",
+          text(first).startswith(typed) and added.startswith(" ") and not added.startswith("  "),
+          repr(added))
+    if typed.endswith((".", "?", "!")):
+        check("and starts a new sentence with a capital", added[1:2].isupper(), repr(added))
 
     # Focus change in the middle of dictation.
     clear(first)
@@ -218,11 +233,23 @@ try:
           wer(references[clips[1]], text(second)) <= 0.45,
           f"WER {wer(references[clips[1]], text(second)):.0%}")
 
+    # Ctrl+C in the middle of dictation, right as the speech ends.
+    focus(first)
+    clear(first)
+    hotkey()
+    pump(1.0)
+    play(clips[0])
     dictate.send_signal(signal.SIGINT)
-    try:
-        code = dictate.wait(5)
-    except subprocess.TimeoutExpired:
-        code = None
+    deadline = time.time() + 10
+    while dictate.poll() is None and time.time() < deadline:
+        pump(0.05)
+    pump(0.5)
+    code = dictate.poll()
+    flushed = text(first).strip()
+    print(f"     flushed:   {flushed}")
+    check("Ctrl+C during dictation types the last words",
+          wer(references[clips[0]], flushed) <= 0.35 and words(flushed)[-1:] == words(references[clips[0]])[-1:],
+          f"WER {wer(references[clips[0]], flushed):.0%}")
     check("Ctrl+C quits cleanly", code == 0, f"exit {code}")
     check("keymap still intact", run("xmodmap", "-pke") == keymap_before)
     print("\n--- talktype-dictate output ---\n" + output().replace("\r\x1b[K", "\n"))

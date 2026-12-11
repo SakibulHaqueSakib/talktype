@@ -10,3 +10,4 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 icu_properties = "2.4"
 serde_json = "1"
 sherpa-onnx = "2.0.4"
+talktype-core = { path = "../talktype-core" }

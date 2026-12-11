@@ -1,5 +1,7 @@
 //! Model-independent dictation policy and editor sink contract.
 
+pub mod agc;
+
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
@@ -280,6 +282,16 @@ impl CommitPolicy {
     /// prefix of a failed delivery. The sink handles read-back verification.
     pub fn ledger(&self) -> &str {
         &self.ledger
+    }
+
+    /// Record text already before the caret in the current editor, such as
+    /// what an earlier session typed there, so that the next commit is spaced
+    /// and formatted after it. Call right after `new` or `EditorChanged`; it
+    /// does nothing once the ledger has text.
+    pub fn seed_ledger(&mut self, before: &str) {
+        if self.ledger.is_empty() {
+            self.ledger = before.to_owned();
+        }
     }
 
     /// Text retained for Copy after editor changes or sink failures.
