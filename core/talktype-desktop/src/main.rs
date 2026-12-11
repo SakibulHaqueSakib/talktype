@@ -4,11 +4,12 @@
 mod asr;
 mod audio;
 mod punct;
+mod punct47;
 mod vad;
 mod x11;
 
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{
@@ -31,12 +32,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CHUNK: usize = SAMPLE_RATE as usize / 10;
 const MODELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/cache");
 const ASR_MODEL: &str = "sherpa-onnx-streaming-zipformer-en-2023-06-21";
-const PUNCT_MODEL: &str = "sherpa-onnx-online-punct-en-2024-08-06";
 const VAD_MODEL: &str = "silero_vad.onnx";
-const USAGE: &str = "Usage: talktype-dictate [--model <dir>]
+const USAGE: &str = "Usage: talktype-dictate [--punct 47|en] [--model <dir>]
        talktype-dictate --type <text>   type text into the focused window and exit
        talktype-dictate --transcribe [--no-vad] [--realtime] <wav>...
                                         print what dictating each file would type
+       talktype-dictate --punctuate [--whole]
+                                        punctuate lines of words from stdin as
+                                        dictation would (--whole: all at once)
+--punct picks the punctuation model: 47 (47 languages, default) or en (English).
 Ctrl+Shift+Space starts and stops dictation; Ctrl+C quits.";
 
 /// Where committed text goes.
@@ -56,9 +60,9 @@ struct Models {
 }
 
 impl Models {
-    fn load(asr_dir: &Path, gated: bool) -> Result<Self> {
+    fn load(asr_dir: &Path, gated: bool, punct: punct::Backend) -> Result<Self> {
         let cache = Path::new(MODELS);
-        punct::load(&cache.join(PUNCT_MODEL))?;
+        punct::load(punct, cache)?;
         Ok(Self {
             recognizer: asr::load(asr_dir)?,
             vad: gated
@@ -288,11 +292,11 @@ fn show_tail(text: &str) {
     let _ = std::io::stderr().flush();
 }
 
-fn dictate(model: PathBuf) -> Result<()> {
+fn dictate(model: PathBuf, punct: punct::Backend) -> Result<()> {
     let quit = Arc::new(AtomicBool::new(false));
     let flag = quit.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
-    let models = Models::load(&model, true)?;
+    let models = Models::load(&model, true, punct)?;
     let mut x = X11::connect()?;
     x.grab_hotkey()?;
     eprintln!("ready: Ctrl+Shift+Space starts and stops dictation, Ctrl+C quits");
@@ -363,8 +367,8 @@ impl Sink for Transcript {
 
 /// Run each file through a dictation session and print "name<TAB>typed text",
 /// then the CPU time used, not counting model loading.
-fn transcribe(files: &[PathBuf], gated: bool, realtime: bool) -> Result<()> {
-    let models = Models::load(&Path::new(MODELS).join(ASR_MODEL), gated)?;
+fn transcribe(files: &[PathBuf], gated: bool, realtime: bool, punct: punct::Backend) -> Result<()> {
+    let models = Models::load(&Path::new(MODELS).join(ASR_MODEL), gated, punct)?;
     let cpu_before = cpu_seconds()?;
     let mut audio_seconds = 0.0;
     for path in files {
@@ -396,6 +400,66 @@ fn transcribe(files: &[PathBuf], gated: bool, realtime: bool) -> Result<()> {
     Ok(())
 }
 
+/// Punctuate each stdin line (words separated by spaces, one utterance) the way
+/// dictation commits it: a word goes out once two more follow it, and the rest
+/// at the end. Reports the time per commit and the model's memory on stderr.
+fn punctuate(backend: punct::Backend, whole: bool) -> Result<()> {
+    let before_load = rss_mb()?;
+    punct::load(backend, Path::new(MODELS))?;
+    let loaded = rss_mb()?;
+    let mut times = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let words: Vec<String> = line?.split_whitespace().map(str::to_owned).collect();
+        if whole {
+            let marked = punct::mark(&words).ok_or("punctuation failed")?;
+            println!("{}", punct::join(&marked));
+            continue;
+        }
+        let mut typed = String::new();
+        let mut next = 0;
+        while next < words.len() {
+            let held = words.len() - next > punct::LOOKAHEAD;
+            let end = if held { next + 1 } else { words.len() };
+            let stable = punct::join(&words[next..end]);
+            let after = punct::join(&words[end..words.len().min(end + punct::LOOKAHEAD)]);
+            let start = Instant::now();
+            let chunk = punct::format(&typed, &stable, &after);
+            times.push(start.elapsed().as_secs_f64() * 1_000.0);
+            if !typed.is_empty() && punct::spaced(&words[next - 1], &chunk) {
+                typed.push(' ');
+            }
+            typed.push_str(&chunk);
+            next = end;
+        }
+        println!("{typed}");
+    }
+    times.sort_by(f64::total_cmp);
+    if let Some(max) = times.last() {
+        let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+        eprintln!(
+            "{} commits, ms per commit: p50 {:.1}, p95 {:.1}, max {max:.1}",
+            times.len(),
+            at(0.5),
+            at(0.95)
+        );
+    }
+    eprintln!(
+        "RSS MB: before load {before_load:.0}, loaded {loaded:.0}, after run {:.0}",
+        rss_mb()?
+    );
+    Ok(())
+}
+
+fn rss_mb() -> Result<f64> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let kb = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .ok_or("no VmRSS in /proc/self/status")?;
+    Ok(kb.parse::<f64>()? / 1024.0)
+}
+
 /// User plus system time of this process, all threads.
 fn cpu_seconds() -> Result<f64> {
     let stat = std::fs::read_to_string("/proc/self/stat")?;
@@ -418,10 +482,24 @@ fn type_once(text: &str) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut punct = punct::Backend::Multi;
+    if args.len() >= 2 && args[0] == "--punct" {
+        punct = match args[1].to_str() {
+            Some("47") => punct::Backend::Multi,
+            Some("en") => punct::Backend::English,
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
+        args.drain(..2);
+    }
     let result = match args.as_slice() {
-        [] => dictate(Path::new(MODELS).join(ASR_MODEL)),
-        [flag, dir] if flag == "--model" => dictate(dir.into()),
+        [] => dictate(Path::new(MODELS).join(ASR_MODEL), punct),
+        [flag, dir] if flag == "--model" => dictate(dir.into(), punct),
+        [flag] if flag == "--punctuate" => punctuate(punct, false),
+        [flag, whole] if flag == "--punctuate" && whole == "--whole" => punctuate(punct, true),
         [flag, rest @ ..] if flag == "--transcribe" => {
             let options = rest
                 .iter()
@@ -433,6 +511,7 @@ fn main() -> ExitCode {
                 &files,
                 !options.iter().any(|arg| arg == "--no-vad"),
                 options.iter().any(|arg| arg == "--realtime"),
+                punct,
             )
         }
         [flag, text] if flag == "--type" => match text.to_str() {

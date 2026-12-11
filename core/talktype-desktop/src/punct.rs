@@ -1,99 +1,169 @@
-//! English punctuation and casing (sherpa-onnx online CNN-BiLSTM), plugged
-//! into core's `format` hook: a chunk is decided once, when it commits.
+//! Punctuation and casing, plugged into core's `format` hook: a chunk is
+//! decided once, when it commits. Two backends: the 47-language model (plan
+//! §2.4) and sherpa-onnx's English-only one.
 
 use std::path::Path;
 use std::sync::OnceLock;
 
 use sherpa_onnx::{OnlinePunctuation, OnlinePunctuationConfig};
 
-use crate::Result;
+use crate::{Result, punct47::Punct47};
 
-/// Words after the chunk that the model may see (plan §2.4).
-const LOOKAHEAD: usize = 2;
+/// Words after the chunk that the model may see (plan §2.4). A Chinese
+/// character counts as a word, as the recognizers emit them.
+pub const LOOKAHEAD: usize = 2;
 /// Committed words the model sees before the chunk.
 const CONTEXT: usize = 30;
-const SENTENCE_END: [char; 3] = ['.', '?', '!'];
+const SENTENCE_END: [char; 10] = ['.', '?', '!', '।', '。', '？', '！', '؟', '።', '፧'];
+const OTHER_MARKS: [char; 9] = [',', ';', '¿', '，', '、', '・', '；', '،', '፣'];
+
+#[derive(Clone, Copy)]
+pub enum Backend {
+    /// punct_cap_seg_47_language through ONNX Runtime.
+    Multi,
+    /// sherpa-onnx online CNN-BiLSTM, English only.
+    English,
+}
+
+enum Model {
+    Multi(Punct47),
+    English(OnlinePunctuation),
+}
 
 /// Global because core's `format` hook is a plain function pointer.
-static MODEL: OnceLock<OnlinePunctuation> = OnceLock::new();
+static MODEL: OnceLock<Model> = OnceLock::new();
 
-pub fn load(dir: &Path) -> Result<()> {
-    let file = |name: &str| -> Result<Option<String>> {
-        let path = dir.join(name);
-        if !path.is_file() {
-            return Err(format!("missing model file {}", path.display()).into());
+pub fn load(backend: Backend, cache: &Path) -> Result<()> {
+    let model = match backend {
+        Backend::Multi => Model::Multi(Punct47::load(&cache.join("punct47"))?),
+        Backend::English => {
+            let dir = cache.join("sherpa-onnx-online-punct-en-2024-08-06");
+            let file = |name: &str| -> Result<Option<String>> {
+                let path = dir.join(name);
+                if !path.is_file() {
+                    return Err(format!("missing model file {}", path.display()).into());
+                }
+                Ok(Some(
+                    path.to_str().ok_or("model path must be UTF-8")?.into(),
+                ))
+            };
+            let mut config = OnlinePunctuationConfig::default();
+            config.model.cnn_bilstm = file("model.int8.onnx")?;
+            config.model.bpe_vocab = file("bpe.vocab")?;
+            Model::English(
+                OnlinePunctuation::create(&config).ok_or("could not create the punctuator")?,
+            )
         }
-        Ok(Some(
-            path.to_str().ok_or("model path must be UTF-8")?.into(),
-        ))
     };
-    let mut config = OnlinePunctuationConfig::default();
-    config.model.cnn_bilstm = file("model.int8.onnx")?;
-    config.model.bpe_vocab = file("bpe.vocab")?;
-    let model = OnlinePunctuation::create(&config).ok_or("could not create the punctuator")?;
     let _ = MODEL.set(model);
     Ok(())
+}
+
+/// Mark plain words: one marked word out for each word in, or None on failure.
+pub fn mark(words: &[String]) -> Option<Vec<String>> {
+    match MODEL.get()? {
+        Model::Multi(model) => model
+            .mark(words)
+            .map_err(|e| eprintln!("punctuation failed: {e}"))
+            .ok(),
+        Model::English(model) => {
+            let marked = model.add_punctuation(&words.join(" "))?;
+            Some(marked.split_whitespace().map(str::to_owned).collect())
+        }
+    }
 }
 
 /// Core's `format` hook: `before` is the text already typed, `stable` the raw
 /// words committing now, `after` the raw words heard after them.
 pub fn format(before: &str, stable: &str, after: &str) -> String {
-    format_with(
-        |text| MODEL.get().and_then(|model| model.add_punctuation(text)),
-        before,
-        stable,
-        after,
-    )
+    format_with(mark, before, stable, after)
 }
 
 fn format_with(
-    punctuate: impl Fn(&str) -> Option<String>,
+    punctuate: impl Fn(&[String]) -> Option<Vec<String>>,
     before: &str,
     stable: &str,
     after: &str,
 ) -> String {
-    // The model takes lower-case words without punctuation.
-    let plain = |text: &str| -> Vec<String> {
-        text.split_whitespace()
-            .map(|word| {
-                word.trim_matches(|c| matches!(c, '.' | ',' | '?' | '!'))
-                    .to_lowercase()
-            })
-            .filter(|word| !word.is_empty())
-            .collect()
-    };
-    let mut window = plain(before);
+    let mut window = words(before);
     window.drain(..window.len().saturating_sub(CONTEXT));
     let start = window.len();
-    let chunk = plain(stable);
+    let chunk = words(stable);
     let end = start + chunk.len();
     window.extend(chunk);
-    window.extend(plain(after).into_iter().take(LOOKAHEAD));
+    window.extend(words(after).into_iter().take(LOOKAHEAD));
 
-    let marked = punctuate(&window.join(" "));
-    let marked: Vec<&str> = marked.as_deref().unwrap_or("").split_whitespace().collect();
     // If the model failed or re-split the words, type them unmarked.
-    let marked: Vec<String> = if marked.len() == window.len() {
-        marked.iter().map(|word| word.to_string()).collect()
-    } else {
-        window.iter().map(|word| capital_i(word)).collect()
-    };
-    let mut words = marked[start..end].to_vec();
+    let marked = punctuate(&window)
+        .filter(|marked| marked.len() == window.len())
+        .unwrap_or_else(|| window.iter().map(|word| capital_i(word)).collect());
+    let mut chunk = marked[start..end].to_vec();
 
     // The first word's case has to agree with the punctuation already typed,
     // which can no longer change.
-    if let Some(first) = words.first_mut() {
+    if let Some(first) = chunk.first_mut() {
         let before = before.trim_end();
         if before.is_empty() || before.ends_with(SENTENCE_END) {
-            let mut chars = first.chars();
-            if let Some(c) = chars.next() {
-                *first = c.to_uppercase().chain(chars).collect();
+            // Skips a leading "¿".
+            if let Some((at, c)) = first.char_indices().find(|(_, c)| c.is_alphanumeric()) {
+                let upper: String = c.to_uppercase().collect();
+                first.replace_range(at..at + c.len_utf8(), &upper);
             }
         } else if start > 0 && marked[start - 1].ends_with(SENTENCE_END) {
             *first = capital_i(&first.to_lowercase());
         }
     }
-    words.join(" ")
+    join(&chunk)
+}
+
+/// The models take lower-case words without punctuation. Each Chinese
+/// character is a word of its own.
+fn words(text: &str) -> Vec<String> {
+    let mark = |c| SENTENCE_END.contains(&c) || OTHER_MARKS.contains(&c);
+    let mut out = Vec::new();
+    for token in text.split_whitespace() {
+        // Marks inside a word stay ("3.5"); Chinese text has no spaces to
+        // split at, so cut at its characters and full-width marks.
+        let mut rest = token;
+        while !rest.is_empty() {
+            let cut = rest
+                .char_indices()
+                .find(|&(_, c)| is_han(c) || (mark(c) && !c.is_ascii()));
+            let (head, tail) = rest.split_at(cut.map_or(rest.len(), |(at, _)| at));
+            let head = head.trim_matches(mark);
+            if !head.is_empty() {
+                out.push(head.to_lowercase());
+            }
+            let mut tail = tail.chars();
+            if let Some(c) = tail.next()
+                && is_han(c)
+            {
+                out.push(c.into());
+            }
+            rest = tail.as_str();
+        }
+    }
+    out
+}
+
+pub fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
+}
+
+/// Whether a space goes between two words: not between Chinese characters.
+pub fn spaced(left: &str, right: &str) -> bool {
+    !(left.chars().any(is_han) && right.chars().next().is_some_and(is_han))
+}
+
+pub fn join(words: &[String]) -> String {
+    let mut text = String::new();
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 && spaced(&words[i - 1], word) {
+            text.push(' ');
+        }
+        text.push_str(word);
+    }
+    text
 }
 
 /// Capitalise the pronoun "I" and its contractions in a lower-case word.
@@ -111,10 +181,10 @@ mod tests {
     #[test]
     fn marks_only_the_chunk_and_agrees_with_typed_text() {
         // A model that ends a sentence after "done" and capitalises the next word.
-        let model = |text: &str| {
+        let model = |words: &[String]| {
             let mut capital = true;
-            let words = text.split(' ').map(|word| {
-                let mut word = word.to_owned();
+            let marked = words.iter().map(|word| {
+                let mut word = word.clone();
                 if std::mem::replace(&mut capital, word == "done") {
                     word[..1].make_ascii_uppercase();
                 }
@@ -123,7 +193,7 @@ mod tests {
                 }
                 word
             });
-            Some(words.collect::<Vec<_>>().join(" "))
+            Some(marked.collect())
         };
         let run = |before, stable, after| format_with(model, before, stable, after);
         assert_eq!(run("", "WE ARE DONE", "NOW GO HOME"), "We are done.");
@@ -136,5 +206,19 @@ mod tests {
             format_with(|_| None, "so,", "I'M SURE IT IS", ""),
             "I'm sure it is"
         );
+    }
+
+    #[test]
+    fn chinese_characters_are_words() {
+        assert_eq!(
+            words("你好，世界。OK 3.5, ¿qué?"),
+            ["你", "好", "世", "界", "ok", "3.5", "qué"]
+        );
+        let echo = |words: &[String]| {
+            // The lookahead is two characters, not the whole tail.
+            assert_eq!(join(words), "他来了我们走吧");
+            Some(words.to_vec())
+        };
+        assert_eq!(format_with(echo, "他来了。", "我们", "走吧好吗"), "我们");
     }
 }

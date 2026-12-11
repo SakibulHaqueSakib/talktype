@@ -81,6 +81,18 @@ if [[ ! -d "$cache/$punct" ]]; then
 fi
 find "$cache/$punct" -type f -print0 | sort -z | xargs -0 sha256sum
 
+# 47-language punctuation and casing (Apache-2.0), dictation's default: fetched
+# and quantised to int8 by a script that needs its own Python venv.
+if [[ ! -f "$cache/punct47/vocab.tsv" ]]; then
+    venv=${TALKTYPE_ENV:-$HOME/.talktype-env}/venvs/punct
+    if [[ ! -x $venv/bin/python ]]; then
+        python3 -m venv "$venv"
+        "$venv/bin/pip" install --quiet -r tools/export/punct/requirements.txt
+    fi
+    "$venv/bin/python" tools/export/punct/export.py
+fi
+sha256sum "$cache/punct47/model.int8.onnx" "$cache/punct47/vocab.tsv"
+
 bn=sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09
 zh=sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12
 bilingual=sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16

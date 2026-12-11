@@ -11,6 +11,9 @@ path = "src/main.rs"
 [dependencies]
 cpal = "0.18"
 ctrlc = { version = "3.5", features = ["termination"] }
+# No ONNX Runtime of its own ("alternative-backend"): punct47.rs hands it the
+# one that sherpa-onnx links.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "alternative-backend", "api-24"] }
 rtrb = "0.4"
 sherpa-onnx = "2.0.4"
 talktype-core = { path = "../talktype-core" }

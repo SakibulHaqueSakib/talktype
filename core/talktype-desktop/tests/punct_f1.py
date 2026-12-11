@@ -5,7 +5,8 @@ Runs `talktype-dictate --transcribe` (the live pipeline, fed from files), aligns
 its words to the reference transcripts and scores the mark after each word.
 Casing is scored on correctly recognised words; "positive" means it has a capital.
 
-Run after a release build: python3 core/talktype-desktop/tests/punct_f1.py [--no-vad]
+Run after a release build: python3 core/talktype-desktop/tests/punct_f1.py [--punct en] [--no-vad]
+(For all five languages, text only, see tools/bench/punct_g11.py.)
 or score a saved --transcribe output: punct_f1.py --score <file.tsv>
 """
 import re
@@ -83,7 +84,9 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--score"]:
         output = Path(sys.argv[2]).read_text(encoding="utf-8")
     else:
+        args = sys.argv[1:]
+        punct = args[:2] if args[:1] == ["--punct"] else []
         output = subprocess.run(
-            [BIN, "--transcribe", *sys.argv[1:], *(str(FLEURS / name) for name in references)],
+            [BIN, *punct, "--transcribe", *args[len(punct):], *(str(FLEURS / name) for name in references)],
             capture_output=True, text=True, check=True).stdout
     score(references, dict(line.split("\t", 1) for line in output.splitlines()))
