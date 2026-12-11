@@ -454,7 +454,7 @@ Accessible in **1 tap/click** from the Mobile Keyboard top bar, Desktop Overlay 
   * **Reversing a Pair (`⇄` Swap)**: Because `Spanish → Bengali` uses Spanish speech recognition and `es → en → bn` translation, reversing to `Bengali → Spanish` additionally requires *Bengali speech recognition* and the reverse `bn → en → es` translation legs. If the reverse direction is missing packs, the swap button shows `[⇄ ↓ Need 65 MB]` and offers a 1-click download (on iOS keyboard, clearly prompts: *"Open TalkType → Models to download Bengali → Spanish"*).
 * **Cantonese Translation Gating & Honest Script Labeling**:
   * Dictation (Speech-to-Text) is selectable for all 5 languages once their speech pack is installed.
-  * **Cantonese Translation (`粵語 ↔ Any`)**: Shown explicitly as **`Unavailable`** (disabled with a clear inline explanation rather than failing or silently mistranslating) until the Cantonese translation route passes accuracy validation. If a validated route outputs **Standard Written Chinese (Traditional HK)** for Cantonese target translation rather than colloquial Cantonese (`嘅`, `咗`, `佢`), both the picker and preview badge label it explicitly as **`粵語 — Standard Written Chinese (HK) / 書面語`**.
+  * **Cantonese Translation (`粵語 ↔ Any`)**: Shown explicitly as **`Unavailable`** (disabled with a clear inline explanation rather than failing or silently mistranslating) until the Cantonese translation route passes accuracy validation. Translation into Cantonese outputs **Standard Written Chinese (Traditional HK)**, not colloquial Cantonese (`嘅`, `咗`, `佢`) (user decision, 2026-12-11), so both the picker and preview badge label it explicitly as **`粵語 — Standard Written Chinese (HK) / 書面語`**.
 
 ---
 

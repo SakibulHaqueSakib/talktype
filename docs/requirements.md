@@ -24,6 +24,7 @@ A desktop and mobile app whose main use is **keyboard input**: the user speaks a
 
 ## Languages
 English, Bengali, Spanish, Chinese (Mandarin), Cantonese. Recognition for all five, and translation between any pair of them.
+- Translation **into Cantonese** outputs standard written Chinese (HK Traditional characters), not colloquial written Cantonese (decided 2026-12-11).
 
 ## Input behaviour
 - **Desktop**: system-wide. A hotkey starts or stops dictation and text is typed into the focused window of any app.

@@ -173,7 +173,7 @@ Chinese output is converted with OpenCC to the user's script. Mandarin defaults 
     - **(R-a)** Bergamot zh-Hant + OpenCC + a colloquial-Cantonese lexicon (佢→他, 嘅→的, 唔→不, 咗→了 …). Mandarin↔Cantonese becomes OpenCC + lexicon only.
     - **(R-b)** A small Cantonese-capable instruct LLM, Qwen3 (Apache-2.0): 0.6B on phones, 1.7B on desktop, int4 through llama.cpp (MIT). Used only for the Cantonese directions. It probably breaks the phone memory bar, so the likely outcome is Cantonese translation on desktop only. G5 decides.
   - **If neither route passes:** those directions stay unavailable in v1, and the user is told "any pair" is not yet met. A later track would train Cantonese↔en and Cantonese↔zh Bergamot students with Mozilla's training pipeline, using an Apache-2.0 LLM as teacher.
-- **Cantonese output form: PENDING THE USER'S DECISION (Q1).** The default for now is standard written Chinese in HK Traditional characters, labelled that way in the UI. Colloquial written Cantonese (嘅/咗/佢) is possible only through R-b or a trained model.
+- **Cantonese output form: standard written Chinese (decided by the user, 2026-12-11; Q1).** Translation into Cantonese outputs standard written Chinese in HK Traditional characters, labelled that way in the UI. Colloquial written Cantonese (嘅/咗/佢) is out of scope for v1. This makes route R-a (Bergamot zh-Hant + OpenCC) the natural fit for Cantonese as the target; Cantonese as the source still needs the colloquial lexicon or R-b.
 - **Latency (est.):** 10–30 ms per sentence per Bergamot direction on desktop, 30–80 ms on a phone. A pivot doubles it. RAM ~30–40 MB per loaded direction.
 
 ### 2.6 Other models
@@ -564,7 +564,7 @@ M0 builds **vertical slices** (finding 11): the iOS host + extension end to end 
 
 | # | Question | Default |
 |---|---|---|
-| **Q1** | **Cantonese output form (the user's decision):** standard written Chinese, or colloquial written Cantonese? | **PENDING THE USER'S DECISION.** Default: standard written Chinese in HK Traditional characters, clearly labelled. Cantonese translation is unavailable until G5 passes. Colloquial output needs R-b or a trained model. |
+| **Q1** | **Cantonese output form:** standard written Chinese, or colloquial written Cantonese? | **Decided by the user (2026-12-11): standard written Chinese** in HK Traditional characters, clearly labelled. Cantonese translation is unavailable until G5 passes. Colloquial output is out of scope for v1. |
 | Q2 | Mandarin script | By system locale, with a setting |
 | Q3 | Mobile keyboard scope | Voice-first plus a basic typing layer and a switch key. Bengali and Chinese typing layouts after v1. |
 | Q4 | Do OS SDKs and OS-provided web views (including WebView2 on Windows) count as "platform", not as chosen dependencies (§1.2)? | Yes |
