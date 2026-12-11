@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["talktype-core", "talktype-cli"]
+members = ["talktype-core", "talktype-cli", "talktype-desktop"]
 
 [workspace.package]
 edition = "2024"

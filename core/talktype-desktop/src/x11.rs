@@ -1,0 +1,439 @@
+//! X11: the focused window, the toggle hotkey, and typing with XTest.
+
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use x11rb::connection::Connection;
+use x11rb::protocol::Event;
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{
+    AtomEnum, ConnectionExt as _, GrabMode, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, ModMask, Window,
+};
+use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::rust_connection::RustConnection;
+
+use crate::Result;
+
+const SPACE: u32 = 0x20;
+const SHIFT_L: u32 = 0xffe1;
+const CORE_KEYBOARD: u16 = 0x100;
+/// Time for clients to reload the keymap before the remapped key arrives.
+const REMAP_SETTLE: Duration = Duration::from_millis(30);
+/// Time for clients to handle a key before its keycode changes meaning.
+const REUSE_SETTLE: Duration = Duration::from_millis(300);
+/// How long typing waits for the user to let go of Ctrl, Shift, Alt or Super.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn keysym(c: char) -> Option<u32> {
+    match c {
+        '\n' => Some(0xff0d),
+        '\t' => Some(0xff09),
+        c if c.is_control() => None,
+        ' '..='~' | '\u{a0}'..='\u{ff}' => Some(c.into()),
+        c => Some(0x0100_0000 | u32::from(c)),
+    }
+}
+
+/// The server's core keyboard mapping.
+struct Keymap {
+    first: u8,
+    per_key: usize,
+    syms: Vec<u32>,
+}
+
+impl Keymap {
+    fn keys(&self) -> impl Iterator<Item = (u8, &[u32])> {
+        (self.first..=u8::MAX).zip(self.syms.chunks_exact(self.per_key))
+    }
+
+    /// A keycode, and whether Shift is needed, that types `sym` in the first
+    /// layout group. Scratch keycodes are the remapper's business.
+    fn find(&self, sym: u32, scratch: &[u8]) -> Option<(u8, bool)> {
+        [false, true].into_iter().find_map(|shift| {
+            self.keys()
+                .find(|(code, syms)| {
+                    !scratch.contains(code) && syms.get(usize::from(shift)) == Some(&sym)
+                })
+                .map(|(code, _)| (code, shift))
+        })
+    }
+
+    fn unused(&self) -> Vec<u8> {
+        self.keys()
+            .filter(|(_, syms)| syms.iter().all(|&s| s == 0))
+            .map(|(code, _)| code)
+            .collect()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Slot {
+    /// The keycode already types the symbol.
+    Ready(u8),
+    /// Map a keycode first. `reused` means it recently typed something else.
+    Map { code: u8, reused: bool },
+}
+
+/// Lends unused keycodes to symbols that are not on the keyboard, recycling
+/// the least recently typed one.
+struct Remap {
+    scratch: Vec<u8>,
+    /// (symbol, keycode), least recently used first.
+    used: Vec<(u32, u8)>,
+}
+
+impl Remap {
+    fn slot(&mut self, sym: u32) -> Option<Slot> {
+        if let Some(i) = self.used.iter().position(|&(s, _)| s == sym) {
+            let entry = self.used.remove(i);
+            self.used.push(entry);
+            return Some(Slot::Ready(entry.1));
+        }
+        let (code, reused) = match self.scratch.get(self.used.len()) {
+            Some(&code) => (code, false),
+            None if self.used.is_empty() => return None,
+            None => (self.used.remove(0).1, true),
+        };
+        self.used.push((sym, code));
+        Some(Slot::Map { code, reused })
+    }
+}
+
+pub struct X11 {
+    conn: RustConnection,
+    root: Window,
+    active_window: u32,
+    space: u8,
+    remap: Remap,
+}
+
+impl X11 {
+    pub fn connect() -> Result<Self> {
+        let (conn, screen) = x11rb::connect(None)?;
+        let root = conn.setup().roots[screen].root;
+        conn.xtest_get_version(2, 2)?.reply()?;
+        if !conn.xkb_use_extension(1, 0)?.reply()?.supported {
+            return Err("the X server has no XKB extension".into());
+        }
+        let active_window = conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+            .reply()?
+            .atom;
+        let mut this = Self {
+            conn,
+            root,
+            active_window,
+            space: 0,
+            remap: Remap {
+                scratch: Vec::new(),
+                used: Vec::new(),
+            },
+        };
+        let keymap = this.keymap()?;
+        this.remap.scratch = keymap.unused();
+        (this.space, _) = keymap
+            .find(SPACE, &[])
+            .ok_or("no space key on this keyboard")?;
+        Ok(this)
+    }
+
+    /// The window the window manager reports as focused, or 0.
+    pub fn focused(&self) -> u32 {
+        let read = || -> Result<Option<u32>> {
+            let reply = self
+                .conn
+                .get_property(false, self.root, self.active_window, AtomEnum::WINDOW, 0, 1)?
+                .reply()?;
+            Ok(reply.value32().and_then(|mut v| v.next()))
+        };
+        read().ok().flatten().unwrap_or(0)
+    }
+
+    /// Grab Ctrl+Shift+Space everywhere, with or without Caps and Num Lock.
+    pub fn grab_hotkey(&self) -> Result<()> {
+        let base = ModMask::CONTROL | ModMask::SHIFT;
+        for locks in [
+            ModMask::default(),
+            ModMask::LOCK,
+            ModMask::M2,
+            ModMask::LOCK | ModMask::M2,
+        ] {
+            self.conn
+                .grab_key(
+                    false,
+                    self.root,
+                    base | locks,
+                    self.space,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )?
+                .check()
+                .map_err(|e| format!("cannot grab Ctrl+Shift+Space (already taken?): {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Whether the hotkey was pressed since the last call. Waits for its
+    /// release, so that key repeat does not toggle again.
+    pub fn hotkey_pressed(&self) -> Result<bool> {
+        let mut pressed = false;
+        while let Some(event) = self.conn.poll_for_event()? {
+            pressed |= matches!(event, Event::KeyPress(_));
+        }
+        if pressed {
+            // Still held after the timeout is not fatal: typing waits again.
+            let _ = self.wait_released();
+            while self.conn.poll_for_event()?.is_some() {}
+        }
+        Ok(pressed)
+    }
+
+    /// Type `text` into `window`. On failure, returns how many bytes of
+    /// `text` were typed, and why it stopped.
+    pub fn type_text(
+        &mut self,
+        window: u32,
+        text: &str,
+    ) -> std::result::Result<(), (usize, String)> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if window == 0 {
+            return Err((0, "no focused window".into()));
+        }
+        let fail = |at| move |e: Box<dyn std::error::Error>| (at, e.to_string());
+        self.wait_released().map_err(fail(0))?;
+        let keymap = self.keymap().map_err(fail(0))?;
+        // A layout change may have wiped our scratch keys.
+        let stale = self.remap.used.iter().any(|&(sym, code)| {
+            keymap
+                .keys()
+                .any(|(c, syms)| c == code && syms.first() != Some(&sym))
+        });
+        if stale {
+            self.remap.used.clear();
+        }
+        let state = self.keyboard_state().map_err(fail(0))?;
+        // Caps Lock would flip the case of everything typed.
+        let caps = state.locked_mods.contains(ModMask::LOCK);
+        if caps {
+            self.set_caps_lock(false).map_err(fail(0))?;
+        }
+        let first_group = u8::from(state.group) == 0;
+        let mut result = Ok(());
+        for (at, c) in text.char_indices() {
+            result = self
+                .type_char(window, c, &keymap, first_group)
+                .map_err(fail(at));
+            if result.is_err() {
+                break;
+            }
+        }
+        if caps {
+            let _ = self.set_caps_lock(true);
+        }
+        result
+    }
+
+    fn type_char(
+        &mut self,
+        window: u32,
+        c: char,
+        keymap: &Keymap,
+        first_group: bool,
+    ) -> Result<()> {
+        let sym = keysym(c).ok_or_else(|| format!("cannot type control character {c:?}"))?;
+        // With another layout group active, the keymap columns we read do not
+        // apply; a scratch key types the same in every group.
+        let on_keyboard = keymap
+            .find(sym, &self.remap.scratch)
+            .filter(|_| first_group);
+        let (code, shift) = match on_keyboard {
+            Some(key) => key,
+            None => (self.scratch_key(sym, keymap.per_key)?, false),
+        };
+        // Checked per character: a held Ctrl would turn text into shortcuts,
+        // and the user may switch windows halfway through.
+        self.wait_released()?;
+        if self.focused() != window {
+            return Err("focus changed".into());
+        }
+        let shift = shift
+            .then(|| {
+                keymap
+                    .find(SHIFT_L, &self.remap.scratch)
+                    .ok_or("no Shift key")
+            })
+            .transpose()?;
+        if let Some((shift, _)) = shift {
+            self.key(KEY_PRESS_EVENT, shift)?;
+        }
+        self.key(KEY_PRESS_EVENT, code)?;
+        self.key(KEY_RELEASE_EVENT, code)?;
+        if let Some((shift, _)) = shift {
+            self.key(KEY_RELEASE_EVENT, shift)?;
+        }
+        self.sync()
+    }
+
+    fn scratch_key(&mut self, sym: u32, per_key: usize) -> Result<u8> {
+        match self.remap.slot(sym).ok_or("no unused keycode to remap")? {
+            Slot::Ready(code) => Ok(code),
+            Slot::Map { code, reused } => {
+                if reused {
+                    sleep(REUSE_SETTLE);
+                }
+                // Same symbol with and without Shift.
+                let mut syms = vec![0; per_key.max(2)];
+                syms[..2].fill(sym);
+                self.conn
+                    .change_keyboard_mapping(1, code, syms.len() as u8, &syms)?
+                    .check()?;
+                sleep(REMAP_SETTLE);
+                Ok(code)
+            }
+        }
+    }
+
+    /// Give the borrowed keycodes back.
+    pub fn restore_keymap(&mut self) -> Result<()> {
+        if self.remap.used.is_empty() {
+            return Ok(());
+        }
+        sleep(REUSE_SETTLE);
+        for (_, code) in self.remap.used.drain(..) {
+            self.conn
+                .change_keyboard_mapping(1, code, 2, &[0, 0])?
+                .check()?;
+        }
+        self.sync()
+    }
+
+    fn keymap(&self) -> Result<Keymap> {
+        let setup = self.conn.setup();
+        let first = setup.min_keycode;
+        let reply = self
+            .conn
+            .get_keyboard_mapping(first, setup.max_keycode - first + 1)?
+            .reply()?;
+        Ok(Keymap {
+            first,
+            per_key: reply.keysyms_per_keycode.into(),
+            syms: reply.keysyms,
+        })
+    }
+
+    fn keyboard_state(&self) -> Result<xkb::GetStateReply> {
+        Ok(self.conn.xkb_get_state(CORE_KEYBOARD)?.reply()?)
+    }
+
+    fn set_caps_lock(&self, on: bool) -> Result<()> {
+        let locked = if on {
+            ModMask::LOCK
+        } else {
+            ModMask::default()
+        };
+        self.conn
+            .xkb_latch_lock_state(
+                CORE_KEYBOARD,
+                ModMask::LOCK,
+                locked,
+                false,
+                xkb::Group::M1,
+                ModMask::default(),
+                false,
+                0,
+            )?
+            .check()?;
+        Ok(())
+    }
+
+    /// Wait until no modifier and no space key is held (the hotkey included).
+    fn wait_released(&self) -> Result<()> {
+        let held = ModMask::SHIFT | ModMask::CONTROL | ModMask::M1 | ModMask::M4 | ModMask::M5;
+        let space = self.space;
+        let start = Instant::now();
+        loop {
+            let mods = self.keyboard_state()?.mods;
+            let keys = self.conn.query_keymap()?.reply()?.keys;
+            let space_down = keys[usize::from(space / 8)] & (1 << (space % 8)) != 0;
+            if u16::from(mods) & u16::from(held) == 0 && !space_down {
+                return Ok(());
+            }
+            if start.elapsed() > RELEASE_TIMEOUT {
+                return Err("a modifier key or Space is still held down".into());
+            }
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn key(&self, kind: u8, code: u8) -> Result<()> {
+        self.conn
+            .xtest_fake_input(kind, code, 0, x11rb::NONE, 0, 0, 0)?;
+        Ok(())
+    }
+
+    /// Round trip, so that earlier requests have taken effect.
+    fn sync(&self) -> Result<()> {
+        self.conn.get_input_focus()?.reply()?;
+        Ok(())
+    }
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        if let Err(e) = self.restore_keymap() {
+            eprintln!("could not restore the keymap: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keysyms_follow_the_x11_unicode_rule() {
+        assert_eq!(keysym('a'), Some(0x61));
+        assert_eq!(keysym('é'), Some(0xe9));
+        assert_eq!(keysym('€'), Some(0x0100_20ac));
+        assert_eq!(keysym('😀'), Some(0x0101_f600));
+        assert_eq!(keysym('\n'), Some(0xff0d));
+        assert_eq!(keysym('\u{7}'), None);
+    }
+
+    #[test]
+    fn keymap_finds_shifted_keys_and_unused_codes() {
+        let keymap = Keymap {
+            first: 8,
+            per_key: 2,
+            // 8: a/A, 9: unused, 10: 1/!, 11: scratch currently mapped to é.
+            syms: vec![0x61, 0x41, 0, 0, 0x31, 0x21, 0xe9, 0xe9],
+        };
+        assert_eq!(keymap.find(0x61, &[]), Some((8, false)));
+        assert_eq!(keymap.find(0x21, &[]), Some((10, true)));
+        assert_eq!(keymap.find(0xe9, &[9, 11]), None);
+        assert_eq!(keymap.unused(), [9]);
+    }
+
+    #[test]
+    fn remap_reuses_mappings_and_recycles_the_oldest() {
+        let mut remap = Remap {
+            scratch: vec![90, 91],
+            used: Vec::new(),
+        };
+        let map = |code, reused| Some(Slot::Map { code, reused });
+        assert_eq!(remap.slot(1), map(90, false));
+        assert_eq!(remap.slot(2), map(91, false));
+        assert_eq!(remap.slot(1), Some(Slot::Ready(90)));
+        // 2 is now the least recently used.
+        assert_eq!(remap.slot(3), map(91, true));
+        assert_eq!(remap.slot(2), map(90, true));
+        assert_eq!(remap.slot(3), Some(Slot::Ready(91)));
+        remap = Remap {
+            scratch: Vec::new(),
+            used: Vec::new(),
+        };
+        assert_eq!(remap.slot(1), None);
+    }
+}
