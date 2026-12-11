@@ -1,11 +1,27 @@
 //! Model-independent dictation policy and editor sink contract.
 
-use std::{collections::VecDeque, ops::Range};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::Range,
+};
 
+/// Identifies an editor input session, including its focus lifetime.
 pub type EditorId = u64;
 pub type Seq = u64;
+pub type Generation = u64;
 /// Milliseconds on the same audio clock for the recognizer and wake detector.
 pub type AudioTime = u64;
+
+/// The alignment of the open dictation segment. Retain the generation of the
+/// audio being decoded. Already emitted commits reserve their words while the
+/// sink acknowledgment is in flight.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capture {
+    pub generation: Generation,
+    pub committed_words: usize,
+    /// End of the last reserved word when it has timestamps.
+    pub committed_audio_end: Option<AudioTime>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextOp {
@@ -66,18 +82,37 @@ impl Word {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// Full hypothesis for the current utterance. Adapters must preserve the
-    /// positions of already committed words, whose text may still change.
-    Hypothesis(Vec<Word>),
-    Endpoint,
+    /// Supply only the suffix after the reserved text in `Capture`. Align
+    /// against its audio boundary or track the corresponding text in the
+    /// decoder when timestamps are unavailable. Re-segmentation of the
+    /// reserved text does not change which words belong in the suffix.
+    /// Keep the capture token used for alignment when publishing the result.
+    Hypothesis(Capture, Vec<Word>),
+    Endpoint(Generation),
     Stop,
     Cancel,
     EditorChanged(EditorId),
+    /// Close the input generation and wait for a final decode clipped at the
+    /// key-down boundary. Command audio goes to the command parser.
     CmdDown(AudioTime),
+    /// Final aligned suffix decoded from audio ending at key-down. Use the
+    /// generation and alignment that were current just before `CmdDown`.
+    CmdFinalized(Generation, Vec<Word>),
     WakeFired(AudioTime),
     /// Publish relevant wake detections before advancing this watermark.
     WakeProcessed(AudioTime),
+    /// After Stop, the detector has consumed all captured audio and published
+    /// every wake detection it can make at end of input.
+    WakeDrained,
     Sink(SinkAck),
+    /// After a verified erase or reinsert, report the before and read-back
+    /// after snapshots of the ledger text in sink order. Refusals send no
+    /// confirmation. Report any earlier TextOp acknowledgments first.
+    EditConfirmed {
+        editor: EditorId,
+        before: String,
+        after: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,13 +202,14 @@ pub struct Config {
 struct Segment {
     words: Vec<Word>,
     committed: usize,
+    committed_audio_end: Option<AudioTime>,
     agreed: usize,
     closed: bool,
+    command_cut: Option<(Generation, AudioTime)>,
 }
 
 impl Segment {
-    fn update(&mut self, hypothesis: Vec<Word>) {
-        let mut words: Vec<_> = hypothesis.into_iter().skip(self.committed).collect();
+    fn update(&mut self, mut words: Vec<Word>) {
         self.agreed = 0;
         for (old, new) in self.words.iter().zip(&mut words) {
             if old.text != new.text {
@@ -186,16 +222,29 @@ impl Segment {
     }
 }
 
-/// Feed events in order and apply each returned op exactly once. The sink must
-/// reject ops for stale editors. At most one op per editor is awaiting an ack.
+struct RetiredCommit {
+    stable: String,
+    tail: String,
+}
+
+/// Feed events in order and acknowledge every op, including dropped ops.
+/// Synchronize the sink's application decision with Cancel and editor changes
+/// by calling `can_apply` at delivery. One op may be pending for the current
+/// editor while retired commits await their acknowledgments.
 pub struct CommitPolicy {
     config: Config,
     editor: EditorId,
+    generation: Generation,
     next_seq: Seq,
     segments: VecDeque<Segment>,
     wake_processed: AudioTime,
+    stopping: bool,
+    wake_drained: bool,
     owned: String,
     pending: Option<TextOp>,
+    invalidated_through: Seq,
+    clear_after_cancel: bool,
+    retired: BTreeMap<Seq, RetiredCommit>,
     ledger: String,
     translated_source: String,
     undelivered: Vec<String>,
@@ -208,11 +257,17 @@ impl CommitPolicy {
         Self {
             config,
             editor,
+            generation: 0,
             next_seq: 1,
             segments: VecDeque::new(),
             wake_processed: 0,
+            stopping: false,
+            wake_drained: false,
             owned: String::new(),
             pending: None,
+            invalidated_through: 0,
+            clear_after_cancel: false,
+            retired: BTreeMap::new(),
             ledger: String::new(),
             translated_source: String::new(),
             undelivered: Vec::new(),
@@ -236,6 +291,30 @@ impl CommitPolicy {
         self.failure.as_deref()
     }
 
+    /// Start a decoder input stream using this generation. Refresh its
+    /// alignment before building each suffix. A fresh generation may receive
+    /// dictation after command capture has finished.
+    pub fn capture(&self) -> Capture {
+        let open = self.segments.back().filter(|segment| !segment.closed);
+        Capture {
+            generation: self.generation,
+            committed_words: open.map_or(0, |segment| segment.committed),
+            committed_audio_end: open.and_then(|segment| segment.committed_audio_end),
+        }
+    }
+
+    /// Check immediately before applying a queued op, in the same serialized
+    /// step as application. A rejected op reports Fail with an empty prefix.
+    /// An op applied before cancellation still reports its actual delivery.
+    pub fn can_apply(&self, op: &TextOp) -> bool {
+        self.editor == op.editor
+            && op.seq > self.invalidated_through
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.seq == op.seq)
+    }
+
     pub fn preview(&self) -> String {
         let mut preview = self.translated_source.clone();
         self.config
@@ -246,41 +325,86 @@ impl CommitPolicy {
 
     pub fn handle(&mut self, event: Event) -> Option<TextOp> {
         match event {
-            Event::Hypothesis(words) if !self.typing_stopped => {
+            Event::Hypothesis(capture, words)
+                if !self.typing_stopped && capture == self.capture() =>
+            {
                 if self.segments.back().is_none_or(|segment| segment.closed) {
                     self.segments.push_back(Segment::default());
                 }
                 self.segments.back_mut().unwrap().update(words);
             }
-            Event::Endpoint => self.close_segment(),
+            Event::Endpoint(generation) if generation == self.generation => self.close_capture(),
             Event::Stop => {
-                self.close_segment();
+                self.close_capture();
                 self.typing_stopped = true;
+                self.stopping = true;
             }
             Event::Cancel => {
                 self.segments.clear();
+                self.generation += 1;
                 self.typing_stopped = true;
+                self.invalidated_through = self.next_seq - 1;
+                // Dropping an op can leave the preceding owned span in place
+                // even when the dropped op would have cleared it.
+                self.clear_after_cancel |= self.pending.is_some() || !self.owned.is_empty();
             }
             Event::EditorChanged(editor) if editor != self.editor => self.change_editor(editor),
-            // A straddling word belongs to the command side. Without timestamps
-            // the first observation is the conservative cutoff.
-            Event::CmdDown(at) | Event::WakeFired(at) => self.cut_at(at),
+            Event::CmdDown(at) if !self.typing_stopped => {
+                if self.segments.back().is_none_or(|segment| segment.closed) {
+                    self.segments.push_back(Segment::default());
+                }
+                self.segments.back_mut().unwrap().command_cut = Some((self.generation, at));
+                self.close_capture();
+            }
+            Event::CmdFinalized(generation, mut words) => {
+                if let Some(segment) = self.segments.iter_mut().find(|segment| {
+                    segment
+                        .command_cut
+                        .is_some_and(|(cut, _)| cut == generation)
+                }) {
+                    let (_, at) = segment.command_cut.take().unwrap();
+                    // A timestamp-free word may first appear after key-down
+                    // even though the decoder only heard pre-command audio.
+                    words.truncate(
+                        words
+                            .iter()
+                            .position(|word| {
+                                word.timestamps.as_ref().is_some_and(|time| time.end > at)
+                            })
+                            .unwrap_or(words.len()),
+                    );
+                    segment.update(words);
+                }
+            }
+            Event::WakeFired(at) => self.cut_at(at),
             Event::WakeProcessed(at) => self.wake_processed = self.wake_processed.max(at),
+            Event::WakeDrained if self.stopping => self.wake_drained = true,
             Event::Sink(ack) => self.acknowledge(ack),
+            Event::EditConfirmed {
+                editor,
+                before,
+                after,
+            } if editor == self.editor && before == self.ledger => {
+                self.ledger = after;
+            }
             _ => {}
         }
         self.advance()
     }
 
-    fn close_segment(&mut self) {
+    fn close_capture(&mut self) {
         if let Some(segment) = self.segments.back_mut() {
             segment.closed = true;
         }
+        self.generation += 1;
     }
 
     fn cut_at(&mut self, at: AudioTime) {
-        self.close_segment();
+        self.close_capture();
         for (index, segment) in self.segments.iter_mut().enumerate() {
+            if segment.command_cut.is_some_and(|(_, end)| end > at) {
+                segment.command_cut = None;
+            }
             if let Some(first_excluded) = segment.words.iter().position(|word| word.end() > at) {
                 segment.words.truncate(first_excluded);
                 self.segments.truncate(index + 1);
@@ -299,39 +423,53 @@ impl CommitPolicy {
         text
     }
 
-    fn remember_undelivered(&mut self, final_chunk: &str, prefix: &str) {
-        let missing = &final_chunk[prefix.len()..];
+    fn copy_tail(&self, final_chunk: &str) -> String {
         let queued = self.queued_text();
-        let mut text = missing.to_owned();
-        if self.config.translation.is_some() {
-            // Preserve target output and queued source independently for Copy.
-            if !text.is_empty() {
-                self.undelivered.push(text);
-            }
-            text = queued;
-        } else if !queued.is_empty() {
-            let before = if final_chunk.is_empty() {
-                &self.ledger
-            } else {
-                final_chunk
-            };
-            text.push_str(&self.config.language.join(before, &queued));
+        if queued.is_empty() || self.config.translation.is_some() {
+            return queued;
         }
-        if !text.is_empty() {
-            self.undelivered.push(text);
+        let before = if final_chunk.is_empty() {
+            &self.ledger
+        } else {
+            final_chunk
+        };
+        self.config.language.join(before, &queued)
+    }
+
+    fn save_for_copy(&mut self, missing: &str, tail: String) {
+        if !missing.is_empty() && self.config.translation.is_none() {
+            self.undelivered.push([missing, &tail].concat());
+            return;
         }
-        self.segments.clear();
+        // Translated output and queued source stay separate.
+        if !missing.is_empty() {
+            self.undelivered.push(missing.to_owned());
+        }
+        if !tail.is_empty() {
+            self.undelivered.push(tail);
+        }
     }
 
     fn change_editor(&mut self, editor: EditorId) {
-        let pending = self.pending.take();
-        let final_chunk = match pending.as_ref().map(|op| &op.kind) {
-            Some(TextOpKind::Commit { stable, .. }) => stable,
-            _ => "",
-        };
-        self.remember_undelivered(final_chunk, "");
+        if let Some(TextOp {
+            seq,
+            kind: TextOpKind::Commit { stable, .. },
+            ..
+        }) = self
+            .pending
+            .take()
+            .filter(|op| op.seq > self.invalidated_through)
+        {
+            let tail = self.copy_tail(&stable);
+            self.retired.insert(seq, RetiredCommit { stable, tail });
+        } else {
+            self.save_for_copy("", self.copy_tail(""));
+        }
+        self.segments.clear();
+        self.generation += 1;
         self.editor = editor;
         self.owned.clear();
+        self.clear_after_cancel = false;
         self.ledger.clear();
         self.translated_source.clear();
     }
@@ -345,6 +483,10 @@ impl CommitPolicy {
                 reason,
             } => (seq, delivered_prefix, Some(reason)),
         };
+        if let Some(RetiredCommit { stable, tail }) = self.retired.remove(&seq) {
+            self.save_for_copy(stable.strip_prefix(&delivered).unwrap_or(&stable), tail);
+            return;
+        }
         if self.pending.as_ref().is_none_or(|op| op.seq != seq) {
             return;
         }
@@ -361,28 +503,43 @@ impl CommitPolicy {
                 failure = Some("sink acknowledged incomplete or unexpected commit text".into());
             }
         }
+        if seq <= self.invalidated_through {
+            return;
+        }
         if failure.is_some() {
             self.failure = failure;
             self.typing_stopped = true;
-            self.remember_undelivered(stable_text, prefix);
+            self.save_for_copy(&stable_text[prefix.len()..], self.copy_tail(stable_text));
+            self.segments.clear();
         }
     }
 
     fn advance(&mut self) -> Option<TextOp> {
-        if self.pending.is_some() || self.failure.is_some() {
+        if self.pending.is_some() {
             return None;
         }
-        while self
-            .segments
-            .front()
-            .is_some_and(|segment| segment.closed && segment.words.is_empty())
-        {
+        if std::mem::take(&mut self.clear_after_cancel) {
+            return Some(self.emit(TextOpKind::Clear));
+        }
+        if self.failure.is_some() {
+            return None;
+        }
+        while self.segments.front().is_some_and(|segment| {
+            segment.closed && segment.words.is_empty() && segment.command_cut.is_none()
+        }) {
             self.segments.pop_front();
         }
 
         let kind = match self.segments.front() {
+            Some(segment) if segment.command_cut.is_some() => return None,
             Some(segment) => {
-                let count = self.stable_words(segment);
+                let count = self.stable_words(segment, |word| {
+                    self.wake_drained
+                        || self
+                            .config
+                            .wake
+                            .is_none_or(|wake| wake.clears(word.end(), self.wake_processed))
+                });
                 if count > 0 {
                     self.commit(count)
                 } else if self.config.translation.is_some() {
@@ -398,6 +555,10 @@ impl CommitPolicy {
             None => self.update_owned(String::new())?,
         };
 
+        Some(self.emit(kind))
+    }
+
+    fn emit(&mut self, kind: TextOpKind) -> TextOp {
         self.owned = match &kind {
             TextOpKind::Tentative(text) | TextOpKind::Commit { rest: text, .. } => text.clone(),
             _ => String::new(),
@@ -409,7 +570,7 @@ impl CommitPolicy {
         };
         self.next_seq += 1;
         self.pending = Some(op.clone());
-        Some(op)
+        op
     }
 
     fn update_owned(&self, text: String) -> Option<TextOpKind> {
@@ -422,15 +583,15 @@ impl CommitPolicy {
         }
     }
 
-    fn stable_words(&self, segment: &Segment) -> usize {
+    fn stable_words(&self, segment: &Segment, wake_clears: impl Fn(&Word) -> bool) -> usize {
+        if !segment.closed && (self.config.type_at_pause_only || self.config.translation.is_some())
+        {
+            return 0;
+        }
         let cleared = segment
             .words
             .iter()
-            .take_while(|word| {
-                self.config
-                    .wake
-                    .is_none_or(|wake| wake.clears(word.end(), self.wake_processed))
-            })
+            .take_while(|word| wake_clears(word))
             .count();
 
         if segment.closed {
@@ -440,8 +601,6 @@ impl CommitPolicy {
             } else {
                 0
             }
-        } else if self.config.type_at_pause_only || self.config.translation.is_some() {
-            0
         } else {
             cleared
                 .min(segment.agreed)
@@ -452,6 +611,10 @@ impl CommitPolicy {
     fn commit(&mut self, count: usize) -> TextOpKind {
         let segment = self.segments.front_mut().unwrap();
         let (stable, tail) = segment.words.split_at(count);
+        segment.committed_audio_end = stable
+            .last()
+            .and_then(|word| word.timestamps.as_ref())
+            .map(|time| time.end);
         let raw = self.config.language.words(stable);
         let tail = self.config.language.words(tail);
         let context = if self.config.translation.is_some() {
@@ -487,5 +650,51 @@ impl CommitPolicy {
         segment.committed += count;
         segment.agreed -= segment.agreed.min(count);
         TextOpKind::Commit { stable, rest }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn open_pause_only_and_translation_skip_wake_clearance() {
+        for config in [
+            Config {
+                type_at_pause_only: true,
+                ..Config::default()
+            },
+            Config {
+                translation: Some(Translation {
+                    target: Language::English,
+                    translate: str::to_owned,
+                }),
+                ..Config::default()
+            },
+        ] {
+            let policy = CommitPolicy::new(1, config);
+            let mut segment = Segment {
+                words: vec![
+                    Word {
+                        text: "hello".into(),
+                        timestamps: None,
+                        first_seen: 10
+                    };
+                    100
+                ],
+                ..Segment::default()
+            };
+            let inspected = Cell::new(0);
+            let wake_clears = |_: &Word| {
+                inspected.set(inspected.get() + 1);
+                true
+            };
+            assert_eq!(policy.stable_words(&segment, wake_clears), 0);
+            assert_eq!(inspected.get(), 0);
+            segment.closed = true;
+            assert_eq!(policy.stable_words(&segment, wake_clears), 100);
+            assert_eq!(inspected.get(), 100);
+        }
     }
 }

@@ -1,5 +1,6 @@
 use talktype_core::{
-    CommitPolicy, Config, Event, Language, SinkAck, TextOpKind, Translation, WakeClearance, Word,
+    Capture, CommitPolicy, Config, Event, Language, SinkAck, TextOpKind, Translation,
+    WakeClearance, Word,
 };
 
 const WAKE: Option<WakeClearance> = Some(WakeClearance {
@@ -9,6 +10,7 @@ const WAKE: Option<WakeClearance> = Some(WakeClearance {
 
 fn plain(words: &str, first_seen: u64) -> Event {
     Event::Hypothesis(
+        Capture::default(),
         words
             .split_whitespace()
             .map(|text| Word {
@@ -21,12 +23,17 @@ fn plain(words: &str, first_seen: u64) -> Event {
 }
 
 fn timed(words: &str) -> Event {
+    timed_from(words, 0)
+}
+
+fn timed_from(words: &str, start: u64) -> Event {
     Event::Hypothesis(
+        Capture::default(),
         words
             .split_whitespace()
             .enumerate()
             .map(|(index, text)| {
-                let start = index as u64 * 10;
+                let start = start + index as u64 * 10;
                 Word {
                     text: text.into(),
                     timestamps: Some(start..start + 10),
@@ -93,7 +100,7 @@ fn timestamps_use_audio_end_two_hypotheses_and_two_words_of_lookahead() {
             [
                 Event::WakeProcessed(130),
                 Event::WakeProcessed(200),
-                Event::Endpoint,
+                Event::Endpoint(0),
             ]
         ),
         [commit("one", " two three"), commit(" two three", "")]
@@ -121,7 +128,7 @@ fn timestamp_free_clearance_keeps_the_first_observation() {
         [tent("one two three")]
     );
     assert_eq!(
-        run(&mut policy, [Event::WakeProcessed(220), Event::Endpoint]),
+        run(&mut policy, [Event::WakeProcessed(220), Event::Endpoint(0)]),
         [commit("one", " two three"), commit(" two three", "")]
     );
 }
@@ -129,15 +136,21 @@ fn timestamp_free_clearance_keeps_the_first_observation() {
 #[test]
 fn re_decode_replaces_tail_and_never_rewrites_committed_words() {
     let mut policy = CommitPolicy::new(1, Config::default());
+    let reserved = Capture {
+        committed_words: 2,
+        ..Capture::default()
+    };
     assert_eq!(
         run(
             &mut policy,
             [
                 plain("we saw red cars", 10),
                 plain("we saw blue cars", 20),
-                plain("they saw black birds", 30),
-                plain("they saw black birds today", 40),
-                Event::Endpoint,
+                // The revised full decode starts with "they saw". The
+                // supplied suffix excludes that already committed region.
+                aligned(plain("black birds", 30), reserved),
+                aligned(plain("black birds today", 40), reserved),
+                Event::Endpoint(0),
             ]
         ),
         [
@@ -166,7 +179,7 @@ fn short_final_hypothesis_commits_after_clearance() {
             [
                 timed("Yes"),
                 timed("Yes."),
-                Event::Endpoint,
+                Event::Endpoint(0),
                 Event::WakeProcessed(129),
             ]
         ),
@@ -200,7 +213,7 @@ fn punctuation_hook_sees_lookahead_and_prior_commit() {
             [
                 plain("hello next sentence", 10),
                 plain("hello next sentence", 20),
-                Event::Endpoint,
+                Event::Endpoint(0),
             ]
         ),
         [
@@ -278,7 +291,7 @@ fn wake_at_end_trims_a_closed_segment_waiting_for_clearance() {
                 timed("keep this hey talktype"),
                 timed("keep this hey talktype"),
                 Event::WakeProcessed(130),
-                Event::Endpoint,
+                Event::Endpoint(0),
                 Event::WakeFired(20),
                 Event::WakeProcessed(140),
             ]
@@ -327,7 +340,7 @@ fn cancel_removes_only_tentative_text() {
                 timed("keep drop this"),
                 timed("keep drop this"),
                 Event::Cancel,
-                Event::Endpoint,
+                Event::Endpoint(0),
             ]
         ),
         [
@@ -342,15 +355,18 @@ fn cancel_removes_only_tentative_text() {
 #[test]
 fn editor_change_preserves_preview_and_ignores_stale_ack() {
     let mut policy = CommitPolicy::new(1, Config::default());
-    run(&mut policy, [timed("previous"), Event::Endpoint]);
-    let old = policy.handle(timed("copy this")).unwrap();
+    run(&mut policy, [timed("previous"), Event::Endpoint(0)]);
+    let old = policy
+        .handle(aligned(timed("copy this"), policy.capture()))
+        .unwrap();
     assert_eq!(old.editor, 1);
     assert_eq!(policy.ledger(), "previous");
     assert_eq!(policy.handle(Event::EditorChanged(2)), None);
     assert_eq!(policy.undelivered(), [" copy this"]);
     assert_eq!(policy.ledger(), "");
 
-    let new = policy.handle(timed("here")).unwrap();
+    let capture = policy.capture();
+    let new = policy.handle(aligned(timed("here"), capture)).unwrap();
     assert_eq!(new.editor, 2);
     assert!(new.seq > old.seq);
     assert_eq!(
@@ -360,7 +376,7 @@ fn editor_change_preserves_preview_and_ignores_stale_ack() {
         })),
         None
     );
-    assert_eq!(policy.handle(Event::Endpoint), None);
+    assert_eq!(policy.handle(Event::Endpoint(capture.generation)), None);
     let op = policy
         .handle(Event::Sink(SinkAck::Ack {
             seq: new.seq,
@@ -398,12 +414,17 @@ fn translation_routes_source_to_preview_and_only_commits_target_text() {
         .is_empty()
     );
     assert_eq!(policy.preview(), "Hello friend today");
+    assert_eq!(run(&mut policy, [Event::Endpoint(0)]), [commit("你好", "")]);
+    let capture = policy.capture();
     assert_eq!(
         run(
             &mut policy,
-            [Event::Endpoint, timed("Goodbye"), Event::Endpoint]
+            [
+                aligned(timed("Goodbye"), capture),
+                Event::Endpoint(capture.generation)
+            ]
         ),
-        [commit("你好", ""), commit("再見", "")]
+        [commit("再見", "")]
     );
     assert_eq!(policy.preview(), "Hello friend today Goodbye");
     assert_eq!(policy.ledger(), "你好再見");
@@ -412,14 +433,24 @@ fn translation_routes_source_to_preview_and_only_commits_target_text() {
 #[test]
 fn command_key_commits_only_whole_words_before_the_cut() {
     let mut policy = CommitPolicy::new(1, Config::default());
+    let Event::Hypothesis(_, clipped) = timed("keep this truncated") else {
+        unreachable!()
+    };
     assert_eq!(
         run(
             &mut policy,
             [
                 timed("keep this truncated command"),
                 Event::CmdDown(25),
-                timed("resume"),
-                Event::Endpoint,
+                Event::CmdFinalized(0, clipped),
+                aligned(
+                    timed_from("resume", 100),
+                    Capture {
+                        generation: 1,
+                        ..Capture::default()
+                    }
+                ),
+                Event::Endpoint(1),
             ]
         ),
         [
@@ -454,9 +485,15 @@ fn pause_only_defers_stable_words_and_uses_language_spacing() {
                 [
                     timed("a b c"),
                     timed("a b c"),
-                    Event::Endpoint,
-                    timed("d"),
-                    Event::Endpoint,
+                    Event::Endpoint(0),
+                    aligned(
+                        timed_from("d", 30),
+                        Capture {
+                            generation: 1,
+                            ..Capture::default()
+                        }
+                    ),
+                    Event::Endpoint(1),
                 ]
             ),
             [
@@ -484,10 +521,16 @@ fn commit_batches_reconstruct_every_word_exactly_once() {
             timed("one two three"),
             timed("one two three"),
             Event::WakeProcessed(130),
-            Event::Endpoint,
-            timed("four five"),
-            Event::Endpoint,
-            Event::WakeProcessed(150),
+            Event::Endpoint(0),
+            aligned(
+                timed_from("four five", 30),
+                Capture {
+                    generation: 1,
+                    ..Capture::default()
+                },
+            ),
+            Event::Endpoint(1),
+            Event::WakeProcessed(170),
         ],
     );
     assert_eq!(
@@ -522,7 +565,10 @@ fn partial_delivery_records_only_confirmed_prefix_and_stops_typing() {
     let op = policy.handle(timed("café tail words")).unwrap();
     assert_eq!(op.kind, commit("café", " tail words"));
     assert_eq!(policy.ledger(), "");
-    assert_eq!(policy.handle(timed("café newer tail")), None);
+    assert_eq!(
+        policy.handle(aligned(timed_from("newer tail", 10), policy.capture())),
+        None
+    );
     assert_eq!(
         policy.handle(Event::Sink(SinkAck::Fail {
             seq: op.seq,
@@ -534,14 +580,14 @@ fn partial_delivery_records_only_confirmed_prefix_and_stops_typing() {
     assert_eq!(policy.ledger(), "caf");
     assert_eq!(policy.undelivered(), ["é newer tail"]);
     assert_eq!(policy.failure(), Some("injection failed"));
-    assert!(run(&mut policy, [Event::Endpoint, timed("ignore")]).is_empty());
+    assert!(run(&mut policy, [Event::Endpoint(0), timed("ignore")]).is_empty());
 }
 
 #[test]
 fn failed_tentative_delivery_saves_all_text_without_ledger_entry() {
     let mut policy = CommitPolicy::new(1, Config::default());
     let op = policy.handle(timed("copy me")).unwrap();
-    assert_eq!(policy.handle(Event::Endpoint), None);
+    assert_eq!(policy.handle(Event::Endpoint(0)), None);
     assert_eq!(
         policy.handle(Event::Sink(SinkAck::Fail {
             seq: op.seq,
@@ -567,7 +613,7 @@ fn wrong_ack_payload_cannot_enter_the_ledger() {
         },
     );
     policy.handle(timed("Hola"));
-    let op = policy.handle(Event::Endpoint).unwrap();
+    let op = policy.handle(Event::Endpoint(0)).unwrap();
     assert_eq!(
         policy.handle(Event::Sink(SinkAck::Ack {
             seq: op.seq,
@@ -578,4 +624,367 @@ fn wrong_ack_payload_cannot_enter_the_ledger() {
     assert_eq!(policy.ledger(), "");
     assert_eq!(policy.undelivered(), ["Hello"]);
     assert!(policy.failure().is_some());
+}
+
+fn aligned(event: Event, capture: Capture) -> Event {
+    let Event::Hypothesis(_, words) = event else {
+        panic!("expected a hypothesis");
+    };
+    Event::Hypothesis(capture, words)
+}
+
+fn ack(seq: u64, delivered: &str) -> Event {
+    Event::Sink(SinkAck::Ack {
+        seq,
+        delivered: delivered.into(),
+    })
+}
+
+#[test]
+fn focus_rejects_old_hypothesis_and_endpoint() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    let old = policy.capture();
+    run(
+        &mut policy,
+        [timed("one two three"), timed("one two three")],
+    );
+    assert_eq!(policy.ledger(), "one");
+    run(&mut policy, [Event::EditorChanged(2)]);
+    assert!(
+        run(
+            &mut policy,
+            [timed("one two three"), Event::Endpoint(old.generation)]
+        )
+        .is_empty()
+    );
+
+    let new = policy.capture();
+    assert_eq!(
+        run(
+            &mut policy,
+            [aligned(timed("here"), new), Event::Endpoint(old.generation)]
+        ),
+        [tent("here")]
+    );
+    assert_eq!(
+        run(&mut policy, [Event::Endpoint(new.generation)]),
+        [commit("here", "")]
+    );
+}
+
+#[test]
+fn wake_cut_rejects_delayed_hypothesis_and_endpoint() {
+    let mut policy = CommitPolicy::new(
+        1,
+        Config {
+            wake: WAKE,
+            ..Config::default()
+        },
+    );
+    run(
+        &mut policy,
+        [timed("keep this hey talktype"), Event::WakeFired(20)],
+    );
+    assert_eq!(
+        run(
+            &mut policy,
+            [
+                timed("keep this hey talktype"),
+                Event::Endpoint(0),
+                Event::WakeProcessed(200)
+            ]
+        ),
+        [commit("keep this", "")]
+    );
+    let new = policy.capture();
+    assert_eq!(
+        run(
+            &mut policy,
+            [
+                aligned(timed("resume"), new),
+                Event::Endpoint(new.generation)
+            ]
+        ),
+        [tent(" resume"), commit(" resume", "")]
+    );
+}
+
+#[test]
+fn cancelled_sink_queue_drops_an_unapplied_commit() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    run(&mut policy, [timed("drop this")]);
+    let queued = policy.handle(Event::Endpoint(0)).unwrap();
+    assert!(policy.can_apply(&queued));
+    assert_eq!(policy.handle(Event::Cancel), None);
+    assert!(!policy.can_apply(&queued));
+
+    let clear = policy
+        .handle(Event::Sink(SinkAck::Fail {
+            seq: queued.seq,
+            delivered_prefix: String::new(),
+            reason: "cancelled".into(),
+        }))
+        .unwrap();
+    assert_eq!(clear.kind, TextOpKind::Clear);
+    assert!(policy.can_apply(&clear));
+    assert_eq!(policy.handle(ack(clear.seq, "")), None);
+    assert!(policy.ledger().is_empty());
+    assert!(policy.undelivered().is_empty());
+    assert!(policy.failure().is_none());
+}
+
+#[test]
+fn cancelled_sink_queue_accounts_for_a_commit_already_applied() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    run(&mut policy, [timed("keep drop this")]);
+    let queued = policy.handle(timed("keep drop this")).unwrap();
+    assert!(policy.can_apply(&queued));
+    assert_eq!(queued.kind, commit("keep", " drop this"));
+
+    assert_eq!(policy.handle(Event::Cancel), None);
+    assert_eq!(
+        policy.handle(ack(queued.seq, "keep")).unwrap().kind,
+        TextOpKind::Clear
+    );
+    assert_eq!(policy.ledger(), "keep");
+    assert!(policy.undelivered().is_empty());
+}
+
+#[test]
+fn stop_flushes_at_the_terminal_audio_boundary() {
+    let mut policy = CommitPolicy::new(
+        1,
+        Config {
+            wake: WAKE,
+            ..Config::default()
+        },
+    );
+    assert_eq!(
+        run(
+            &mut policy,
+            [timed("stop here"), Event::Stop, Event::WakeProcessed(20)]
+        ),
+        [tent("stop here")]
+    );
+    assert_eq!(
+        run(&mut policy, [Event::WakeDrained]),
+        [commit("stop here", "")]
+    );
+}
+
+#[test]
+fn focus_waits_for_full_delivery_before_offering_copy() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    run(&mut policy, [timed("hello")]);
+    let queued = policy.handle(Event::Endpoint(0)).unwrap();
+    assert!(policy.can_apply(&queued));
+    run(&mut policy, [Event::EditorChanged(2)]);
+    assert!(policy.undelivered().is_empty());
+    let current = policy.capture();
+    run(
+        &mut policy,
+        [
+            aligned(timed("here"), current),
+            Event::Endpoint(current.generation),
+        ],
+    );
+    run(&mut policy, [ack(queued.seq, "hello")]);
+    assert!(policy.undelivered().is_empty());
+    assert_eq!(policy.ledger(), "here");
+}
+
+#[test]
+fn focus_offers_only_the_missing_suffix_after_partial_delivery() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    run(&mut policy, [timed("café tail words")]);
+    let queued = policy.handle(timed("café tail words")).unwrap();
+    run(&mut policy, [Event::EditorChanged(2)]);
+    assert!(policy.undelivered().is_empty());
+    run(
+        &mut policy,
+        [Event::Sink(SinkAck::Fail {
+            seq: queued.seq,
+            delivered_prefix: "caf".into(),
+            reason: "focus moved during delivery".into(),
+        })],
+    );
+    assert_eq!(policy.undelivered(), ["é tail words"]);
+    assert!(policy.ledger().is_empty());
+    assert!(policy.failure().is_none());
+}
+
+#[test]
+fn re_decode_merge_preserves_the_entire_aligned_suffix() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    run(
+        &mut policy,
+        [
+            timed("ice cream melts quickly"),
+            timed("ice cream melts quickly"),
+        ],
+    );
+    assert_eq!(policy.ledger(), "ice cream");
+    // The revised decode is "icecream melts quickly today". Alignment to the
+    // reserved audio boundary yields "melts quickly today".
+    let capture = Capture {
+        committed_words: 2,
+        committed_audio_end: Some(20),
+        ..Capture::default()
+    };
+    assert_eq!(policy.capture(), capture);
+    assert_eq!(
+        run(
+            &mut policy,
+            [
+                timed("icecream melts quickly today"),
+                aligned(timed_from("melts quickly today", 20), capture),
+                Event::Endpoint(0)
+            ]
+        ),
+        [
+            commit(" melts", " quickly today"),
+            commit(" quickly today", "")
+        ]
+    );
+    assert_eq!(policy.ledger(), "ice cream melts quickly today");
+}
+
+#[test]
+fn re_decode_split_does_not_repeat_piece_of_committed_word() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    run(
+        &mut policy,
+        [
+            plain("icecream melts quickly", 10),
+            plain("icecream melts quickly", 20),
+        ],
+    );
+    assert_eq!(policy.ledger(), "icecream");
+    // The timestamp-free decoder resegments "icecream" as "ice cream".
+    let capture = Capture {
+        committed_words: 1,
+        ..Capture::default()
+    };
+    assert_eq!(policy.capture(), capture);
+    assert_eq!(
+        run(
+            &mut policy,
+            [
+                aligned(plain("melts quickly", 30), capture),
+                Event::Endpoint(0)
+            ]
+        ),
+        [commit(" melts quickly", "")]
+    );
+    assert_eq!(policy.ledger(), "icecream melts quickly");
+}
+
+#[test]
+fn command_final_decode_keeps_words_first_seen_after_key_down() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    run(&mut policy, [Event::CmdDown(120)]);
+    let Event::Hypothesis(_, final_words) = plain("keep this", 140) else {
+        unreachable!()
+    };
+    assert_eq!(
+        run(
+            &mut policy,
+            [
+                plain("keep this command", 140),
+                Event::Endpoint(0),
+                Event::CmdFinalized(0, final_words)
+            ]
+        ),
+        [commit("keep this", "")]
+    );
+    assert_eq!(policy.ledger(), "keep this");
+}
+
+#[test]
+fn verified_erase_and_reinsert_update_context_for_dictation() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    run(&mut policy, [timed("hello"), Event::Endpoint(0)]);
+    run(
+        &mut policy,
+        [Event::EditConfirmed {
+            editor: 1,
+            before: "hello".into(),
+            after: String::new(),
+        }],
+    );
+    assert!(policy.ledger().is_empty());
+    let capture = policy.capture();
+    assert_eq!(
+        run(
+            &mut policy,
+            [
+                aligned(timed("fresh"), capture),
+                Event::Endpoint(capture.generation)
+            ]
+        ),
+        [tent("fresh"), commit("fresh", "")]
+    );
+    run(
+        &mut policy,
+        [
+            Event::EditConfirmed {
+                editor: 1,
+                before: "fresh".into(),
+                after: String::new(),
+            },
+            Event::EditConfirmed {
+                editor: 1,
+                before: String::new(),
+                after: "fresh".into(),
+            },
+        ],
+    );
+    assert_eq!(policy.ledger(), "fresh");
+    let capture = policy.capture();
+    assert_eq!(
+        run(
+            &mut policy,
+            [
+                aligned(timed("again"), capture),
+                Event::Endpoint(capture.generation)
+            ]
+        ),
+        [tent(" again"), commit(" again", "")]
+    );
+    assert_eq!(policy.ledger(), "fresh again");
+}
+
+#[test]
+fn refused_edit_leaves_ledger_and_spacing_intact() {
+    let mut policy = CommitPolicy::new(1, Config::default());
+    run(&mut policy, [timed("hello"), Event::Endpoint(0)]);
+    // A sink that refuses an edit sends no confirmation.
+    assert_eq!(policy.ledger(), "hello");
+    // A result for a different editor or ledger snapshot is also ignored.
+    run(
+        &mut policy,
+        [
+            Event::EditConfirmed {
+                editor: 2,
+                before: "hello".into(),
+                after: String::new(),
+            },
+            Event::EditConfirmed {
+                editor: 1,
+                before: "changed".into(),
+                after: String::new(),
+            },
+        ],
+    );
+    let capture = policy.capture();
+    assert_eq!(
+        run(
+            &mut policy,
+            [
+                aligned(timed("again"), capture),
+                Event::Endpoint(capture.generation)
+            ]
+        ),
+        [tent(" again"), commit(" again", "")]
+    );
 }
