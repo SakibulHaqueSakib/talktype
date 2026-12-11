@@ -9,6 +9,35 @@ mkdir -p "$cache"
 staging=$(mktemp -d "$cache/.fetch.XXXXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 
+fetch() {
+    curl --fail --location --retry 3 --silent --show-error "$1" -o "$2"
+}
+
+release_model() {
+    local name=$1
+    shift
+    local files=() file
+    [[ -d "$cache/$name" ]] && return
+    for file in tokens.txt "$@"; do
+        files+=("$name/$file")
+    done
+    fetch "$release/$name.tar.bz2" "$staging/$name.tar.bz2"
+    tar -xjf "$staging/$name.tar.bz2" -C "$staging" "${files[@]}"
+    mv -T "$staging/$name" "$cache/$name"
+}
+
+hub_model() {
+    local owner=$1 name=$2 revision=$3
+    shift 3
+    local file
+    [[ -d "$cache/$name" ]] && return
+    mkdir "$staging/$name"
+    for file in tokens.txt "$@"; do
+        fetch "https://huggingface.co/$owner/$name/resolve/$revision/$file" "$staging/$name/$file"
+    done
+    mv -T "$staging/$name" "$cache/$name"
+}
+
 if [[ ! -d "$cache/$model" ]]; then
     curl --fail --location --retry 3 --silent --show-error \
         "$release/$model.tar.bz2" -o "$staging/$model.tar.bz2"
@@ -39,3 +68,22 @@ fi
 
 find "$cache/$model" -type f -print0 | sort -z | xargs -0 sha256sum
 sha256sum "$cache/silero_vad.onnx"
+
+bn=sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09
+zh=sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12
+bilingual=sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16
+es=zipformer-30m-es-rioplatense-streaming
+yue=sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en
+
+release_model "$bn" encoder.onnx decoder.onnx joiner.onnx
+release_model "$zh" encoder-epoch-20-avg-1-chunk-16-left-128.int8.onnx \
+    decoder-epoch-20-avg-1-chunk-16-left-128.onnx joiner-epoch-20-avg-1-chunk-16-left-128.int8.onnx
+release_model "$bilingual" encoder-epoch-99-avg-1.int8.onnx \
+    decoder-epoch-99-avg-1.onnx joiner-epoch-99-avg-1.int8.onnx
+hub_model surus-ai "$es" 6a6d7bfe214ae13c634bd6c5d6aea75ca4650754 \
+    encoder.int8.onnx decoder.int8.onnx joiner.int8.onnx
+# The upstream licence is unstated. Cache these weights for local benchmarking only.
+hub_model csukuangfj "$yue" 86931b152d37c908528b44d30b431c24a19770da \
+    encoder.int8.onnx decoder.int8.onnx
+find "$cache/$bn" "$cache/$zh" "$cache/$bilingual" "$cache/$es" "$cache/$yue" \
+    -type f -print0 | sort -z | xargs -0 sha256sum

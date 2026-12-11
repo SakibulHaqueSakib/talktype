@@ -6,5 +6,7 @@ license.workspace = true
 
 [dependencies]
 hound = "3.5"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = "2.4"
 serde_json = "1"
 sherpa-onnx = "2.0.4"
