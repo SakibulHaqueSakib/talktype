@@ -1,6 +1,7 @@
 use hound::{SampleFormat, WavReader};
 use serde_json::json;
 use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, RecognizerResult};
+mod agc;
 mod scoring;
 use scoring::{Metric, References};
 use std::collections::HashMap;
@@ -16,7 +17,8 @@ const SAMPLE_RATE: u32 = 16_000;
 const CHUNK_SAMPLES: usize = SAMPLE_RATE as usize / 10;
 const TAIL_SAMPLES: usize = SAMPLE_RATE as usize / 2;
 const TOKEN_FRAME_S: f64 = 0.04;
-const USAGE: &str = "Usage: talktype-cli bench --model <dir> --wav <file or dir> --threads <N> [--wer <ref> | --cer <ref>]\n\
+const USAGE: &str = "Usage: talktype-cli bench --model <dir> --wav <file or dir> --threads <N> [--agc on|off] [--wer <ref> | --cer <ref>]\n\
+     AGC defaults to on.\n\
      References can be plain text or TSV (WAV basename, tab, transcript). CER uses ICU uconv (Hant-Hans).";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -25,6 +27,7 @@ struct Options {
     model: PathBuf,
     wav: PathBuf,
     threads: i32,
+    agc: bool,
     reference: Option<(Metric, PathBuf)>,
 }
 
@@ -40,7 +43,7 @@ impl Options {
             let flag = flag.to_string_lossy().into_owned();
             if !matches!(
                 flag.as_str(),
-                "--model" | "--wav" | "--threads" | "--wer" | "--cer"
+                "--model" | "--wav" | "--threads" | "--agc" | "--wer" | "--cer"
             ) {
                 return Err(format!("unknown option {flag}").into());
             }
@@ -64,6 +67,12 @@ impl Options {
             .and_then(|value| value.parse::<i32>().ok())
             .filter(|&value| value > 0)
             .ok_or("--threads must be a positive integer")?;
+        let agc = match flags.remove("--agc") {
+            None => true,
+            Some(value) if value == "on" => true,
+            Some(value) if value == "off" => false,
+            Some(_) => return Err("--agc must be on or off".into()),
+        };
         let reference = match (flags.remove("--wer"), flags.remove("--cer")) {
             (Some(_), Some(_)) => return Err("choose one of --wer and --cer".into()),
             (Some(path), None) => Some((Metric::Wer, path.into())),
@@ -74,6 +83,7 @@ impl Options {
             model,
             wav,
             threads,
+            agc,
             reference,
         })
     }
@@ -279,7 +289,12 @@ struct Measurement {
     audio_end_to_final_ms: Option<f64>,
 }
 
-fn measure(recognizer: &OnlineRecognizer, path: &Path, characters: bool) -> Result<Measurement> {
+fn measure(
+    recognizer: &OnlineRecognizer,
+    path: &Path,
+    characters: bool,
+    agc: bool,
+) -> Result<Measurement> {
     let mut samples = pcm_samples(path)?;
     let stream = recognizer.create_stream();
     let mut segments = Vec::new();
@@ -309,6 +324,9 @@ fn measure(recognizer: &OnlineRecognizer, path: &Path, characters: bool) -> Resu
         thread::sleep(due.saturating_sub(playback.elapsed()));
 
         let work = Instant::now();
+        if agc {
+            agc::apply(&mut chunk);
+        }
         stream.accept_waveform(SAMPLE_RATE as i32, &chunk);
         while recognizer.is_ready(&stream) {
             recognizer.decode(&stream);
@@ -412,7 +430,7 @@ fn run(options: Options) -> Result<()> {
 
     let display = |value: Option<f64>| value.map_or_else(|| "-".into(), |n| format!("{n:.2}"));
     for (path, reference) in files.into_iter().zip(references) {
-        let result = measure(&recognizer, &path, characters)
+        let result = measure(&recognizer, &path, characters, options.agc)
             .map_err(|err| format!("{}: {err}", path.display()))?;
         let partial_p50 = percentile(&result.latencies_ms, 0.50);
         let partial_p95 = percentile(&result.latencies_ms, 0.95);
@@ -471,6 +489,7 @@ fn run(options: Options) -> Result<()> {
             json!({
                 "wav": path.to_string_lossy(),
                 "threads": options.threads,
+                "agc": options.agc,
                 "audio_seconds": result.audio_s,
                 "partial_latency_p50_ms": partial_p50,
                 "partial_latency_p95_ms": partial_p95,
