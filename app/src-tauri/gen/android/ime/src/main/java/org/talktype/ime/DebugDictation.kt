@@ -66,7 +66,7 @@ class DebugDictation(
                 emitCommit(text)
             } else if (text != lastShown) {
                 lastShown = text
-                send { TextOp.Tentative(++seq, editorId(), pretty(text)) }
+                send { TextOp.Tentative(++seq, editorId(), (if (committedAny) " " else "") + pretty(text)) }
             }
         }
     }
