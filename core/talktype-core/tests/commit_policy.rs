@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use talktype_core::{
     Capture, CommitPolicy, Config, Event, Language, SinkAck, TextOpKind, Translation,
     WakeClearance, Word,
@@ -395,12 +397,14 @@ fn translation_routes_source_to_preview_and_only_commits_target_text() {
             translation: Some(Translation {
                 target: Language::Mandarin,
                 translate: |text| {
-                    if text == "Hello friend today" {
-                        "你好"
-                    } else {
-                        "再見"
-                    }
-                    .into()
+                    Some(
+                        if text == "Hello friend today" {
+                            "你好"
+                        } else {
+                            "再見"
+                        }
+                        .into(),
+                    )
                 },
             }),
             ..Config::default()
@@ -428,6 +432,42 @@ fn translation_routes_source_to_preview_and_only_commits_target_text() {
     );
     assert_eq!(policy.preview(), "Hello friend today Goodbye");
     assert_eq!(policy.ledger(), "你好再見");
+}
+
+#[test]
+fn a_segment_waits_for_its_translation_without_holding_up_the_next() {
+    static READY: AtomicBool = AtomicBool::new(false);
+    let mut policy = CommitPolicy::new(
+        1,
+        Config {
+            translation: Some(Translation {
+                target: Language::Spanish,
+                translate: |text| READY.load(Ordering::Relaxed).then(|| text.to_uppercase()),
+            }),
+            ..Config::default()
+        },
+    );
+    assert!(run(&mut policy, [timed("one"), Event::Endpoint(0), Event::Poll]).is_empty());
+    // Dictation carries on into the next segment meanwhile.
+    let capture = policy.capture();
+    assert!(
+        run(
+            &mut policy,
+            [
+                aligned(timed("two"), capture),
+                Event::Endpoint(capture.generation),
+                Event::Stop,
+            ]
+        )
+        .is_empty()
+    );
+    assert_eq!(policy.preview(), "one two");
+    READY.store(true, Ordering::Relaxed);
+    assert_eq!(
+        run(&mut policy, [Event::Poll]),
+        [commit("ONE", ""), commit(" TWO", "")]
+    );
+    assert_eq!(policy.preview(), "one two");
 }
 
 #[test]
@@ -607,7 +647,7 @@ fn wrong_ack_payload_cannot_enter_the_ledger() {
         Config {
             translation: Some(Translation {
                 target: Language::English,
-                translate: |_| "Hello".into(),
+                translate: |_| Some("Hello".into()),
             }),
             ..Config::default()
         },

@@ -107,6 +107,8 @@ pub enum Event {
     /// every wake detection it can make at end of input.
     WakeDrained,
     Sink(SinkAck),
+    /// Nothing happened, but a translation that was not ready may be now.
+    Poll,
     /// After a verified erase or reinsert, report the before and read-back
     /// after snapshots of the ledger text in sink order. Refusals send no
     /// confirmation. Report any earlier TextOp acknowledgments first.
@@ -183,7 +185,10 @@ impl Language {
 /// Receives acknowledged text, the raw stable chunk, and raw lookahead.
 /// Returns the formatted stable chunk without a leading segment separator.
 pub type Format = fn(&str, &str, &str) -> String;
-pub type Translate = fn(&str) -> String;
+/// Translates a formatted source segment, or returns None while the translation
+/// is not ready, so that it can run on another thread: the segment stays queued
+/// and core asks again, with the same text, on a later event (`Event::Poll`).
+pub type Translate = fn(&str) -> Option<String>;
 
 #[derive(Clone, Copy)]
 pub struct Translation {
@@ -553,7 +558,7 @@ impl CommitPolicy {
                             .is_none_or(|wake| wake.clears(word.end(), self.wake_processed))
                 });
                 if count > 0 {
-                    self.commit(count)
+                    self.commit(count)?
                 } else if self.config.translation.is_some() {
                     return None;
                 } else {
@@ -620,7 +625,8 @@ impl CommitPolicy {
         }
     }
 
-    fn commit(&mut self, count: usize) -> TextOpKind {
+    /// None if the translation is not ready; nothing is consumed then.
+    fn commit(&mut self, count: usize) -> Option<TextOpKind> {
         let segment = self.segments.front_mut().unwrap();
         let (stable, tail) = segment.words.split_at(count);
         segment.committed_audio_end = stable
@@ -639,10 +645,10 @@ impl CommitPolicy {
             .format
             .map_or_else(|| raw.clone(), |format| format(context, &raw, &tail));
         let (stable, rest) = if let Some(translation) = self.config.translation {
+            let translated = (translation.translate)(&formatted)?;
             self.config
                 .language
                 .append(&mut self.translated_source, &formatted);
-            let translated = (translation.translate)(&formatted);
             (
                 translation.target.join(&self.ledger, &translated),
                 String::new(),
@@ -661,7 +667,7 @@ impl CommitPolicy {
         segment.words.drain(..count);
         segment.committed += count;
         segment.agreed -= segment.agreed.min(count);
-        TextOpKind::Commit { stable, rest }
+        Some(TextOpKind::Commit { stable, rest })
     }
 }
 
@@ -680,7 +686,7 @@ mod tests {
             Config {
                 translation: Some(Translation {
                     target: Language::English,
-                    translate: str::to_owned,
+                    translate: |text| Some(text.to_owned()),
                 }),
                 ..Config::default()
             },

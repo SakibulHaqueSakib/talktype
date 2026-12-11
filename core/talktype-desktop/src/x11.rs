@@ -98,6 +98,23 @@ impl Remap {
         self.used.push((sym, code));
         Some(Slot::Map { code, reused })
     }
+
+    /// Give each of `syms` (distinct, at most one per scratch key) a key at
+    /// the same time. Returns the (symbol, keycode, reused) still to be mapped.
+    fn batch(&mut self, syms: &[u32]) -> Option<Vec<(u32, u8, bool)>> {
+        // Those that have a key are marked as used first, so that none of
+        // them is recycled for a newcomer.
+        let (have, lack): (Vec<u32>, Vec<u32>) = syms
+            .iter()
+            .partition(|&&sym| self.used.iter().any(|&(s, _)| s == sym));
+        let mut new = Vec::new();
+        for sym in have.into_iter().chain(lack) {
+            if let Slot::Map { code, reused } = self.slot(sym)? {
+                new.push((sym, code, reused));
+            }
+        }
+        Some(new)
+    }
 }
 
 pub struct X11 {
@@ -106,6 +123,8 @@ pub struct X11 {
     active_window: u32,
     space: u8,
     remap: Remap,
+    /// When the last key was sent.
+    last_key: Instant,
     /// The last text typed into each window.
     // ponytail: X11 cannot read the field back, so a session started after the
     // user moved the caret or cleared the field still adds a space. Fix with
@@ -130,6 +149,7 @@ impl X11 {
             root,
             active_window,
             space: 0,
+            last_key: Instant::now(),
             typed: HashMap::new(),
             remap: Remap {
                 scratch: Vec::new(),
@@ -228,7 +248,18 @@ impl X11 {
         }
         let first_group = u8::from(state.group) == 0;
         let mut result = Ok(());
+        // End of the part whose characters all have keys.
+        let mut mapped = 0;
         for (at, c) in text.char_indices() {
+            if at == mapped {
+                match self.map_keys(&text[at..], &keymap, first_group) {
+                    Ok(bytes) => mapped += bytes,
+                    Err(e) => {
+                        result = Err(fail(at)(e));
+                        break;
+                    }
+                }
+            }
             result = self
                 .type_char(window, c, &keymap, first_group)
                 .map_err(fail(at));
@@ -257,7 +288,15 @@ impl X11 {
             .filter(|_| first_group);
         let (code, shift) = match on_keyboard {
             Some(key) => key,
-            None => (self.scratch_key(sym, keymap.per_key)?, false),
+            None => (
+                self.remap
+                    .used
+                    .iter()
+                    .find(|&&(s, _)| s == sym)
+                    .ok_or("no key mapped for this character")?
+                    .1,
+                false,
+            ),
         };
         // Checked per character: a held Ctrl would turn text into shortcuts,
         // and the user may switch windows halfway through.
@@ -280,26 +319,53 @@ impl X11 {
         if let Some((shift, _)) = shift {
             self.key(KEY_RELEASE_EVENT, shift)?;
         }
-        self.sync()
+        self.sync()?;
+        self.last_key = Instant::now();
+        Ok(())
     }
 
-    fn scratch_key(&mut self, sym: u32, per_key: usize) -> Result<u8> {
-        match self.remap.slot(sym).ok_or("no unused keycode to remap")? {
-            Slot::Ready(code) => Ok(code),
-            Slot::Map { code, reused } => {
-                if reused {
-                    sleep(REUSE_SETTLE);
-                }
-                // Same symbol with and without Shift.
-                let mut syms = vec![0; per_key.max(2)];
-                syms[..2].fill(sym);
-                self.conn
-                    .change_keyboard_mapping(1, code, syms.len() as u8, &syms)?
-                    .check()?;
-                sleep(REMAP_SETTLE);
-                Ok(code)
+    /// Borrow keys for the characters at the start of `text` that are not on
+    /// the keyboard, as many as there are scratch keys. Mapping them together
+    /// costs one wait rather than one per character, which Chinese or Bengali
+    /// text would pay on nearly every one. Returns the bytes of `text` covered.
+    fn map_keys(&mut self, text: &str, keymap: &Keymap, first_group: bool) -> Result<usize> {
+        let mut syms = Vec::new();
+        let mut covered = text.len();
+        // `type_char` reports characters that have no symbol.
+        for (at, sym) in text
+            .char_indices()
+            .filter_map(|(at, c)| Some((at, keysym(c)?)))
+        {
+            let on_keyboard = first_group && keymap.find(sym, &self.remap.scratch).is_some();
+            if on_keyboard || syms.contains(&sym) {
+                continue;
             }
+            if syms.len() >= self.remap.scratch.len() && at > 0 {
+                covered = at;
+                break;
+            }
+            syms.push(sym);
         }
+        let new = self
+            .remap
+            .batch(&syms)
+            .ok_or("no unused keycode to remap")?;
+        if new.is_empty() {
+            return Ok(covered);
+        }
+        if new.iter().any(|&(.., reused)| reused) {
+            sleep(REUSE_SETTLE.saturating_sub(self.last_key.elapsed()));
+        }
+        for (sym, code, _) in new {
+            // Same symbol with and without Shift.
+            let mut columns = vec![0; keymap.per_key.max(2)];
+            columns[..2].fill(sym);
+            self.conn
+                .change_keyboard_mapping(1, code, columns.len() as u8, &columns)?
+                .check()?;
+        }
+        sleep(REMAP_SETTLE);
+        Ok(covered)
     }
 
     /// Give the borrowed keycodes back.
@@ -464,5 +530,20 @@ mod tests {
             used: Vec::new(),
         };
         assert_eq!(remap.slot(1), None);
+    }
+
+    #[test]
+    fn a_batch_never_recycles_its_own_keys() {
+        let mut remap = Remap {
+            scratch: vec![90, 91],
+            used: Vec::new(),
+        };
+        assert_eq!(
+            remap.batch(&[1, 2]),
+            Some(vec![(1, 90, false), (2, 91, false)])
+        );
+        // 1 is the oldest, but this batch needs it: 2's key goes to 3.
+        assert_eq!(remap.batch(&[3, 1]), Some(vec![(3, 91, true)]));
+        assert_eq!(remap.batch(&[1, 3]), Some(vec![]));
     }
 }

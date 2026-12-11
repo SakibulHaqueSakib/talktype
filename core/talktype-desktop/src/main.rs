@@ -1,10 +1,11 @@
 //! talktype-dictate: press Ctrl+Shift+Space, speak English, and the words are
-//! typed into the focused X11 window.
+//! typed into the focused X11 window, as spoken or translated.
 
 mod asr;
 mod audio;
 mod punct;
 mod punct47;
+mod translate;
 mod vad;
 mod x11;
 
@@ -21,7 +22,8 @@ use std::time::{Duration, Instant};
 
 use sherpa_onnx::{OnlineRecognizer, OnlineStream, VoiceActivityDetector, Wave};
 use talktype_core::agc::Agc;
-use talktype_core::{CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind};
+use talktype_core::{CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind, Translation};
+use talktype_mt::Lang;
 
 use audio::{Mic, SAMPLE_RATE};
 use vad::Gate;
@@ -33,14 +35,21 @@ const CHUNK: usize = SAMPLE_RATE as usize / 10;
 const MODELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/cache");
 const ASR_MODEL: &str = "sherpa-onnx-streaming-zipformer-en-2023-06-21";
 const VAD_MODEL: &str = "silero_vad.onnx";
-const USAGE: &str = "Usage: talktype-dictate [--punct 47|en] [--model <dir>]
+/// What is spoken. Only English until the other recognizers are wired in.
+const SOURCE: Lang = Lang::En;
+const USAGE: &str =
+    "Usage: talktype-dictate [--punct 47|en] [--translate-to <lang>] [--model <dir>]
        talktype-dictate --type <text>   type text into the focused window and exit
        talktype-dictate --transcribe [--no-vad] [--realtime] <wav>...
                                         print what dictating each file would type
        talktype-dictate --punctuate [--whole]
                                         punctuate lines of words from stdin as
                                         dictation would (--whole: all at once)
+       talktype-dictate --translate-to <lang> --translate
+                                        translate lines of English from stdin
 --punct picks the punctuation model: 47 (47 languages, default) or en (English).
+--translate-to types a translation of what you say: es, bn, zh (zh-Hans),
+zh-Hant or yue (written Chinese, Hong Kong characters).
 Ctrl+Shift+Space starts and stops dictation; Ctrl+C quits.";
 
 /// Where committed text goes.
@@ -57,19 +66,32 @@ struct Models {
     recognizer: OnlineRecognizer,
     /// None runs the recognizer on all audio.
     vad: Option<VoiceActivityDetector>,
+    /// None types what was said.
+    translate_to: Option<Lang>,
 }
 
 impl Models {
-    fn load(asr_dir: &Path, gated: bool, punct: punct::Backend) -> Result<Self> {
+    fn load(asr_dir: &Path, gated: bool, options: Options) -> Result<Self> {
         let cache = Path::new(MODELS);
-        punct::load(punct, cache)?;
+        punct::load(options.punct, cache)?;
+        if let Some(target) = options.translate_to {
+            translate::start(cache, SOURCE, target)?;
+        }
         Ok(Self {
+            translate_to: options.translate_to,
             recognizer: asr::load(asr_dir)?,
             vad: gated
                 .then(|| vad::load(&cache.join(VAD_MODEL)))
                 .transpose()?,
         })
     }
+}
+
+/// Command-line choices that apply to every session.
+#[derive(Clone, Copy)]
+struct Options {
+    punct: punct::Backend,
+    translate_to: Option<Lang>,
 }
 
 /// One dictation, from hotkey to hotkey.
@@ -85,12 +107,19 @@ struct Session<'a> {
     audio: Vec<f32>,
     samples_fed: u64,
     copies_shown: usize,
+    /// Core types nothing until a segment ends, so the words heard so far
+    /// are shown from here.
+    translating: bool,
 }
 
 impl<'a> Session<'a> {
     fn new(models: &'a Models, editor: u32, sink: &impl Sink) -> Self {
         let config = Config {
             format: Some(punct::format),
+            translation: models.translate_to.map(|target| Translation {
+                target: translate::language(target),
+                translate: translate::hook,
+            }),
             ..Config::default()
         };
         let mut policy = CommitPolicy::new(editor.into(), config);
@@ -106,6 +135,7 @@ impl<'a> Session<'a> {
             audio: Vec::new(),
             samples_fed: 0,
             copies_shown: 0,
+            translating: models.translate_to.is_some(),
         }
     }
 
@@ -113,12 +143,21 @@ impl<'a> Session<'a> {
     fn push(&mut self, sink: &mut impl Sink, samples: Vec<f32>) -> bool {
         let moved = self.focus_change(sink);
         self.deliver(sink, moved);
+        self.poll_translation(sink, false);
         self.audio.extend(samples);
         while self.audio.len() >= CHUNK && self.policy.failure().is_none() {
             let chunk: Vec<f32> = self.audio.drain(..CHUNK).collect();
             self.feed(sink, chunk);
         }
         self.policy.failure().is_none()
+    }
+
+    /// Type any translation that has arrived. With `wait`, all that are due.
+    fn poll_translation(&mut self, sink: &mut impl Sink, wait: bool) {
+        while translate::finished(wait) {
+            let op = self.policy.handle(Event::Poll);
+            self.deliver(sink, op);
+        }
     }
 
     fn feed(&mut self, sink: &mut impl Sink, mut chunk: Vec<f32>) {
@@ -189,6 +228,10 @@ impl<'a> Session<'a> {
             };
             let now = self.samples_fed * 1_000 / u64::from(SAMPLE_RATE);
             let words = asr::suffix(&result, capture, now);
+            if self.translating && !words.is_empty() {
+                let heard: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+                show_tail(&heard.join(" "));
+            }
             let op = self.policy.handle(Event::Hypothesis(capture, words));
             self.deliver(sink, op);
         }
@@ -206,6 +249,7 @@ impl<'a> Session<'a> {
         }
         let op = self.policy.handle(Event::Stop);
         self.deliver(sink, op);
+        self.poll_translation(sink, true);
     }
 
     /// Tell core if another window has focus now.
@@ -292,11 +336,11 @@ fn show_tail(text: &str) {
     let _ = std::io::stderr().flush();
 }
 
-fn dictate(model: PathBuf, punct: punct::Backend) -> Result<()> {
+fn dictate(model: PathBuf, options: Options) -> Result<()> {
     let quit = Arc::new(AtomicBool::new(false));
     let flag = quit.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
-    let models = Models::load(&model, true, punct)?;
+    let models = Models::load(&model, true, options)?;
     let mut x = X11::connect()?;
     x.grab_hotkey()?;
     eprintln!("ready: Ctrl+Shift+Space starts and stops dictation, Ctrl+C quits");
@@ -367,8 +411,8 @@ impl Sink for Transcript {
 
 /// Run each file through a dictation session and print "name<TAB>typed text",
 /// then the CPU time used, not counting model loading.
-fn transcribe(files: &[PathBuf], gated: bool, realtime: bool, punct: punct::Backend) -> Result<()> {
-    let models = Models::load(&Path::new(MODELS).join(ASR_MODEL), gated, punct)?;
+fn transcribe(files: &[PathBuf], gated: bool, realtime: bool, options: Options) -> Result<()> {
+    let models = Models::load(&Path::new(MODELS).join(ASR_MODEL), gated, options)?;
     let cpu_before = cpu_seconds()?;
     let mut audio_seconds = 0.0;
     for path in files {
@@ -450,6 +494,16 @@ fn punctuate(backend: punct::Backend, whole: bool) -> Result<()> {
     Ok(())
 }
 
+/// Print the translation of each stdin line, for scripts and tests.
+fn translate_lines(target: Lang) -> Result<()> {
+    let models = Path::new(MODELS).join("mt");
+    let translator = talktype_mt::Translator::load(&models, SOURCE, target)?;
+    for line in std::io::stdin().lock().lines() {
+        println!("{}", translator.translate(&line?)?);
+    }
+    Ok(())
+}
+
 fn rss_mb() -> Result<f64> {
     let status = std::fs::read_to_string("/proc/self/status")?;
     let kb = status
@@ -483,35 +537,58 @@ fn type_once(text: &str) -> Result<()> {
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
-    let mut punct = punct::Backend::Multi;
-    if args.len() >= 2 && args[0] == "--punct" {
-        punct = match args[1].to_str() {
-            Some("47") => punct::Backend::Multi,
-            Some("en") => punct::Backend::English,
-            _ => {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
+    let mut options = Options {
+        punct: punct::Backend::Multi,
+        translate_to: None,
+    };
+    while args.len() >= 2 {
+        if args[0] == "--punct" {
+            options.punct = match args[1].to_str() {
+                Some("47") => punct::Backend::Multi,
+                Some("en") => punct::Backend::English,
+                _ => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
+        } else if args[0] == "--translate-to" {
+            match args[1].to_str().unwrap_or_default().parse() {
+                Ok(SOURCE) => {
+                    eprintln!("--translate-to: that is the language being spoken");
+                    return ExitCode::from(2);
+                }
+                Ok(target) => options.translate_to = Some(target),
+                Err(e) => {
+                    eprintln!("--translate-to: {e}");
+                    return ExitCode::from(2);
+                }
             }
-        };
+        } else {
+            break;
+        }
         args.drain(..2);
     }
+    let punct = options.punct;
     let result = match args.as_slice() {
-        [] => dictate(Path::new(MODELS).join(ASR_MODEL), punct),
-        [flag, dir] if flag == "--model" => dictate(dir.into(), punct),
+        [] => dictate(Path::new(MODELS).join(ASR_MODEL), options),
+        [flag, dir] if flag == "--model" => dictate(dir.into(), options),
         [flag] if flag == "--punctuate" => punctuate(punct, false),
         [flag, whole] if flag == "--punctuate" && whole == "--whole" => punctuate(punct, true),
+        [flag] if flag == "--translate" && options.translate_to.is_some() => {
+            translate_lines(options.translate_to.unwrap_or(SOURCE))
+        }
         [flag, rest @ ..] if flag == "--transcribe" => {
-            let options = rest
+            let flags = rest
                 .iter()
                 .take_while(|arg| *arg == "--no-vad" || *arg == "--realtime")
                 .count();
-            let (options, files) = rest.split_at(options);
+            let (flags, files) = rest.split_at(flags);
             let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
             transcribe(
                 &files,
-                !options.iter().any(|arg| arg == "--no-vad"),
-                options.iter().any(|arg| arg == "--realtime"),
-                punct,
+                !flags.iter().any(|arg| arg == "--no-vad"),
+                flags.iter().any(|arg| arg == "--realtime"),
+                options,
             )
         }
         [flag, text] if flag == "--type" => match text.to_str() {

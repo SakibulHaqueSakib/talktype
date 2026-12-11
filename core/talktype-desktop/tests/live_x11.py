@@ -6,12 +6,19 @@ playing FLEURS WAVs into a temporary PipeWire sink whose monitor is the mic.
 Unloads the audio modules it loads; the default devices are not changed.
 
 Needs: a release build, Xvfb, python3-gi (GTK 3), pactl, pw-play, xmodmap.
-Run: /usr/bin/python3 core/talktype-desktop/tests/live_x11.py
+Run: /usr/bin/python3 core/talktype-desktop/tests/live_x11.py [--latency N]
+--latency N also times N clips, from end of speech to the last text appearing
+in the window: as plain dictation (the baseline) and translated to es and zh
+(about 12 s per clip for each of the three).
 """
+import array
+import ast
 import ctypes
 import os
 import re
 import signal
+import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,7 +28,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 BIN = ROOT / "core/target/release/talktype-dictate"
 FLEURS = ROOT / "models/cache/fleurs/en_us"
-SINK, SOURCE = "talktype_test_sink", "talktype_test_mic"
+# Unique, so that two runs do not hear each other.
+SINK, SOURCE = f"talktype_test_sink_{os.getpid()}", f"talktype_test_mic_{os.getpid()}"
+# The endpoint's pause rule plus plan gate G1's allowance.
+LATENCY_BAR_MS = 600 + 500
 failures = []
 
 
@@ -37,6 +47,32 @@ def run(*args):
 
 def words(text):
     return re.sub(r"[^a-z0-9' ]", " ", text.lower()).split()
+
+
+def cut_at_speech_end(path, to):
+    """Copy a FLEURS WAV (16 kHz mono float), ending it where the speech does:
+    after the last 10 ms louder than a tenth of the clip's loud parts. Only
+    silence follows when it is played, so the end is known exactly. Returns the
+    copy's length in seconds."""
+    data = path.read_bytes()
+    at = 12
+    while data[at:at + 4] != b"data":
+        if data[at:at + 4] == b"fmt ":
+            assert struct.unpack_from("<HHI", data, at + 8) == (3, 1, 16000), path
+        at += 8 + int.from_bytes(data[at + 4:at + 8], "little")
+    samples = array.array("f", data[at + 8:at + 8 + int.from_bytes(data[at + 4:at + 8], "little")])
+    levels = [sum(s * s for s in samples[i:i + 160]) ** 0.5 for i in range(0, len(samples), 160)]
+    loud = sorted(levels)[int(len(levels) * 0.95)]
+    end = (max(i for i, level in enumerate(levels) if level > loud / 10) + 1) * 160
+    body = samples[:end].tobytes()
+    chunks = data[8:at] + b"data" + len(body).to_bytes(4, "little") + body
+    to.write_bytes(b"RIFF" + len(chunks).to_bytes(4, "little") + chunks)
+    return len(body) / 4 / 16000
+
+
+def memory_mb(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
+    return {key: int(re.search(rf"{key}:\s+(\d+)", status)[1]) // 1024 for key in ("VmRSS", "VmHWM")}
 
 
 def wer(reference, hypothesis):
@@ -154,15 +190,28 @@ try:
     modules.append(run("pactl", "load-module", "module-null-sink", f"sink_name={SINK}"))
     modules.append(run("pactl", "load-module", "module-remap-source",
                        f"source_name={SOURCE}", f"master={SINK}.monitor"))
-    log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
-    dictate = subprocess.Popen([BIN], stderr=log, env={**os.environ, "PIPEWIRE_NODE": SOURCE})
+    def start(*args):
+        global dictate
+        log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
+        dictate = subprocess.Popen([BIN, *args], stderr=log, env={**os.environ, "PIPEWIRE_NODE": SOURCE})
 
-    def output():
-        return Path(log.name).read_text()
+        def output():
+            return Path(log.name).read_text()
 
-    deadline = time.time() + 30
-    while "ready:" not in output() and time.time() < deadline and dictate.poll() is None:
-        pump(0.1)
+        deadline = time.time() + 30
+        while "ready:" not in output() and time.time() < deadline and dictate.poll() is None:
+            pump(0.1)
+        return output
+
+    def quit_dictate():
+        dictate.send_signal(signal.SIGINT)
+        deadline = time.time() + 10
+        while dictate.poll() is None and time.time() < deadline:
+            pump(0.05)
+        pump(0.5)
+        return dictate.poll()
+
+    output = start()
     check("starts and grabs the hotkey", "ready:" in output(), output())
 
     def play(name):
@@ -190,6 +239,7 @@ try:
     reference = " ".join(references[c] for c in clips)
     print(f"     reference: {reference}\n     typed:     {typed}")
     check("types during dictation, before stop", len(at_pause.split()) > 5, repr(at_pause))
+    print(f"     memory, dictation only (MB): {memory_mb(dictate.pid)}")
     check("window text equals the committed transcript", typed == logged, f"committed {logged!r}")
     check("transcript is close to the reference", wer(reference, typed) <= 0.35,
           f"WER {wer(reference, typed):.0%}")
@@ -253,6 +303,101 @@ try:
     check("Ctrl+C quits cleanly", code == 0, f"exit {code}")
     check("keymap still intact", run("xmodmap", "-pke") == keymap_before)
     print("\n--- talktype-dictate output ---\n" + output().replace("\r\x1b[K", "\n"))
+
+    # --- Translation mode ---
+    def mt(target, sources):
+        """What the MT API makes of each source segment."""
+        result = subprocess.run([BIN, "--translate-to", target, "--translate"], check=True,
+                                input="".join(s + "\n" for s in sources), capture_output=True, text=True)
+        return result.stdout.splitlines()
+
+    def originals(log):
+        return [ast.literal_eval(m) for m in
+                re.findall(r"original: ('.*?'|\".*?\") \(translated in", log)]
+
+    for target, separator in (("es", " "), ("zh", "")):
+        output = start("--translate-to", target)
+        check(f"[{target}] starts in translation mode", "ready:" in output(), output())
+        focus(first)
+        clear(first)
+        hotkey()
+        pump(1.0)
+        child = subprocess.Popen(["pw-play", f"--target={SINK}", str(FLEURS / clips[0])])
+        pump(3.0)  # the clip lasts over 5 s
+        mid_speech, preview = text(first), output()
+        while child.poll() is None:
+            pump(0.05)
+        pump(1.5)
+        at_pause = text(first)
+        play(clips[1])
+        hotkey()  # stop right away: stop has to wait for the last translation
+        pump(3.0)
+        typed = text(first)
+        sources = originals(output())
+        expected = separator.join(mt(target, sources))
+        print(f"     original: {' '.join(sources)}\n     typed:    {typed}")
+        print(f"     memory, ASR + punctuation + MT (MB): {memory_mb(dictate.pid)}")
+        check(f"[{target}] original shows in the terminal while speaking", "\u2026 " in preview, preview)
+        check(f"[{target}] nothing is typed until a segment ends", mid_speech == "", repr(mid_speech))
+        check(f"[{target}] types at the pause, before stop", bool(at_pause), repr(at_pause))
+        check(f"[{target}] the original is what was said",
+              wer(" ".join(references[c] for c in clips), " ".join(sources)) <= 0.35, repr(sources))
+        check(f"[{target}] only translation text is typed, as the MT API returns it",
+              bool(typed) and typed == expected, f"expected {expected!r}\n     got      {typed!r}")
+
+        # Ctrl+C as the speech ends: the translation still arrives.
+        clear(first)
+        before = len(originals(output()))
+        hotkey()
+        pump(1.0)
+        play(clips[0])
+        code = quit_dictate()
+        expected = separator.join(mt(target, originals(output())[before:]))
+        # The window already ends in text from this program, so a space may lead.
+        check(f"[{target}] Ctrl+C types the last translation and quits",
+              code == 0 and bool(expected) and text(first).strip() == expected,
+              f"exit {code}, expected {expected!r}, got {text(first)!r}")
+
+    count = int(sys.argv[sys.argv.index("--latency") + 1]) if "--latency" in sys.argv else 0
+    clip_dir = Path(tempfile.mkdtemp())
+    for target in (None, "es", "zh") if count else ():
+        label = target or "dictation"
+        output = start(*(["--translate-to", target] if target else []))
+        focus(first)
+        clear(first)
+        hotkey()
+        pump(1.0)
+        times, silent = [], 0
+        for name in sorted(references)[:count]:
+            length = cut_at_speech_end(FLEURS / name, clip_dir / name)
+            last, changed, quiet_since = text(first), None, None
+            started = time.time()
+            child = subprocess.Popen(["pw-play", f"--target={SINK}", str(clip_dir / name)])
+            # Until 3 s after the clip has played.
+            while quiet_since is None or time.time() - quiet_since < 3:
+                pump(0.01)
+                if text(first) != last:
+                    last, changed = text(first), time.time()
+                if quiet_since is None and child.poll() is not None:
+                    quiet_since = time.time()
+            if changed is None:
+                silent += 1
+                continue
+            times.append((changed - started - length) * 1000)
+        memory = memory_mb(dictate.pid)
+        hotkey()
+        pump(1.0)
+        quit_dictate()
+        times.sort()
+        p95 = times[-(-len(times) * 95 // 100) - 1]  # nearest rank
+        print(f"     [{label}] end of speech to typed, {len(times)} clips ({silent} typed nothing): "
+              f"p50 {statistics.median(times):.0f} ms, p95 {p95:.0f} ms, "
+              f"min {times[0]:.0f}, max {times[-1]:.0f}; memory (MB) {memory}")
+        if target:
+            mt_ms = sorted(int(m) for m in re.findall(r"translated in (\d+) ms", output()))
+            print(f"     [{label}] MT alone, {len(mt_ms)} segments: "
+                  f"p50 {statistics.median(mt_ms):.0f} ms, max {mt_ms[-1]} ms")
+            check(f"[{label}] latency p95 within pause + 500 ms", p95 <= LATENCY_BAR_MS, f"{p95:.0f} ms")
 finally:
     if dictate and dictate.poll() is None:
         dictate.kill()
