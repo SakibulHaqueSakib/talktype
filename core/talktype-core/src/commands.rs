@@ -5,7 +5,7 @@
 use icu_normalizer::ComposingNormalizer;
 use icu_properties::{
     CodePointMapData, CodePointMapDataBorrowed,
-    props::{GeneralCategory, GeneralCategoryGroup},
+    props::{GeneralCategory, GeneralCategoryGroup, GraphemeClusterBreak},
 };
 use icu_segmenter::{GraphemeClusterSegmenter, WordSegmenter};
 
@@ -343,17 +343,18 @@ fn normalize(language: Language, text: &str, simplify: &Simplify) -> String {
 
 /// A count is a whole unsigned integer or a number word. A digit run next to a
 /// sign, or with other punctuation between it and another digit ("-2", "+2",
-/// "2.0", "1,5", "2。0"), becomes U+FFFD, which no phrase has: dropping the
+/// "2.0", "1,5", "2。0"; spaces between them do not matter), becomes U+FFFD, which no phrase has: dropping the
 /// punctuation must not make it a count.
 fn poison_numbers(categories: &CodePointMapDataBorrowed<GeneralCategory>, text: &str) -> String {
     let punct = |c: Option<char>| {
         c.is_some_and(|c| GeneralCategoryGroup::Punctuation.contains(categories.get(c)) || c == '+')
     };
     let chars: Vec<char> = text.chars().collect();
-    let digit = |at: Option<usize>| {
-        at.and_then(|i| chars.get(i))
-            .is_some_and(char::is_ascii_digit)
-    };
+    // Spaces do not separate a sign or a point from its digits ("- 2", "2 . 0").
+    let before = |from: usize| (0..from).rev().find(|&i| !chars[i].is_whitespace());
+    let after = |from: usize| (from..chars.len()).find(|&i| !chars[i].is_whitespace());
+    let at_char = |at: Option<usize>| at.map(|i| chars[i]);
+    let digit = |at: Option<usize>| at_char(at).is_some_and(|c| c.is_ascii_digit());
     let mut out = String::new();
     let mut at = 0;
     while at < chars.len() {
@@ -366,16 +367,18 @@ fn poison_numbers(categories: &CodePointMapDataBorrowed<GeneralCategory>, text: 
         while digit(Some(at)) {
             at += 1;
         }
-        let prev = start.checked_sub(1).map(|i| chars[i]);
-        let next = chars.get(at).copied();
+        let prev_at = before(start);
+        let prev = at_char(prev_at);
+        let next_at = after(at);
+        let next = at_char(next_at);
         let signed = prev.is_some_and(|c| {
             matches!(c, '+' | '\u{2212}' | '\u{b1}')
                 || categories.get(c) == GeneralCategory::DashPunctuation
         });
-        let before =
-            punct(prev) && (matches!(prev, Some('.' | ',')) || digit(start.checked_sub(2)));
-        let after = punct(next) && digit(Some(at + 1));
-        if signed || before || after {
+        let point_before =
+            punct(prev) && (matches!(prev, Some('.' | ',')) || digit(prev_at.and_then(&before)));
+        let point_after = punct(next) && digit(after(next_at.map_or(chars.len(), |i| i + 1)));
+        if signed || point_before || point_after {
             out.push('\u{fffd}');
         } else {
             out.extend(&chars[start..at]);
@@ -589,6 +592,23 @@ pub fn is_grapheme_boundary(text: &str, at: usize) -> bool {
             .any(|bound| bound == at)
 }
 
+/// `is_grapheme_boundary` for text that is only a window onto a longer one,
+/// when `truncated`: its first characters may be the tail of a cluster or of a
+/// run of regional indicators whose start is out of sight, which decides which
+/// pairs are flags. Only what follows the window's first ordinary character
+/// (one that begins nothing and continues nothing) is judged; a cut before
+/// that, or a window with no such character, is not a boundary we can vouch
+/// for. A run of indicators longer than the window is refused that way.
+pub fn is_grapheme_boundary_in_window(text: &str, truncated: bool, at: usize) -> bool {
+    if !truncated {
+        return is_grapheme_boundary(text, at);
+    }
+    let classes = CodePointMapData::<GraphemeClusterBreak>::new();
+    text.char_indices()
+        .find(|&(_, c)| classes.get(c) == GraphemeClusterBreak::Other)
+        .is_some_and(|(start, _)| at > start && is_grapheme_boundary(&text[start..], at - start))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,5 +678,29 @@ mod tests {
         assert!(!is_grapheme_boundary(text, zwj));
         assert_eq!(with_spacing("a  b\n c", 6), 5);
         assert_eq!(with_spacing("a  b", 3), 1);
+    }
+
+    #[test]
+    fn a_window_cuts_no_flag_pair_in_two() {
+        let flags = "\u{1f1e9}\u{1f1ea}"; // DE
+        let ri = '\u{1f1e6}';
+        // Read in full: as is_grapheme_boundary says (a flag is 8 bytes).
+        assert!(is_grapheme_boundary_in_window(flags, false, 8));
+        assert!(!is_grapheme_boundary_in_window(flags, false, 4));
+        // A window of indicators only: where the run began is unknown.
+        let run: String = std::iter::repeat_n(ri, 5).collect();
+        assert!(!is_grapheme_boundary_in_window(&run, true, 8));
+        assert!(!is_grapheme_boundary_in_window(&run, true, 12));
+        // An ordinary character in front settles it: pairs from there on.
+        let text = format!("x{run}");
+        assert!(is_grapheme_boundary_in_window(&text, true, 1 + 8));
+        assert!(!is_grapheme_boundary_in_window(&text, true, 1 + 12));
+        // Indicators cut off in front of the ordinary character don't matter.
+        let text = format!("{ri}{ri}{ri}ab{run}");
+        let a = 12;
+        assert!(is_grapheme_boundary_in_window(&text, true, a + 2 + 8));
+        assert!(!is_grapheme_boundary_in_window(&text, true, a + 2 + 12));
+        // A cut at or before the first ordinary character is not judged.
+        assert!(!is_grapheme_boundary_in_window(&text, true, a));
     }
 }

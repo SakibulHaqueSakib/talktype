@@ -72,6 +72,15 @@ pub enum KeyEvent {
     CmdCancel,
 }
 
+/// Which hotkey a grabbed key press is (the language key, else the toggle).
+fn hotkey_of(code: u8, language: u8) -> Hotkey {
+    if code == language {
+        Hotkey::NextLanguage
+    } else {
+        Hotkey::Toggle
+    }
+}
+
 /// Right Ctrl, as the raw events show it.
 #[derive(Debug, Default)]
 struct CommandKey {
@@ -218,18 +227,86 @@ impl Remap {
     }
 }
 
+/// What the keyboard events mean: the hotkeys, and the command key.
+#[derive(Default)]
+struct Watch {
+    /// The key of the language hotkey.
+    l: u8,
+    /// The command key, if the keyboard has one.
+    control_r: Option<u8>,
+    command: CommandKey,
+    /// An X server timestamp (ms) and the instant it was.
+    clock: Option<(u32, Instant)>,
+}
+
+impl Watch {
+    /// The instant an X server timestamp stands for.
+    fn instant(&self, time: u32) -> Instant {
+        let Some((at, now)) = self.clock else {
+            return Instant::now();
+        };
+        // Server time wraps around every 49 days.
+        let since = time.wrapping_sub(at) as i32;
+        let ms = Duration::from_millis(u64::from(since.unsigned_abs()));
+        if since >= 0 {
+            now + ms
+        } else {
+            now.checked_sub(ms).unwrap_or(now)
+        }
+    }
+
+    /// Sort events, in order, the same way whenever they were read. Whether a
+    /// hotkey was among them.
+    fn take_all(&mut self, events: &[Event], keys: &mut Vec<KeyEvent>) -> bool {
+        events
+            .iter()
+            .fold(false, |any, event| self.take(event, keys) | any)
+    }
+
+    /// Sort one event: a hotkey is kept (true), the command key's are tracked.
+    fn take(&mut self, event: &Event, keys: &mut Vec<KeyEvent>) -> bool {
+        match event {
+            Event::KeyPress(key) => {
+                keys.push(KeyEvent::Hotkey(hotkey_of(key.detail, self.l)));
+                true
+            }
+            _ => {
+                self.command_key(event, keys);
+                false
+            }
+        }
+    }
+
+    /// Track Right Ctrl through its raw events. Any other key or button
+    /// pressed while it is held makes it a shortcut (Ctrl+C), not a command.
+    fn command_key(&mut self, event: &Event, keys: &mut Vec<KeyEvent>) {
+        let control_r = self.control_r.map(u32::from);
+        let found = match event {
+            Event::XinputRawKeyPress(raw) => {
+                let at = self.instant(raw.time);
+                self.command.pressed(control_r == Some(raw.detail), at)
+            }
+            Event::XinputRawButtonPress(_) => {
+                self.command.clicked();
+                None
+            }
+            Event::XinputRawKeyRelease(raw) if control_r == Some(raw.detail) => {
+                let at = self.instant(raw.time);
+                self.command.released(at)
+            }
+            _ => None,
+        };
+        keys.extend(found);
+    }
+}
+
 pub struct X11 {
     conn: RustConnection,
     root: Window,
     active_window: u32,
     space: u8,
-    l: u8,
-    /// The command key, if the keyboard has one.
-    control_r: Option<u8>,
     return_key: u8,
-    command: CommandKey,
-    /// An X server timestamp (ms) and the instant it was.
-    clock: Option<(u32, Instant)>,
+    watch: Watch,
     /// Events taken while waiting for something else.
     backlog: VecDeque<Event>,
     a11y: Option<A11y>,
@@ -259,11 +336,8 @@ impl X11 {
             root,
             active_window,
             space: 0,
-            l: 0,
-            control_r: None,
             return_key: 0,
-            command: CommandKey::default(),
-            clock: None,
+            watch: Watch::default(),
             backlog: VecDeque::new(),
             a11y: None,
             last_key: Instant::now(),
@@ -278,11 +352,11 @@ impl X11 {
         (this.space, _) = keymap
             .find(SPACE, &[])
             .ok_or("no space key on this keyboard")?;
-        (this.l, _) = keymap.find(L, &[]).ok_or("no L key on this keyboard")?;
+        (this.watch.l, _) = keymap.find(L, &[]).ok_or("no L key on this keyboard")?;
         (this.return_key, _) = keymap
             .find(RETURN, &[])
             .ok_or("no Return key on this keyboard")?;
-        this.control_r = keymap.find(CONTROL_R, &[]).map(|(code, _)| code);
+        this.watch.control_r = keymap.find(CONTROL_R, &[]).map(|(code, _)| code);
         Ok(this)
     }
 
@@ -297,10 +371,10 @@ impl X11 {
         if (version.major_version, version.minor_version) < (2, 1) {
             return Err("the X server has no XInput 2.1".into());
         }
-        if self.control_r.is_none() {
+        if self.watch.control_r.is_none() {
             return Err("no Right Ctrl on this keyboard".into());
         }
-        self.clock = Some(self.server_clock()?);
+        self.watch.clock = Some(self.server_clock()?);
         self.conn
             .xinput_xi_select_events(
                 self.root,
@@ -356,21 +430,6 @@ impl X11 {
         Ok((time, sent + (received - sent) / 2))
     }
 
-    /// The instant an X server timestamp stands for.
-    fn instant(&self, time: u32) -> Instant {
-        let Some((at, now)) = self.clock else {
-            return Instant::now();
-        };
-        // Server time wraps around every 49 days.
-        let since = time.wrapping_sub(at) as i32;
-        let ms = Duration::from_millis(u64::from(since.unsigned_abs()));
-        if since >= 0 {
-            now + ms
-        } else {
-            now.checked_sub(ms).unwrap_or(now)
-        }
-    }
-
     fn next_event(&mut self) -> Result<Option<Event>> {
         match self.backlog.pop_front() {
             Some(event) => Ok(Some(event)),
@@ -415,7 +474,7 @@ impl X11 {
     /// and Num Lock.
     pub fn grab_hotkeys(&self) -> Result<()> {
         let base = ModMask::CONTROL | ModMask::SHIFT;
-        for (code, name) in [(self.space, "Space"), (self.l, "L")] {
+        for (code, name) in [(self.space, "Space"), (self.watch.l, "L")] {
             for locks in [
                 ModMask::default(),
                 ModMask::LOCK,
@@ -442,18 +501,10 @@ impl X11 {
     /// release, so that key repeat does not trigger it again.
     pub fn keys(&mut self) -> Result<Vec<KeyEvent>> {
         let mut keys = Vec::new();
-        let mut hotkey = false;
-        while let Some(event) = self.next_event()? {
-            if let Event::KeyPress(key) = event {
-                hotkey = true;
-                keys.push(KeyEvent::Hotkey(if key.detail == self.l {
-                    Hotkey::NextLanguage
-                } else {
-                    Hotkey::Toggle
-                }));
-            } else {
-                self.command_key(&event, &mut keys);
-            }
+        let mut hotkey = self.drain(&mut keys)?;
+        // Looks at the events again, so that a hotkey pressed meanwhile is kept.
+        if self.watch.command.down {
+            hotkey |= self.reconcile_command_key(&mut keys)?;
         }
         if hotkey {
             // Still held after the timeout is not fatal: typing waits again.
@@ -461,48 +512,31 @@ impl X11 {
             // What is left is the hotkey's key repeat. The command key's
             // events are not.
             while let Some(event) = self.next_event()? {
-                self.command_key(&event, &mut keys);
+                self.watch.command_key(&event, &mut keys);
             }
-        }
-        if self.command.down {
-            self.reconcile_command_key(&mut keys)?;
         }
         Ok(keys)
     }
 
-    /// Ask the server whether Right Ctrl is down, then take whatever events
-    /// came before the answer, and see if the two agree.
-    fn reconcile_command_key(&mut self, keys: &mut Vec<KeyEvent>) -> Result<()> {
-        let code = self.control_r.unwrap_or(0);
-        let state = self.conn.query_keymap()?.reply()?.keys;
-        let held = state[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+    /// Take every event there is. Whether a hotkey was among them.
+    fn drain(&mut self, keys: &mut Vec<KeyEvent>) -> Result<bool> {
+        let mut events = Vec::new();
         while let Some(event) = self.next_event()? {
-            self.command_key(&event, keys);
+            events.push(event);
         }
-        keys.extend(self.command.reconcile(held));
-        Ok(())
+        Ok(self.watch.take_all(&events, keys))
     }
 
-    /// Track Right Ctrl through its raw events. Any other key or button
-    /// pressed while it is held makes it a shortcut (Ctrl+C), not a command.
-    fn command_key(&mut self, event: &Event, keys: &mut Vec<KeyEvent>) {
-        let control_r = self.control_r.map(u32::from);
-        let found = match event {
-            Event::XinputRawKeyPress(raw) => {
-                let at = self.instant(raw.time);
-                self.command.pressed(control_r == Some(raw.detail), at)
-            }
-            Event::XinputRawButtonPress(_) => {
-                self.command.clicked();
-                None
-            }
-            Event::XinputRawKeyRelease(raw) if control_r == Some(raw.detail) => {
-                let at = self.instant(raw.time);
-                self.command.released(at)
-            }
-            _ => None,
-        };
-        keys.extend(found);
+    /// Ask the server whether Right Ctrl is down, then take whatever events
+    /// came before the answer, and see if the two agree. Whether a hotkey was
+    /// among those events.
+    fn reconcile_command_key(&mut self, keys: &mut Vec<KeyEvent>) -> Result<bool> {
+        let code = self.watch.control_r.unwrap_or(0);
+        let state = self.conn.query_keymap()?.reply()?.keys;
+        let held = state[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+        let hotkey = self.drain(keys)?;
+        keys.extend(self.watch.command.reconcile(held));
+        Ok(hotkey)
     }
 
     /// Type `text` into `window`. On failure, returns how many bytes of
@@ -613,6 +647,10 @@ impl X11 {
         }
         self.sync()?;
         self.last_key = Instant::now();
+        // Before the next key: this one's character must show up first.
+        if let Some(a11y) = self.a11y.as_mut() {
+            a11y.keyed();
+        }
         Ok(())
     }
 
@@ -794,6 +832,9 @@ impl X11 {
         self.key(KEY_RELEASE_EVENT, shift)?;
         self.sync()?;
         self.last_key = Instant::now();
+        if let Some(a11y) = self.a11y.as_mut() {
+            a11y.keyed();
+        }
         Ok(())
     }
 }
@@ -805,7 +846,7 @@ impl crate::Sink for X11 {
 
     fn type_text(&mut self, editor: u64, text: &str) -> std::result::Result<(), (usize, String)> {
         if let Some(a11y) = self.a11y.as_mut() {
-            a11y.begin();
+            a11y.begin((editor >> 32) as u32);
         }
         let result = X11::type_text(self, editor as u32, text);
         let sent = match &result {
@@ -838,7 +879,7 @@ impl crate::Sink for X11 {
             TextOpKind::Erase { expected, .. } => a11y.erase(token, expected),
             TextOpKind::Reinsert { text, after } => a11y.reinsert(token, text, after),
             TextOpKind::Key(Key::ShiftEnter) => {
-                a11y.begin();
+                a11y.begin(token);
                 self.shift_enter(editor as u32).map_err(|e| e.to_string())
             }
             _ => Err("not an edit".into()),
@@ -849,6 +890,51 @@ impl crate::Sink for X11 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hotkey_pressed_while_the_command_key_is_held_is_still_a_hotkey() {
+        let press = |code| {
+            Event::KeyPress(x11rb::protocol::xproto::KeyPressEvent {
+                response_type: 2,
+                detail: code,
+                sequence: 0,
+                time: 0,
+                root: 0,
+                event: 0,
+                child: 0,
+                root_x: 0,
+                root_y: 0,
+                event_x: 0,
+                event_y: 0,
+                state: x11rb::protocol::xproto::KeyButMask::default(),
+                same_screen: true,
+            })
+        };
+        // Right Ctrl is down: the drain that follows the keymap query is the
+        // one that used to drop the grabbed keys.
+        let mut watch = Watch {
+            l: 46,
+            control_r: Some(105),
+            ..Watch::default()
+        };
+        let now = Instant::now();
+        assert_eq!(
+            watch.command.pressed(true, now),
+            Some(KeyEvent::CmdDown(now))
+        );
+        let mut keys = Vec::new();
+        assert!(watch.take_all(&[press(65), press(46)], &mut keys));
+        assert_eq!(
+            keys,
+            [
+                KeyEvent::Hotkey(Hotkey::Toggle),
+                KeyEvent::Hotkey(Hotkey::NextLanguage)
+            ]
+        );
+        // The command key is still held, and tracked as before.
+        assert!(watch.command.down);
+        assert!(!watch.take_all(&[], &mut keys));
+    }
 
     #[test]
     fn right_ctrl_is_a_command_unless_something_else_happened_while_it_was_held() {

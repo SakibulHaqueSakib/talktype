@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -72,7 +72,10 @@ pub struct Mic {
     _stream: cpal::Stream,
     ring: rtrb::Consumer<f32>,
     resampler: LinearResampler,
-    overflowed: Arc<AtomicBool>,
+    /// The device's rate.
+    rate: u32,
+    /// Frames the ring had no room for, since `read` last said.
+    lost: Arc<AtomicU64>,
     clock: Arc<Clock>,
 }
 
@@ -87,8 +90,8 @@ impl Mic {
         let config: cpal::StreamConfig = supported.into();
         let rate = config.sample_rate;
         let (producer, ring) = rtrb::RingBuffer::new(rate as usize * RING_SECONDS);
-        let overflowed = Arc::new(AtomicBool::new(false));
-        let flag = overflowed.clone();
+        let lost = Arc::new(AtomicU64::new(0));
+        let flag = lost.clone();
         let clock = Arc::new(Clock {
             base: Instant::now(),
             seq: AtomicU64::new(0),
@@ -108,7 +111,8 @@ impl Mic {
             _stream: stream,
             ring,
             resampler: resampler(rate)?,
-            overflowed,
+            rate,
+            lost,
             clock,
         })
     }
@@ -120,18 +124,42 @@ impl Mic {
         self.clock.index_at(when)
     }
 
-    /// Everything captured since the last call. `flush` also drains the
-    /// resampler's tail; use it once, at the end.
-    pub fn read(&mut self, flush: bool) -> Vec<f32> {
-        if self.overflowed.swap(false, Ordering::Relaxed) {
+    /// Everything captured since the last call, and how many samples (at
+    /// 16 kHz) were lost after it because the ring was full. The clock counts
+    /// the lost ones too: the caller adds them to its own count, so that both
+    /// stay on one timeline. `flush` also drains the resampler's tail; use it
+    /// once, at the end.
+    pub fn read(&mut self, flush: bool) -> (Vec<f32>, u64) {
+        let lost = lost_samples(self.lost.swap(0, Ordering::Relaxed), self.rate);
+        if lost > 0 {
             eprintln!("\naudio buffer overflowed; some speech was lost");
         }
         let mut samples = Vec::with_capacity(self.ring.slots());
         while let Ok(sample) = self.ring.pop() {
             samples.push(sample);
         }
-        self.resampler.resample(&samples, flush)
+        (self.resampler.resample(&samples, flush), lost)
     }
+}
+
+/// Frames at the device's rate, as samples at 16 kHz.
+fn lost_samples(frames: u64, rate: u32) -> u64 {
+    frames * u64::from(SAMPLE_RATE) / u64::from(rate)
+}
+
+/// Mix `data` down to mono into the ring. How many frames did not fit.
+fn fill<T: SizedSample>(ring: &mut rtrb::Producer<f32>, data: &[T], channels: usize) -> u64
+where
+    f32: FromSample<T>,
+{
+    let mut lost = 0;
+    for frame in data.chunks_exact(channels) {
+        let sum: f32 = frame.iter().map(|&s| f32::from_sample_(s)).sum();
+        if ring.push(sum / channels as f32).is_err() {
+            lost += 1;
+        }
+    }
+    lost
 }
 
 fn resampler(rate: u32) -> Result<LinearResampler> {
@@ -143,7 +171,7 @@ fn capture<T: SizedSample>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut ring: rtrb::Producer<f32>,
-    overflowed: Arc<AtomicBool>,
+    lost: Arc<AtomicU64>,
     clock: Arc<Clock>,
 ) -> Result<cpal::Stream>
 where
@@ -156,12 +184,11 @@ where
         config,
         // Real-time thread: no allocation, no locks.
         move |data: &[T], info: &cpal::InputCallbackInfo| {
-            for frame in data.chunks_exact(channels) {
-                let sum: f32 = frame.iter().map(|&s| f32::from_sample_(s)).sum();
-                if ring.push(sum / channels as f32).is_err() {
-                    overflowed.store(true, Ordering::Relaxed);
-                }
+            let dropped = fill(&mut ring, data, channels);
+            if dropped > 0 {
+                lost.fetch_add(dropped, Ordering::Relaxed);
             }
+            // Counts what was lost too: this is the timeline of the clock.
             frames += (data.len() / channels) as u64;
             // The block was captured `delay` before this call.
             let stamp = info.timestamp();
@@ -182,6 +209,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_that_do_not_fit_are_counted_and_the_clock_counts_them_too() {
+        let (mut producer, mut ring) = rtrb::RingBuffer::new(4);
+        // Stereo, 3 frames fit (a ring of 4 takes 4 samples: all 3 do), then 3 more.
+        let block = [0.5_f32, 0.5, 0.5, 0.5, 0.5, 0.5];
+        assert_eq!(fill(&mut producer, &block, 2), 0);
+        assert_eq!(fill(&mut producer, &block, 2), 2, "one fits, two do not");
+        let mut kept = 0;
+        while ring.pop().is_ok() {
+            kept += 1;
+        }
+        assert_eq!(kept, 4);
+        // 480 of 48 kHz frames are 160 samples at 16 kHz.
+        assert_eq!(lost_samples(480, 48_000), 160);
+        assert_eq!(lost_samples(441, 44_100), 160);
+        assert_eq!(lost_samples(0, 48_000), 0);
+    }
 
     #[test]
     fn the_clock_places_an_instant_among_the_samples() {

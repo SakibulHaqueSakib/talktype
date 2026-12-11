@@ -182,7 +182,7 @@ try:
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("GdkX11", "3.0")
-    from gi.repository import GdkX11, Gtk  # noqa: F401  (GdkX11 adds get_xid)
+    from gi.repository import GdkX11, GLib, Gtk  # noqa: F401  (GdkX11 adds get_xid)
 
     x11 = ctypes.CDLL("libX11.so.6")
     xtst = ctypes.CDLL("libXtst.so.6")
@@ -432,7 +432,7 @@ try:
         """One talktype-dictate, fed words to dictate and commands to hear."""
 
         RESULT = re.compile(r"erased:|put back:|line break|Can't|Nothing to|Wait:|Not a command|"
-                            r"only \d+ confirmed|dictation off|held too long")
+                            r"only \d+ confirmed|dictation off|held too long|Command cancelled")
 
         def __init__(self, *args):
             self.feed_path = tempfile.NamedTemporaryFile(suffix=".feed", delete=False).name
@@ -698,6 +698,78 @@ try:
         check("hung app: the app did the one erase it was asked for", text(target) == "Alpha beta", repr(text(target)))
         refuse_case("hung app: nothing is erased on trust afterwards", target, live, "delete word", refusal)
         refuse_case("hung app: nor undone", target, live, "undo", refusal + r"|Nothing to undo")
+
+        # Our keys are swallowed, and something else puts the same text there a
+        # moment later: it was not typed by us, so it is not erasable.
+        [target] = new_editor()
+        focus_view(target)
+        buffer = target[1].get_buffer()
+        fired = []
+
+        def swallow(widget, event):
+            if not fired:
+                fired.append(True)
+                GLib.timeout_add(350, lambda: buffer.insert_at_cursor("alpha") and False)
+            return True
+        swallowing = target[1].connect("key-press-event", swallow)
+        live.say("alpha")
+        pump(1.0)
+        target[1].disconnect(swallowing)
+        check("swallowed keys: the text that came from elsewhere is there", text(target) == "alpha", repr(text(target)))
+        refuse_case("swallowed keys: it is not ours to erase: delete that is refused", target, live, "delete that",
+                    refusal)
+        refuse_case("swallowed keys: nor delete word", target, live, "delete word", refusal)
+
+        # The user's caret, if it moved after an undo put the text back, stays where it is.
+        [target] = new_editor()
+        focus_view(target)
+        live.say("Alpha beta gamma.")
+        whole = text(target)
+        erase_case("undo caret: delete word", target, live, "delete word", "Alpha beta")
+        buffer = target[1].get_buffer()
+        moved = buffer.connect_after("insert-text", lambda buf, *args: buf.place_cursor(buf.get_start_iter()))
+        erase_case("undo caret: undo puts the word back", target, live, "undo", whole)
+        buffer.disconnect(moved)
+        check("undo caret: the caret is where the user put it, not moved to the end",
+              buffer.get_property("cursor-position") == 0, str(buffer.get_property("cursor-position")))
+        refuse_case("undo caret: nothing is erasable from there", target, live, "delete word", refusal)
+
+        # A run of regional indicators longer than the window: where the pairs start is unknown.
+        flag_half = "\U0001F1E6"
+        [target] = new_editor()
+        focus_view(target)
+        buffer = target[1].get_buffer()
+        buffer.set_text(flag_half * 4097)
+        buffer.place_cursor(buffer.get_end_iter())
+        pump(0.3)
+        live.say(flag_half * 2)
+        check("flags: two more indicators are typed", text(target) == flag_half * 4099, str(len(text(target))))
+        refuse_case("flags: a cut that may fall inside a flag, past the window, is refused", target, live,
+                    "delete word", refusal)
+
+        # A command is for the editor that had focus when its key went down and came up.
+        a, b = new_editor(2)
+        focus_view(a)
+        live.say("Dictated here.")
+        log = live.command("delete that", during=lambda: b[1].grab_focus())
+        check("command focus: moved while the key was held: cancelled, nothing erased",
+              "Command cancelled" in log and text(a) == "Dictated here.", f"{text(a)!r}\n     {log!r}")
+        focus_view(a)
+        live.send("delay 1500")
+        mark = len(live.output())
+        live.send("cmd delete that")
+        pump(0.2)
+        command_key()
+        focus_view(b)  # while the command is still being heard
+        wait(lambda: live.RESULT.search(live.output()[mark:]), 15)
+        pump(0.5)
+        live.send("delay 0")
+        check("command focus: moved after the key came up: cancelled, nothing erased",
+              "Command cancelled: the focus moved" in live.output()[mark:] and text(a) == "Dictated here."
+              and text(b) == "", f"{text(a)!r} {text(b)!r}\n     {live.output()[mark:]!r}")
+        stats["refusals"] += 2
+        stats["refused_ok"] += 2 if text(a) == "Dictated here." else 0
+        stats["wrong"] += text(a) != "Dictated here."
 
         # More than 4096 characters before the caret: the read-back is a window.
         [target] = new_editor()

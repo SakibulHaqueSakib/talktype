@@ -68,8 +68,9 @@ delete word, delete N words, delete that, undo, new line, new paragraph, stop
 listening (commands/*.toml). Nothing is erased that was not typed here and read
 back through AT-SPI; otherwise it says why not.
   --test-feed <file>      testing: lines \"say <words>\" are dictated as if
-                          recognized, and a line \"cmd <words>\" is what the next
-                          command key press hears (the file is read as it grows)";
+                          recognized, a line \"cmd <words>\" is what the next
+                          command key press hears, and \"delay <ms>\" how long
+                          that takes (the file is read as it grows)";
 
 #[derive(Clone, Copy)]
 struct Options {
@@ -192,44 +193,145 @@ struct Session<'a> {
     copies_shown: usize,
     /// While the command key is held.
     command: Option<CommandKey>,
-    /// Samples received so far: the index the next one will have.
-    consumed: u64,
-    /// The command key's edges not yet reached by the audio, as the index of
-    /// the sample each came before.
-    marks: VecDeque<(i64, Mark)>,
+    /// Where the audio has got to, and the command key's edges not yet there.
+    timeline: Timeline,
+    /// A command asked to stop.
+    stopping: bool,
 }
 
 /// An edge of the command key, placed among the audio.
 #[derive(Debug)]
 enum Mark {
-    Down,
-    /// `said` is what the command says, in tests.
+    /// `cancel`: why this press can't be a command: the audio before the key
+    /// was already dictation (it came late), or was lost. What is said while
+    /// it is held is still kept out of dictation.
+    Down { cancel: Option<&'static str> },
+    /// `said` is what the command says, in tests, and `slow` how long hearing
+    /// it takes.
     Up {
         used: bool,
         said: Option<String>,
+        slow: Duration,
     },
     /// The key's state was lost.
     Cancel,
 }
 
-/// The edges that fall within the next `len` samples (the first of which has
-/// index `consumed`), taken off `marks`, each with the number of samples
-/// before it. An edge that is already behind us (it reached us late) comes
-/// first of all; one still ahead stays.
-fn take_marks(marks: &mut VecDeque<(i64, Mark)>, consumed: u64, len: usize) -> Vec<(usize, Mark)> {
-    let mut taken = Vec::new();
-    while let Some(&(at, _)) = marks.front() {
-        let cut = (at - consumed as i64).max(taken.last().map_or(0, |&(cut, _)| cut as i64));
-        if cut > len as i64 {
-            break;
-        }
-        taken.push((cut as usize, marks.pop_front().unwrap().1));
-    }
-    taken
+/// A key-down this far behind the audio is clock noise (the X server's time
+/// against the microphone's), not a key that came late: 50 ms of samples.
+const SKEW: i64 = SAMPLE_RATE as i64 / 20;
+
+/// What the timeline hands, in order, to whoever acts on the audio.
+trait Router {
+    /// Audio that is dictation, or command speech, as things stand.
+    fn route(&mut self, samples: Vec<f32>);
+    /// A command key edge, reached by the audio: runs a command that ends here
+    /// before anything after it is routed.
+    fn mark(&mut self, mark: Mark);
+    /// Samples were lost after the audio just routed.
+    fn lost(&mut self);
 }
 
-/// What one press of the command key came to: a command, or why not.
-type Heard = std::result::Result<Command, &'static str>;
+/// The one timeline of captured samples that the audio and the command key's
+/// edges are both placed on. Everything captured counts, delivered or lost.
+#[derive(Default)]
+struct Timeline {
+    /// Samples accounted for so far: the index the next one will have.
+    consumed: u64,
+    /// Edges not yet reached by the audio, as the index of the sample each
+    /// came before.
+    marks: VecDeque<(i64, Mark)>,
+    /// Where the last lost audio ends.
+    gap_end: u64,
+}
+
+impl Timeline {
+    /// Hand `samples` and the edges among them to `router`, each in its place:
+    /// an edge is acted on, and any command it ends is run, before the audio
+    /// after it is routed. `lost` samples that followed (a ring that overflowed)
+    /// are counted in, so that later edges still land where they happened.
+    fn drive(
+        &mut self,
+        router: &mut impl Router,
+        mut samples: Vec<f32>,
+        lost: u64,
+        marks: Vec<(i64, Mark)>,
+    ) {
+        self.marks.extend(marks);
+        let mut done = 0;
+        for (cut, mark) in self.take(samples.len()) {
+            let before: Vec<f32> = samples[done..cut].to_vec();
+            done = cut;
+            self.route(router, before);
+            router.mark(mark);
+        }
+        let rest = samples.split_off(done);
+        self.route(router, rest);
+        if lost > 0 {
+            router.lost();
+            self.consumed += lost;
+            self.gap_end = self.consumed;
+        }
+    }
+
+    fn route(&mut self, router: &mut impl Router, samples: Vec<f32>) {
+        if !samples.is_empty() {
+            self.consumed += samples.len() as u64;
+            router.route(samples);
+        }
+    }
+
+    /// The edges that fall within the next `len` samples, taken off `marks`,
+    /// each with the number of samples before it. An edge that is already
+    /// behind us (it reached us late) comes first of all; one still ahead
+    /// stays.
+    fn take(&mut self, len: usize) -> Vec<(usize, Mark)> {
+        let mut taken = Vec::new();
+        while let Some(&(at, _)) = self.marks.front() {
+            let cut =
+                (at - self.consumed as i64).max(taken.last().map_or(0, |&(cut, _)| cut as i64));
+            if cut > len as i64 {
+                break;
+            }
+            let mut mark = self.marks.pop_front().unwrap().1;
+            if let Mark::Down { cancel } = &mut mark {
+                *cancel = if self.gap_end > 0 && at < self.gap_end as i64 {
+                    Some("audio was lost")
+                } else if at < self.consumed as i64 - SKEW {
+                    Some("the key came after its audio was typed")
+                } else {
+                    None
+                };
+            }
+            taken.push((cut as usize, mark));
+        }
+        taken
+    }
+}
+
+/// A session and its sink, as the timeline's router.
+struct Driver<'s, 'a, S> {
+    session: &'s mut Session<'a>,
+    sink: &'s mut S,
+}
+
+impl<S: Sink> Router for Driver<'_, '_, S> {
+    fn route(&mut self, samples: Vec<f32>) {
+        self.session.route(self.sink, samples);
+    }
+
+    fn mark(&mut self, mark: Mark) {
+        match mark {
+            Mark::Down { cancel } => self.session.command_down(self.sink, cancel),
+            Mark::Up { used, said, slow } => self.session.command_up(self.sink, used, said, slow),
+            Mark::Cancel => self.session.command_cancel(self.sink),
+        }
+    }
+
+    fn lost(&mut self) {
+        self.session.audio_lost();
+    }
+}
 
 /// What the command key collects while it is down.
 #[derive(Default)]
@@ -240,6 +342,11 @@ struct CommandKey {
     /// The ops for the text before the key went down. Typing waits for the key
     /// to come up: Ctrl held down would turn typed text into shortcuts.
     held: Option<TextOp>,
+    /// The editor that had focus when the key went down.
+    editor: u64,
+    /// Not a command, whatever is said: why it was cancelled. Its audio is
+    /// still kept out of dictation until the key comes up.
+    cancelled: Option<&'static str>,
 }
 
 impl CommandKey {
@@ -277,51 +384,46 @@ impl<'a> Session<'a> {
             samples_fed: 0,
             copies_shown: 0,
             command: None,
-            consumed: 0,
-            marks: VecDeque::new(),
+            timeline: Timeline::default(),
+            stopping: false,
         }
     }
 
     /// Process newly captured audio. Returns false once typing has failed.
     fn push(&mut self, sink: &mut impl Sink, samples: Vec<f32>) -> bool {
-        self.push_marked(sink, samples, Vec::new());
+        self.push_marked(sink, samples, 0, Vec::new());
         self.policy.failure().is_none()
     }
 
     /// Process newly captured audio, with the command key's edges (as the
-    /// index of the sample each came before, among everything captured): what
-    /// was captured while the key was held goes to the parser and never to
-    /// dictation, and what was captured around it goes to dictation. Returns
-    /// what each press that has ended came to.
+    /// index of the sample each came before, among everything captured) and
+    /// the number of samples lost after it: what was captured while the key
+    /// was held goes to the parser and never to dictation, what was captured
+    /// around it goes to dictation, and a command runs where its key came up,
+    /// before any later audio is looked at.
     fn push_marked(
         &mut self,
         sink: &mut impl Sink,
-        mut samples: Vec<f32>,
+        samples: Vec<f32>,
+        lost: u64,
         marks: Vec<(i64, Mark)>,
-    ) -> Vec<Heard> {
-        self.marks.extend(marks);
-        let mut heard = Vec::new();
-        let mut done = 0;
-        for (cut, mark) in take_marks(&mut self.marks, self.consumed, samples.len()) {
-            let before: Vec<f32> = samples[done..cut].to_vec();
-            done = cut;
-            if !before.is_empty() {
-                self.route(sink, before);
-            }
-            match mark {
-                Mark::Down => self.command_down(sink),
-                Mark::Up { used, said } => heard.extend(self.command_up(sink, used, said)),
-                Mark::Cancel => self.command_cancel(sink),
-            }
-        }
-        self.route(sink, samples.split_off(done));
-        heard
+    ) {
+        let mut timeline = std::mem::take(&mut self.timeline);
+        timeline.drive(
+            &mut Driver {
+                session: self,
+                sink,
+            },
+            samples,
+            lost,
+            marks,
+        );
+        self.timeline = timeline;
     }
 
     /// Hand audio to the parser while the command key is held, else to
     /// dictation.
     fn route(&mut self, sink: &mut impl Sink, samples: Vec<f32>) {
-        self.consumed += samples.len() as u64;
         if let Some(command) = &mut self.command {
             command.listen(samples);
             return;
@@ -434,10 +536,10 @@ impl<'a> Session<'a> {
     }
 
     /// Flush the remaining audio, ending with `last`, and type everything left.
-    fn stop(mut self, sink: &mut impl Sink, last: Vec<f32>) {
+    fn stop(mut self, sink: &mut impl Sink, last: Vec<f32>, lost: u64) {
         // What was captured while the command key was held is not dictation,
         // stopping or not.
-        self.push_marked(sink, last, Vec::new());
+        self.push_marked(sink, last, lost, Vec::new());
         // The key is not held any more: what it held back is typed.
         if let Some(command) = self.command.take() {
             self.deliver(sink, command.held);
@@ -543,11 +645,18 @@ impl<'a> Session<'a> {
 
     /// The command key went down: commit what was said before it (typing
     /// waits for the key to come up), then listen for the command.
-    fn command_down(&mut self, sink: &mut impl Sink) {
+    fn command_down(&mut self, sink: &mut impl Sink, cancel: Option<&'static str>) {
         if self.command.is_some() {
             return;
         }
-        self.command = Some(CommandKey::default());
+        if let Some(why) = cancel {
+            eprintln!("\r\x1b[KCommand cancelled: {why}");
+        }
+        self.command = Some(CommandKey {
+            editor: sink.focused(),
+            cancelled: cancel,
+            ..CommandKey::default()
+        });
         let rest = std::mem::take(&mut self.audio);
         if !rest.is_empty() && self.policy.failure().is_none() {
             self.feed(sink, rest);
@@ -579,27 +688,49 @@ impl<'a> Session<'a> {
         self.reset_level();
     }
 
-    /// The command key came up: type what was held for it, then say what the
-    /// command audio (or `said`, in tests) was. None if the key was a shortcut.
+    /// The command key came up: type what was held for it, then hear what
+    /// the command audio (or `said`, in tests) was, and run it. All of it
+    /// before any later audio is looked at, and only if the editor that has
+    /// focus now is the one that had it when the key went down and when it
+    /// came up (a command is for what its speaker was looking at).
     fn command_up(
         &mut self,
         sink: &mut impl Sink,
         used: bool,
         said: Option<String>,
-    ) -> Option<Heard> {
-        let command = self.command.take()?;
+        slow: Duration,
+    ) {
+        let at_up = sink.focused();
+        let Some(command) = self.command.take() else {
+            return;
+        };
         self.deliver(sink, command.held);
         self.poll_translation(sink, true);
-        if used {
-            return None;
+        if used || command.cancelled.is_some() {
+            return;
         }
         if command.too_long {
-            return Some(Err("Command key held too long: nothing run"));
+            eprintln!("\r\x1b[KCommand key held too long: nothing run");
+            return;
         }
+        if at_up != command.editor {
+            eprintln!("\r\x1b[KCommand cancelled: the focus moved while the key was held");
+            return;
+        }
+        sleep(slow);
         let heard = said.unwrap_or_else(|| self.hear(&command.audio));
         eprintln!("\r\x1b[Kheard: {heard:?}");
         // Nothing is typed: the words were for us, not the document.
-        Some(self.models.commands.parse(&heard).ok_or("Not a command"))
+        let Some(command) = self.models.commands.parse(&heard) else {
+            eprintln!("\r\x1b[KNot a command");
+            return;
+        };
+        // Hearing took time: have the same editor still.
+        if sink.focused() != at_up {
+            eprintln!("\r\x1b[KCommand cancelled: the focus moved");
+            return;
+        }
+        self.stopping |= self.run_command(sink, command);
     }
 
     /// What the command key did can't be known: its audio is dropped, and
@@ -609,6 +740,16 @@ impl<'a> Session<'a> {
             self.deliver(sink, command.held);
             self.poll_translation(sink, true);
             eprintln!("\r\x1b[KCommand cancelled: the state of the key was lost");
+        }
+    }
+
+    /// Samples were lost: a command being spoken has a hole in it.
+    fn audio_lost(&mut self) {
+        if let Some(command) = &mut self.command
+            && command.cancelled.is_none()
+        {
+            command.cancelled = Some("audio was lost");
+            eprintln!("\r\x1b[KCommand cancelled: audio was lost");
         }
     }
 
@@ -644,6 +785,9 @@ impl<'a> Session<'a> {
         let Command::Edit(intent) = command else {
             return true;
         };
+        // Core must be on the editor that has focus.
+        let moved = self.focus_change(sink);
+        self.deliver(sink, moved);
         match self.policy.edit(intent) {
             Ok(op) => {
                 self.deliver(sink, Some(op));
@@ -782,6 +926,8 @@ struct Feed {
     reader: std::io::BufReader<std::fs::File>,
     /// What the next command key press hears.
     said: Option<String>,
+    /// How long it takes to hear it.
+    slow: Duration,
 }
 
 impl Feed {
@@ -789,6 +935,7 @@ impl Feed {
         Ok(Self {
             reader: std::io::BufReader::new(std::fs::File::open(path)?),
             said: None,
+            slow: Duration::ZERO,
         })
     }
 
@@ -804,6 +951,9 @@ impl Feed {
             match line.trim_end().split_once(' ') {
                 Some(("say", text)) => say.push(text.to_owned()),
                 Some(("cmd", text)) => self.said = Some(text.to_owned()),
+                Some(("delay", ms)) => {
+                    self.slow = Duration::from_millis(ms.parse().unwrap_or_default());
+                }
                 _ => {}
             }
             line.clear();
@@ -824,11 +974,14 @@ fn run(
     let mut session: Option<(Session, Mic)> = None;
     let mut switch = false;
     while !switch && !quit.load(Ordering::Relaxed) {
+        // The audio first, then the keys: a key event can't belong to audio
+        // that was read before it happened, so it never comes late.
+        let heard = session.as_mut().map(|(_, mic)| mic.read(false));
         let keys = x.keys()?;
         // The audio, and the command key's edges among it, come before any
         // hotkey: what was said before one belongs to the session it ends.
         let (mut stop_now, mut failed) = (false, false);
-        if let Some((active, mic)) = &mut session {
+        if let (Some((active, mic)), Some((samples, lost))) = (&mut session, heard) {
             if let Some(feed) = feed.as_mut() {
                 for text in feed.read() {
                     active.say(x, &text);
@@ -837,29 +990,23 @@ fn run(
             let marks = keys
                 .iter()
                 .filter_map(|key| {
-                    let at = |at| mic.index_at(at).unwrap_or(active.consumed as i64);
+                    let at = |at| mic.index_at(at).unwrap_or(active.timeline.consumed as i64);
                     Some(match *key {
-                        KeyEvent::CmdDown(when) => (at(when), Mark::Down),
+                        KeyEvent::CmdDown(when) => (at(when), Mark::Down { cancel: None }),
                         KeyEvent::CmdUp { used, at: when } => {
-                            let said = feed.as_mut().and_then(|feed| feed.said.take());
-                            (at(when), Mark::Up { used, said })
+                            let (said, slow) =
+                                feed.as_mut().map_or((None, Duration::ZERO), |feed| {
+                                    (feed.said.take(), feed.slow)
+                                });
+                            (at(when), Mark::Up { used, said, slow })
                         }
                         KeyEvent::CmdCancel => (at(Instant::now()), Mark::Cancel),
                         KeyEvent::Hotkey(_) => return None,
                     })
                 })
                 .collect();
-            for heard in active.push_marked(x, mic.read(false), marks) {
-                match heard {
-                    Ok(command) => {
-                        if active.run_command(x, command) {
-                            stop_now = true;
-                            break;
-                        }
-                    }
-                    Err(why) => eprintln!("\r\x1b[K{why}"),
-                }
-            }
+            active.push_marked(x, samples, lost, marks);
+            stop_now = active.stopping;
             failed = active.policy.failure().is_some();
         }
         if failed {
@@ -912,9 +1059,9 @@ fn run(
 }
 
 fn stop((session, mut mic): (Session, Mic), x: &mut X11) -> Result<()> {
-    let last = mic.read(true);
+    let (last, lost) = mic.read(true);
     drop(mic);
-    session.stop(x, last);
+    session.stop(x, last, lost);
     x.restore_keymap()?;
     eprintln!("\r\x1b[Kdictation off");
     Ok(())
@@ -961,7 +1108,7 @@ fn transcribe(options: Options, files: &[PathBuf], gated: bool, realtime: bool) 
             }
             session.push(&mut sink, chunk.to_vec());
         }
-        session.stop(&mut sink, Vec::new());
+        session.stop(&mut sink, Vec::new(), 0);
         audio_seconds += wave.samples().len() as f64 / f64::from(SAMPLE_RATE);
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let text = sink.0.remove(&1).unwrap_or_default();
@@ -1172,35 +1319,180 @@ mod tests {
     use super::*;
     use talktype_core::{Intent, Language};
 
-    /// Every Chinese phrase, said in Taiwan or Hong Kong characters (as the
-    /// recognizer's output is converted before it is typed), is still the
-    /// command: OpenCC brings it back to Simplified before matching.
+    /// What a timeline did, as lines: audio by length, the edges, and when
+    /// audio was lost (and whether a key was down then).
+    #[derive(Default)]
+    struct Recorder {
+        log: Vec<String>,
+        held: bool,
+    }
+
+    impl Router for Recorder {
+        fn route(&mut self, samples: Vec<f32>) {
+            self.log.push(format!("audio {}", samples.len()));
+        }
+
+        fn mark(&mut self, mark: Mark) {
+            self.log.push(match mark {
+                Mark::Down { cancel } => {
+                    self.held = true;
+                    format!("down {cancel:?}")
+                }
+                Mark::Up { .. } => {
+                    self.held = false;
+                    "up: the command runs".into()
+                }
+                Mark::Cancel => "cancel".into(),
+            });
+        }
+
+        fn lost(&mut self) {
+            self.log.push(format!("lost, key held: {}", self.held));
+        }
+    }
+
+    fn down() -> Mark {
+        Mark::Down { cancel: None }
+    }
+
+    fn up() -> Mark {
+        Mark::Up {
+            used: false,
+            said: None,
+            slow: Duration::ZERO,
+        }
+    }
+
+    fn drive(
+        timeline: &mut Timeline,
+        len: usize,
+        lost: u64,
+        marks: Vec<(i64, Mark)>,
+    ) -> Vec<String> {
+        let mut recorder = Recorder::default();
+        timeline.drive(&mut recorder, vec![0.0; len], lost, marks);
+        recorder.log
+    }
+
     #[test]
-    fn audio_is_split_at_the_command_keys_edges_and_only_there() {
-        let mark = |at| (at, Mark::Down);
-        let cuts = |marks: &[i64], consumed, len| {
-            let mut marks: VecDeque<_> = marks.iter().copied().map(mark).collect();
-            let taken: Vec<usize> = take_marks(&mut marks, consumed, len)
-                .into_iter()
-                .map(|(cut, _)| cut)
+    fn a_command_runs_where_its_key_came_up_before_later_audio_is_routed() {
+        let mut timeline = Timeline::default();
+        // "delete that", Right Ctrl up, and a whole second of more speech in
+        // the same read: the command has run before that speech is looked at.
+        let log = drive(
+            &mut timeline,
+            20_000,
+            0,
+            vec![(1_000, down()), (4_000, up())],
+        );
+        assert_eq!(
+            log,
+            [
+                "audio 1000",
+                "down None",
+                "audio 3000",
+                "up: the command runs",
+                "audio 16000",
+            ]
+        );
+        assert_eq!(timeline.consumed, 20_000);
+    }
+
+    #[test]
+    fn edges_are_placed_by_index_from_the_first_sample_and_wait_for_their_audio() {
+        let cuts = |marks: &[i64], consumed: u64, len: usize| {
+            let mut timeline = Timeline {
+                consumed,
+                ..Timeline::default()
+            };
+            let log = drive(
+                &mut timeline,
+                len,
+                0,
+                marks.iter().map(|&at| (at, down())).collect(),
+            );
+            let audio: Vec<usize> = log
+                .iter()
+                .filter_map(|line| line.strip_prefix("audio ")?.parse().ok())
                 .collect();
-            (taken, marks.len())
+            (audio, timeline.marks.len())
         };
-        // Both edges among this read: the hold is the part between them.
-        assert_eq!(cuts(&[1_000, 3_000], 0, 4_000), (vec![1_000, 3_000], 0));
         // Indexes count from the first sample ever, not from this read.
-        assert_eq!(cuts(&[5_000, 6_500], 4_000, 4_000), (vec![1_000, 2_500], 0));
+        assert_eq!(
+            cuts(&[5_000, 6_500], 4_000, 4_000),
+            (vec![1_000, 1_500, 1_500], 0)
+        );
         // An edge at the very end or start of a read belongs to it.
         assert_eq!(cuts(&[4_000], 0, 4_000), (vec![4_000], 0));
-        assert_eq!(cuts(&[4_000], 4_000, 4_000), (vec![0], 0));
+        assert_eq!(cuts(&[4_000], 4_000, 4_000), (vec![4_000], 0));
         // The release is still ahead of the audio that has arrived: it waits,
         // and what has arrived stays in the hold.
-        assert_eq!(cuts(&[1_000, 9_000], 0, 4_000), (vec![1_000], 1));
-        // Edges that reached us late (behind the audio already taken) apply
-        // at once, in order.
-        assert_eq!(cuts(&[-50, 200, 100], 1_000, 500), (vec![0, 0, 0], 0));
+        assert_eq!(cuts(&[1_000, 9_000], 0, 4_000), (vec![1_000, 3_000], 1));
         // No edges: all of it goes where it was going.
-        assert_eq!(cuts(&[], 0, 4_000), (vec![], 0));
+        assert_eq!(cuts(&[], 0, 4_000), (vec![4_000], 0));
+    }
+
+    #[test]
+    fn a_key_down_that_comes_after_its_audio_was_handled_cancels_the_command() {
+        let first = |at: i64| {
+            let mut timeline = Timeline {
+                consumed: 10_000,
+                ..Timeline::default()
+            };
+            drive(&mut timeline, 500, 0, vec![(at, down())])[0..2].to_vec()
+        };
+        // Clock noise: a few ms behind the audio. Still a command.
+        assert_eq!(first(10_000 - SKEW), ["down None", "audio 500"]);
+        // Behind audio that has already been dictation: not cut to the next
+        // read; the press is cancelled, and what follows is still kept from
+        // dictation until the key comes up.
+        assert_eq!(
+            first(10_000 - SKEW - 1),
+            [
+                "down Some(\"the key came after its audio was typed\")",
+                "audio 500"
+            ]
+        );
+        assert_eq!(
+            first(2_000),
+            [
+                "down Some(\"the key came after its audio was typed\")",
+                "audio 500"
+            ]
+        );
+    }
+
+    #[test]
+    fn lost_audio_goes_on_the_timeline_and_cancels_a_hold_that_overlaps_it() {
+        let mut timeline = Timeline::default();
+        // The key goes down; the ring overflows (1 s lost) while it is held.
+        let log = drive(&mut timeline, 4_000, 16_000, vec![(1_000, down())]);
+        assert_eq!(
+            log,
+            [
+                "audio 1000",
+                "down None",
+                "audio 3000",
+                "lost, key held: true"
+            ]
+        );
+        assert_eq!(timeline.consumed, 20_000);
+        // The next read starts after the gap, as the clock (which counts what
+        // was lost) sees it: the release at 20 500 is 500 samples in.
+        let log = drive(&mut timeline, 1_000, 0, vec![(20_500, up())]);
+        assert_eq!(log, ["audio 500", "up: the command runs", "audio 500"]);
+        // A key that went down inside the lost stretch is cancelled.
+        let mut timeline = Timeline::default();
+        drive(&mut timeline, 1_000, 16_000, vec![]);
+        let log = drive(&mut timeline, 100, 0, vec![(9_000, down())]);
+        assert_eq!(log[0], "down Some(\"audio was lost\")");
+        // One that went down after it is not.
+        let log = drive(&mut timeline, 100, 0, vec![(17_100, down())]);
+        assert_eq!(log[0], "down None");
+        // A hold that does not overlap it is not touched.
+        let mut timeline = Timeline::default();
+        let log = drive(&mut timeline, 4_000, 16_000, vec![]);
+        assert_eq!(log, ["audio 4000", "lost, key held: false"]);
     }
 
     #[test]

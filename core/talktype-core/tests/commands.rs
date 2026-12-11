@@ -258,7 +258,7 @@ fn a_count_is_a_whole_unsigned_integer_or_a_number_word() {
         };
         for count in [
             "-2", "+2", "2.0", "2.5", "2,0", "1,5", ".2", "−2", "–2", "2.00", "02", "0", "21",
-            "２.０",
+            "２.０", "- 2", "+ 2", "− 2", "2 . 0", "2 , 5", "2 .0", "2. 0", ". 2", "2 - 3",
         ] {
             assert_eq!(parse(language, &say(count)), None, "{language:?} {count:?}");
         }
@@ -283,6 +283,10 @@ fn a_count_is_a_whole_unsigned_integer_or_a_number_word() {
             ("删除+2个词", None),
             ("删除2,0个词", None),
             ("删除2。0个词", None),
+            ("删除2 . 0个词", None),
+            ("删除 - 2个词", None),
+            ("删除 + 2个词", None),
+            ("删除2 。 0个词", None),
             ("删除2，0个词", None),
             ("删除二点五个词", None),
         ] {

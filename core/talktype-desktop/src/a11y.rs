@@ -27,7 +27,7 @@ use atspi::proxy::{
 use atspi::zbus::proxy::CacheProperties;
 use atspi::{AccessibilityConnection, Interface, ObjectRefOwned, Operation, Role, State};
 use futures_lite::{StreamExt as _, future::block_on};
-use talktype_core::commands::is_grapheme_boundary;
+use talktype_core::commands::is_grapheme_boundary_in_window;
 
 /// The messages of plan §4.5.
 pub const CHANGED: &str = "Can't erase here: the text changed";
@@ -39,6 +39,9 @@ pub const UNCERTAIN: &str = "Can't tell whether it was erased: check the text";
 const CALL: Duration = Duration::from_millis(1500);
 /// How long a typed or edited text may take to show up in the application.
 const SETTLE: Duration = Duration::from_millis(1000);
+/// How long one injected key may take to show up as a text change, before the
+/// typing is no longer vouched for.
+const KEY: Duration = Duration::from_millis(200);
 /// How much text before the caret is read back to verify, at least.
 const WINDOW: i32 = 4096;
 /// Text read before an erased range, so that its first cluster is whole.
@@ -147,8 +150,22 @@ pub struct A11y {
     connection: AccessibilityConnection,
     shared: Arc<Mutex<Shared>>,
     owned: Option<Owned>,
-    /// The generation when the typing in flight began.
-    typing: Option<u64>,
+    /// The typing in flight.
+    typing: Option<Typing>,
+}
+
+/// Typing (or a line break) that is being claimed key by key: each injected
+/// key must show up as exactly one inserted character, in order, before the
+/// next key is sent.
+struct Typing {
+    object: Option<Obj>,
+    generation: u64,
+    /// Whether the field can be read, and whether its offsets are validated.
+    field: Option<bool>,
+    /// The inserts claimed so far, `total` of them wanted.
+    claim: Claim,
+    /// A key's change did not come in time, or was not exactly ours.
+    broken: bool,
 }
 
 fn timed<T>(call: impl Future<Output = Result<T, String>>) -> Result<T, String> {
@@ -432,52 +449,87 @@ impl A11y {
         state.generation == generation && state.changes.is_empty() && state.is_focused(object)
     }
 
-    /// Typing (or a line break) is about to start. Whatever the focused
-    /// object did since our last op was not ours.
-    pub fn begin(&mut self) {
-        let mut state = self.shared.lock().unwrap();
-        if !state.changes.is_empty() {
-            state.moved();
+    /// Typing (or a line break) into the object behind `token` is about to
+    /// start. Whatever the focused object did since our last op was not ours.
+    pub fn begin(&mut self, token: u32) {
+        let generation = {
+            let mut state = self.shared.lock().unwrap();
+            if !state.changes.is_empty() {
+                state.moved();
+            }
+            state.generation
+        };
+        let object = self.object(token);
+        let field = object
+            .as_ref()
+            .and_then(|object| timed(self.check_field(object, false)).ok());
+        self.typing = Some(Typing {
+            object,
+            generation,
+            field,
+            claim: Claim::new(true, 0, None),
+            broken: false,
+        });
+    }
+
+    /// One key has been sent: wait for the one character it types to show up
+    /// in the field, before the next is sent. A change that arrives with no
+    /// key in flight, or the wrong one, is not ours; a key that shows nothing
+    /// in time (swallowed, or a field that does not say) ends the claiming,
+    /// and the typing is not vouched for.
+    pub fn keyed(&mut self) {
+        let Some(typing) = self.typing.as_mut() else {
+            return;
+        };
+        if typing.field != Some(true) || typing.broken {
+            return;
         }
-        self.typing = Some(state.generation);
+        typing.claim.total += 1;
+        let start = Instant::now();
+        loop {
+            match typing.claim.poll(&self.shared, typing.generation) {
+                Poll::Done => return,
+                Poll::Pending if start.elapsed() <= KEY => sleep(Duration::from_millis(1)),
+                Poll::Pending | Poll::Bad => {
+                    typing.broken = true;
+                    return;
+                }
+            }
+        }
     }
 
     /// The longest tail of `ledger` that is ours and that the editor shows
     /// right before the caret, once `typed` (just typed) is in. Ours means
-    /// the text of this op, and what came before it only if this op started
+    /// the text of this op, every character of which was claimed in order by
+    /// the key that typed it, and what came before it only if this op started
     /// exactly where our last one ended in the same editor. "" when it can't
     /// be shown: then nothing typed so far is erasable.
     pub fn read_back(&mut self, token: u32, ledger: &str, typed: &str) -> String {
-        let (object, generation) = (self.object(token), self.typing.take());
+        let (focused, typing) = (self.object(token), self.typing.take());
         let owned = self.owned.take();
-        let (Some(object), Some(generation)) = (object, generation) else {
+        let Some(Typing {
+            object: Some(object),
+            generation,
+            claim,
+            broken,
+            ..
+        }) = typing
+        else {
             return String::new();
         };
         let n = typed.chars().count() as i32;
-        if n == 0 {
+        if n == 0 || focused.as_ref() != Some(&object) {
             return String::new();
         }
         let validated = match timed(self.check_field(&object, false)) {
             Ok(validated) => validated,
             Err(_) => return String::new(),
         };
-        let mut claimed = Claim::new(true, n, None);
-        if validated {
-            // The events of this op, and only those.
-            let start = Instant::now();
-            loop {
-                match claimed.poll(&self.shared, generation) {
-                    Poll::Done => break,
-                    Poll::Bad => return String::new(),
-                    Poll::Pending if start.elapsed() > SETTLE => {
-                        self.shared.lock().unwrap().moved();
-                        return String::new();
-                    }
-                    Poll::Pending => sleep(Duration::from_millis(20)),
-                }
-            }
+        if validated && (broken || claim.total != n || claim.sum() != n) {
+            self.shared.lock().unwrap().moved();
+            return String::new();
         }
-        let first = claimed.seen.first().map(|change| change.at);
+        let first = claim.seen.first().map(|change| change.at);
         let start = Instant::now();
         let seen = loop {
             let seen = timed(async {
@@ -568,8 +620,12 @@ impl A11y {
                 || before.caret < n
                 || !tail_agrees(&before.before, before.truncated, expected)
                 || !cut.is_some_and(|cut| {
-                    is_grapheme_boundary(&context, cut)
-                        && is_grapheme_boundary(&context, before.before.len())
+                    is_grapheme_boundary_in_window(&context, before.truncated, cut)
+                        && is_grapheme_boundary_in_window(
+                            &context,
+                            before.truncated,
+                            before.before.len(),
+                        )
                 })
                 || !self.quiet(&object, owned.generation)
             {
@@ -651,34 +707,47 @@ impl A11y {
         .map_err(|e| self.failed(&dispatched, e))?;
         let owned = owned.expect("checked before the edit was sent");
         let wanted = [after, text].concat();
-        let done = timed(async {
+        let target = now.caret + m;
+        let counted = timed(async {
             let proxy = self.text(&object).await?;
-            let seen = self
-                .settled(&proxy, window, |seen| {
-                    seen.count == now.count + m && seen.selections == 0
-                })
-                .await?;
-            // Some toolkits leave the caret before inserted text.
-            if seen.caret != now.caret + m {
-                proxy
-                    .set_caret_offset(now.caret + m)
-                    .await
-                    .map_err(text_error)?;
-            }
             self.settled(&proxy, window, |seen| {
-                seen.caret == now.caret + m
-                    && seen.count == now.count + m
-                    && seen.selections == 0
-                    && tail_agrees(&seen.before, seen.truncated, &wanted)
+                seen.count == now.count + m && seen.selections == 0
             })
             .await
         });
+        // Every check comes before the caret is touched: the count, the
+        // selection, the events, and the text where it was put.
         let mut claimed = Claim::new(true, m, Some((now.caret, now.caret)));
-        if done.is_err() || !self.claim(&mut claimed, owned.generation) {
+        if counted.is_err() || !self.claim(&mut claimed, owned.generation) {
             return Err(self.failed(&Cell::new(true), UNCERTAIN.into()));
         }
-        self.owned = Some(Owned {
-            caret: now.caret + m,
+        let placed = timed(async {
+            let proxy = self.text(&object).await?;
+            let from = (target - window).max(0);
+            let around = proxy.get_text(from, target).await.map_err(text_error)?;
+            if !tail_agrees(&around, from > 0, &wanted) {
+                return Err(CHANGED.into());
+            }
+            let caret = proxy.caret_offset().await.map_err(text_error)?;
+            // Some toolkits leave the caret before inserted text, where the
+            // insert was made: only then is it moved. Anywhere else, the user
+            // put it there.
+            if caret == now.caret {
+                proxy.set_caret_offset(target).await.map_err(text_error)?;
+                self.settled(&proxy, window, |seen| {
+                    seen.caret == target && seen.count == now.count + m && seen.selections == 0
+                })
+                .await?;
+            }
+            Ok(caret == now.caret || caret == target)
+        });
+        let Ok(at_the_end) = placed else {
+            return Err(self.failed(&Cell::new(true), UNCERTAIN.into()));
+        };
+        // Put back and verified. If the caret is somewhere else now, it stays
+        // there, and nothing is ours to erase from there.
+        self.owned = at_the_end.then_some(Owned {
+            caret: target,
             count: now.count + m,
             chars: owned.chars + m as usize,
             ..owned
@@ -737,13 +806,18 @@ impl Claim {
         }
     }
 
+    /// The characters seen so far.
+    fn sum(&self) -> i32 {
+        self.seen.iter().map(|change| change.len).sum()
+    }
+
     fn poll(&mut self, shared: &Mutex<Shared>, generation: u64) -> Poll {
         let mut state = shared.lock().unwrap();
         if state.generation != generation {
             return Poll::Bad;
         }
         self.seen.append(&mut state.changes);
-        let sum: i32 = self.seen.iter().map(|change| change.len).sum();
+        let sum = self.sum();
         let inside = |change: &Change| match (self.insert, self.range) {
             (true, Some((at, _))) => self.seen.first().is_none_or(|first| first.at == at),
             (false, Some((from, to))) => change.at >= from && change.at + change.len <= to,
@@ -871,6 +945,31 @@ mod tests {
             assert_eq!(verdict(typed(), &bad, 7), (false, 8), "{bad:?}");
         }
         assert_eq!(verdict(typed(), &[change(true, 5, 3)], 6), (false, 7));
+    }
+
+    /// Keys are claimed one at a time: after each, its one character.
+    #[test]
+    fn each_injected_key_must_show_exactly_one_character_in_order() {
+        let shared = Mutex::new(Shared {
+            generation: 7,
+            ..Shared::default()
+        });
+        let mut claim = Claim::new(true, 0, None);
+        let mut key = |change: Option<Change>| {
+            claim.total += 1;
+            shared.lock().unwrap().changes.extend(change);
+            matches!(claim.poll(&shared, 7), Poll::Done)
+        };
+        assert!(key(Some(change(true, 5, 1))));
+        assert!(key(Some(change(true, 6, 1))));
+        // The key whose character never came: pending, and the caller gives up.
+        let shown = key(None);
+        assert!(!shown);
+        // Then a paste of the rest, later, is not ours: more than the keys
+        // so far typed (the generation moves).
+        shared.lock().unwrap().changes.push(change(true, 7, 4));
+        assert!(matches!(claim.poll(&shared, 7), Poll::Bad));
+        assert_eq!(shared.lock().unwrap().generation, 8);
     }
 
     #[test]
