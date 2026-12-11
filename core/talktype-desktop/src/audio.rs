@@ -130,16 +130,33 @@ impl Mic {
     /// stay on one timeline. `flush` also drains the resampler's tail; use it
     /// once, at the end.
     pub fn read(&mut self, flush: bool) -> (Vec<f32>, u64) {
-        let lost = lost_samples(self.lost.swap(0, Ordering::Relaxed), self.rate);
+        let (samples, frames) = drain(&mut self.ring, &self.lost, || {});
+        let lost = lost_samples(frames, self.rate);
         if lost > 0 {
             eprintln!("\naudio buffer overflowed; some speech was lost");
         }
-        let mut samples = Vec::with_capacity(self.ring.slots());
-        while let Ok(sample) = self.ring.pop() {
-            samples.push(sample);
-        }
         (self.resampler.resample(&samples, flush), lost)
     }
+}
+
+/// What is in the ring now, and then the frames lost since the last call.
+/// A gap only opens when the ring is full, so it comes after everything in
+/// the ring then; what the callback pushes once the reader has made room comes
+/// after the gap. So: take no more than was there to begin with, and count the
+/// gap afterwards. (The other way round, samples pushed after the gap could be
+/// returned before it.) `popped` runs after each sample taken.
+fn drain(
+    ring: &mut rtrb::Consumer<f32>,
+    lost: &AtomicU64,
+    mut popped: impl FnMut(),
+) -> (Vec<f32>, u64) {
+    let mut samples = Vec::with_capacity(ring.slots());
+    for _ in 0..ring.slots() {
+        let Ok(sample) = ring.pop() else { break };
+        samples.push(sample);
+        popped();
+    }
+    (samples, lost.swap(0, Ordering::Relaxed))
 }
 
 /// Frames at the device's rate, as samples at 16 kHz.
@@ -226,6 +243,29 @@ mod tests {
         assert_eq!(lost_samples(480, 48_000), 160);
         assert_eq!(lost_samples(441, 44_100), 160);
         assert_eq!(lost_samples(0, 48_000), 0);
+    }
+
+    #[test]
+    fn samples_pushed_after_a_gap_are_never_returned_before_it() {
+        let (mut producer, mut ring) = rtrb::RingBuffer::new(4);
+        let lost = AtomicU64::new(0);
+        // The ring fills, and two more frames are dropped: a gap after 1..=4.
+        lost.fetch_add(
+            fill(&mut producer, &[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0], 1),
+            Ordering::Relaxed,
+        );
+        assert_eq!(lost.load(Ordering::Relaxed), 2);
+        // The reader is popping when the callback, with room now, pushes 7.
+        let mut pushed = false;
+        let (samples, frames) = drain(&mut ring, &lost, || {
+            if !pushed {
+                pushed = true;
+                assert_eq!(fill(&mut producer, &[7.0_f32], 1), 0);
+            }
+        });
+        assert_eq!((samples, frames), (vec![1.0, 2.0, 3.0, 4.0], 2));
+        // 7 comes with the next read, after the gap, and nothing was lost then.
+        assert_eq!(drain(&mut ring, &lost, || {}), (vec![7.0], 0));
     }
 
     #[test]

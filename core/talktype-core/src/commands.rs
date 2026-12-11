@@ -321,7 +321,7 @@ fn normalize(language: Language, text: &str, simplify: &Simplify) -> String {
         })
         .collect();
     // Before punctuation becomes spacing, which would hide a sign or a point.
-    let text: String = poison_numbers(&categories, &text)
+    let text: String = poison_numbers(&categories, chinese(language), &text)
         .chars()
         .map(|c| {
             if GeneralCategoryGroup::Punctuation.contains(categories.get(c)) {
@@ -344,8 +344,13 @@ fn normalize(language: Language, text: &str, simplify: &Simplify) -> String {
 /// A count is a whole unsigned integer or a number word. A digit run next to a
 /// sign, or with other punctuation between it and another digit ("-2", "+2",
 /// "2.0", "1,5", "2。0"; spaces between them do not matter), becomes U+FFFD, which no phrase has: dropping the
-/// punctuation must not make it a count.
-fn poison_numbers(categories: &CodePointMapDataBorrowed<GeneralCategory>, text: &str) -> String {
+/// punctuation must not make it a count. In Chinese, where spaces are dropped
+/// too, two digit runs with only spaces between ("2 0") are not one.
+fn poison_numbers(
+    categories: &CodePointMapDataBorrowed<GeneralCategory>,
+    chinese: bool,
+    text: &str,
+) -> String {
     let punct = |c: Option<char>| {
         c.is_some_and(|c| GeneralCategoryGroup::Punctuation.contains(categories.get(c)) || c == '+')
     };
@@ -353,7 +358,7 @@ fn poison_numbers(categories: &CodePointMapDataBorrowed<GeneralCategory>, text: 
     // Spaces do not separate a sign or a point from its digits ("- 2", "2 . 0").
     let before = |from: usize| (0..from).rev().find(|&i| !chars[i].is_whitespace());
     let after = |from: usize| (from..chars.len()).find(|&i| !chars[i].is_whitespace());
-    let at_char = |at: Option<usize>| at.map(|i| chars[i]);
+    let at_char = |at: Option<usize>| at.and_then(|i| chars.get(i).copied());
     let digit = |at: Option<usize>| at_char(at).is_some_and(|c| c.is_ascii_digit());
     let mut out = String::new();
     let mut at = 0;
@@ -378,7 +383,8 @@ fn poison_numbers(categories: &CodePointMapDataBorrowed<GeneralCategory>, text: 
         let point_before =
             punct(prev) && (matches!(prev, Some('.' | ',')) || digit(prev_at.and_then(&before)));
         let point_after = punct(next) && digit(after(next_at.map_or(chars.len(), |i| i + 1)));
-        if signed || point_before || point_after {
+        let split_run = chinese && (digit(prev_at) || digit(next_at));
+        if signed || point_before || point_after || split_run {
             out.push('\u{fffd}');
         } else {
             out.extend(&chars[start..at]);

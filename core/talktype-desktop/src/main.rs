@@ -205,13 +205,19 @@ enum Mark {
     /// `cancel`: why this press can't be a command: the audio before the key
     /// was already dictation (it came late), or was lost. What is said while
     /// it is held is still kept out of dictation.
-    Down { cancel: Option<&'static str> },
+    /// `editor`: the editor that had focus when the key event was received.
+    Down {
+        cancel: Option<&'static str>,
+        editor: u64,
+    },
     /// `said` is what the command says, in tests, and `slow` how long hearing
     /// it takes.
     Up {
         used: bool,
         said: Option<String>,
         slow: Duration,
+        /// The editor that had focus when the key event was received.
+        editor: u64,
     },
     /// The key's state was lost.
     Cancel,
@@ -230,6 +236,8 @@ trait Router {
     fn mark(&mut self, mark: Mark);
     /// Samples were lost after the audio just routed.
     fn lost(&mut self);
+    /// A command asked to stop: nothing after it is routed or run.
+    fn stopped(&self) -> bool;
 }
 
 /// The one timeline of captured samples that the audio and the command key's
@@ -257,13 +265,22 @@ impl Timeline {
         lost: u64,
         marks: Vec<(i64, Mark)>,
     ) {
+        if router.stopped() {
+            return;
+        }
         self.marks.extend(marks);
         let mut done = 0;
         for (cut, mark) in self.take(samples.len()) {
+            if router.stopped() {
+                return;
+            }
             let before: Vec<f32> = samples[done..cut].to_vec();
             done = cut;
             self.route(router, before);
             router.mark(mark);
+        }
+        if router.stopped() {
+            return;
         }
         let rest = samples.split_off(done);
         self.route(router, rest);
@@ -294,7 +311,7 @@ impl Timeline {
                 break;
             }
             let mut mark = self.marks.pop_front().unwrap().1;
-            if let Mark::Down { cancel } = &mut mark {
+            if let Mark::Down { cancel, .. } = &mut mark {
                 *cancel = if self.gap_end > 0 && at < self.gap_end as i64 {
                     Some("audio was lost")
                 } else if at < self.consumed as i64 - SKEW {
@@ -322,14 +339,36 @@ impl<S: Sink> Router for Driver<'_, '_, S> {
 
     fn mark(&mut self, mark: Mark) {
         match mark {
-            Mark::Down { cancel } => self.session.command_down(self.sink, cancel),
-            Mark::Up { used, said, slow } => self.session.command_up(self.sink, used, said, slow),
+            Mark::Down { cancel, editor } => self.session.command_down(self.sink, cancel, editor),
+            Mark::Up {
+                used,
+                said,
+                slow,
+                editor,
+            } => self.session.command_up(self.sink, used, said, slow, editor),
             Mark::Cancel => self.session.command_cancel(self.sink),
         }
     }
 
     fn lost(&mut self) {
         self.session.audio_lost();
+    }
+
+    fn stopped(&self) -> bool {
+        self.session.stopping
+    }
+}
+
+/// Why a command can't run: the editors that had focus when its key went down
+/// and came up (as the key events were received), and the one that has it now,
+/// must all be the same.
+fn focus_refusal(down: u64, up: u64, now: u64) -> Option<&'static str> {
+    if down != up {
+        Some("the focus moved while the key was held")
+    } else if up != now {
+        Some("the focus moved")
+    } else {
+        None
     }
 }
 
@@ -645,7 +684,7 @@ impl<'a> Session<'a> {
 
     /// The command key went down: commit what was said before it (typing
     /// waits for the key to come up), then listen for the command.
-    fn command_down(&mut self, sink: &mut impl Sink, cancel: Option<&'static str>) {
+    fn command_down(&mut self, sink: &mut impl Sink, cancel: Option<&'static str>, editor: u64) {
         if self.command.is_some() {
             return;
         }
@@ -653,7 +692,7 @@ impl<'a> Session<'a> {
             eprintln!("\r\x1b[KCommand cancelled: {why}");
         }
         self.command = Some(CommandKey {
-            editor: sink.focused(),
+            editor,
             cancelled: cancel,
             ..CommandKey::default()
         });
@@ -699,11 +738,12 @@ impl<'a> Session<'a> {
         used: bool,
         said: Option<String>,
         slow: Duration,
+        at_up: u64,
     ) {
-        let at_up = sink.focused();
         let Some(command) = self.command.take() else {
             return;
         };
+        let down = command.editor;
         self.deliver(sink, command.held);
         self.poll_translation(sink, true);
         if used || command.cancelled.is_some() {
@@ -713,8 +753,8 @@ impl<'a> Session<'a> {
             eprintln!("\r\x1b[KCommand key held too long: nothing run");
             return;
         }
-        if at_up != command.editor {
-            eprintln!("\r\x1b[KCommand cancelled: the focus moved while the key was held");
+        if let Some(why) = focus_refusal(down, at_up, sink.focused()) {
+            eprintln!("\r\x1b[KCommand cancelled: {why}");
             return;
         }
         sleep(slow);
@@ -726,8 +766,8 @@ impl<'a> Session<'a> {
             return;
         };
         // Hearing took time: have the same editor still.
-        if sink.focused() != at_up {
-            eprintln!("\r\x1b[KCommand cancelled: the focus moved");
+        if let Some(why) = focus_refusal(down, at_up, sink.focused()) {
+            eprintln!("\r\x1b[KCommand cancelled: {why}");
             return;
         }
         self.stopping |= self.run_command(sink, command);
@@ -992,13 +1032,31 @@ fn run(
                 .filter_map(|key| {
                     let at = |at| mic.index_at(at).unwrap_or(active.timeline.consumed as i64);
                     Some(match *key {
-                        KeyEvent::CmdDown(when) => (at(when), Mark::Down { cancel: None }),
-                        KeyEvent::CmdUp { used, at: when } => {
+                        KeyEvent::CmdDown(when, editor) => (
+                            at(when),
+                            Mark::Down {
+                                cancel: None,
+                                editor,
+                            },
+                        ),
+                        KeyEvent::CmdUp {
+                            used,
+                            at: when,
+                            editor,
+                        } => {
                             let (said, slow) =
                                 feed.as_mut().map_or((None, Duration::ZERO), |feed| {
                                     (feed.said.take(), feed.slow)
                                 });
-                            (at(when), Mark::Up { used, said, slow })
+                            (
+                                at(when),
+                                Mark::Up {
+                                    used,
+                                    said,
+                                    slow,
+                                    editor,
+                                },
+                            )
                         }
                         KeyEvent::CmdCancel => (at(Instant::now()), Mark::Cancel),
                         KeyEvent::Hotkey(_) => return None,
@@ -1046,7 +1104,7 @@ fn run(
                     }
                 }
                 // Placed among the audio above.
-                KeyEvent::CmdDown(_) | KeyEvent::CmdUp { .. } | KeyEvent::CmdCancel => {}
+                KeyEvent::CmdDown(..) | KeyEvent::CmdUp { .. } | KeyEvent::CmdCancel => {}
             }
         }
         sleep(Duration::from_millis(10));
@@ -1325,6 +1383,7 @@ mod tests {
     struct Recorder {
         log: Vec<String>,
         held: bool,
+        stopped: bool,
     }
 
     impl Router for Recorder {
@@ -1334,13 +1393,14 @@ mod tests {
 
         fn mark(&mut self, mark: Mark) {
             self.log.push(match mark {
-                Mark::Down { cancel } => {
+                Mark::Down { cancel, .. } => {
                     self.held = true;
                     format!("down {cancel:?}")
                 }
-                Mark::Up { .. } => {
+                Mark::Up { said, .. } => {
                     self.held = false;
-                    "up: the command runs".into()
+                    self.stopped = said.as_deref() == Some("stop listening");
+                    format!("up: {}", said.as_deref().unwrap_or("the command runs"))
                 }
                 Mark::Cancel => "cancel".into(),
             });
@@ -1349,10 +1409,17 @@ mod tests {
         fn lost(&mut self) {
             self.log.push(format!("lost, key held: {}", self.held));
         }
+
+        fn stopped(&self) -> bool {
+            self.stopped
+        }
     }
 
     fn down() -> Mark {
-        Mark::Down { cancel: None }
+        Mark::Down {
+            cancel: None,
+            editor: 1,
+        }
     }
 
     fn up() -> Mark {
@@ -1360,6 +1427,16 @@ mod tests {
             used: false,
             said: None,
             slow: Duration::ZERO,
+            editor: 1,
+        }
+    }
+
+    fn says(text: &str) -> Mark {
+        Mark::Up {
+            used: false,
+            said: Some(text.into()),
+            slow: Duration::ZERO,
+            editor: 1,
         }
     }
 
@@ -1493,6 +1570,52 @@ mod tests {
         let mut timeline = Timeline::default();
         let log = drive(&mut timeline, 4_000, 16_000, vec![]);
         assert_eq!(log, ["audio 4000", "lost, key held: false"]);
+    }
+
+    #[test]
+    fn nothing_runs_or_is_dictated_after_a_command_that_stops() {
+        let mut timeline = Timeline::default();
+        // "stop listening", then "delete that" and more speech, all in one read.
+        let log = drive(
+            &mut timeline,
+            20_000,
+            16_000,
+            vec![
+                (1_000, down()),
+                (2_000, says("stop listening")),
+                (3_000, down()),
+                (4_000, says("delete that")),
+            ],
+        );
+        assert_eq!(
+            log,
+            [
+                "audio 1000",
+                "down None",
+                "audio 1000",
+                "up: stop listening"
+            ]
+        );
+        // And the shutdown flush that follows gets nothing either.
+        let mut recorder = Recorder {
+            stopped: true,
+            ..Recorder::default()
+        };
+        timeline.drive(&mut recorder, vec![0.0; 500], 100, vec![(30_000, down())]);
+        assert!(recorder.log.is_empty());
+    }
+
+    #[test]
+    fn a_command_is_refused_unless_one_editor_had_focus_throughout() {
+        assert_eq!(focus_refusal(1, 1, 1), None);
+        // The focus moved after both edges were received, before they were
+        // looked at: both edges say 1, focus is 2 now.
+        assert_eq!(focus_refusal(1, 1, 2), Some("the focus moved"));
+        // The key came up in another field than it went down in.
+        assert_eq!(
+            focus_refusal(1, 2, 2),
+            Some("the focus moved while the key was held")
+        );
     }
 
     #[test]

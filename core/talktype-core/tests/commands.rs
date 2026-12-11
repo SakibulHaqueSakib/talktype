@@ -289,8 +289,26 @@ fn a_count_is_a_whole_unsigned_integer_or_a_number_word() {
             ("删除2 。 0个词", None),
             ("删除2，0个词", None),
             ("删除二点五个词", None),
+            ("删除2 0个词", None),
+            ("删除2 0 个词", None),
+            ("删除2　0个词", None),
         ] {
             assert_eq!(parse(language, heard), expected, "{language:?} {heard:?}");
+        }
+    }
+}
+
+#[test]
+fn a_command_that_ends_in_a_digit_run_does_not_panic() {
+    for language in [
+        Language::English,
+        Language::Spanish,
+        Language::Bengali,
+        Language::Mandarin,
+        Language::Cantonese,
+    ] {
+        for heard in ["delete 2", "删除2", "2", "", " ", "-", "2 ", "2 .", "02"] {
+            assert_eq!(parse(language, heard), None, "{language:?} {heard:?}");
         }
     }
 }

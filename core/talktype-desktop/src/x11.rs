@@ -59,13 +59,16 @@ pub enum Hotkey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyEvent {
     Hotkey(Hotkey),
-    /// Right Ctrl went down: the command key (plan §3.8).
-    CmdDown(Instant),
+    /// Right Ctrl went down: the command key (plan §3.8). With the editor that
+    /// had focus when the event was received.
+    CmdDown(Instant, u64),
     /// Right Ctrl came up. `used` means another key or a button was pressed
     /// while it was held, so it was a shortcut and not a command.
     CmdUp {
         used: bool,
         at: Instant,
+        /// The editor that had focus when the event was received.
+        editor: u64,
     },
     /// What the keyboard did while Right Ctrl was held can't be known (its
     /// release never came): no command.
@@ -90,7 +93,7 @@ struct CommandKey {
 
 impl CommandKey {
     /// A key went down: `command` says whether it is Right Ctrl.
-    fn pressed(&mut self, command: bool, at: Instant) -> Option<KeyEvent> {
+    fn pressed(&mut self, command: bool, at: Instant, editor: u64) -> Option<KeyEvent> {
         if !command {
             // Ctrl+C is a shortcut, not a command.
             self.used |= self.down;
@@ -104,7 +107,7 @@ impl CommandKey {
             down: true,
             used: false,
         };
-        Some(KeyEvent::CmdDown(at))
+        Some(KeyEvent::CmdDown(at, editor))
     }
 
     /// A pointer button went down: Ctrl+click is a shortcut too.
@@ -112,9 +115,9 @@ impl CommandKey {
         self.used |= self.down;
     }
 
-    fn released(&mut self, at: Instant) -> Option<KeyEvent> {
+    fn released(&mut self, at: Instant, editor: u64) -> Option<KeyEvent> {
         let used = self.used;
-        std::mem::take(&mut self.down).then_some(KeyEvent::CmdUp { used, at })
+        std::mem::take(&mut self.down).then_some(KeyEvent::CmdUp { used, at, editor })
     }
 
     /// The server says whether Right Ctrl is down right now, and every event
@@ -257,21 +260,30 @@ impl Watch {
 
     /// Sort events, in order, the same way whenever they were read. Whether a
     /// hotkey was among them.
-    fn take_all(&mut self, events: &[Event], keys: &mut Vec<KeyEvent>) -> bool {
-        events
-            .iter()
-            .fold(false, |any, event| self.take(event, keys) | any)
+    /// Each comes with the editor that had focus when it was received.
+    fn take_all(&mut self, events: &[(Event, u64)], keys: &mut Vec<KeyEvent>) -> bool {
+        events.iter().fold(false, |any, (event, editor)| {
+            self.take(event, *editor, keys) | any
+        })
+    }
+
+    /// Whether `event` is Right Ctrl going down or up.
+    fn is_command_edge(&self, event: &Event) -> bool {
+        let (Event::XinputRawKeyPress(raw) | Event::XinputRawKeyRelease(raw)) = event else {
+            return false;
+        };
+        self.control_r.map(u32::from) == Some(raw.detail)
     }
 
     /// Sort one event: a hotkey is kept (true), the command key's are tracked.
-    fn take(&mut self, event: &Event, keys: &mut Vec<KeyEvent>) -> bool {
+    fn take(&mut self, event: &Event, editor: u64, keys: &mut Vec<KeyEvent>) -> bool {
         match event {
             Event::KeyPress(key) => {
                 keys.push(KeyEvent::Hotkey(hotkey_of(key.detail, self.l)));
                 true
             }
             _ => {
-                self.command_key(event, keys);
+                self.command_key(event, editor, keys);
                 false
             }
         }
@@ -279,12 +291,13 @@ impl Watch {
 
     /// Track Right Ctrl through its raw events. Any other key or button
     /// pressed while it is held makes it a shortcut (Ctrl+C), not a command.
-    fn command_key(&mut self, event: &Event, keys: &mut Vec<KeyEvent>) {
+    fn command_key(&mut self, event: &Event, editor: u64, keys: &mut Vec<KeyEvent>) {
         let control_r = self.control_r.map(u32::from);
         let found = match event {
             Event::XinputRawKeyPress(raw) => {
                 let at = self.instant(raw.time);
-                self.command.pressed(control_r == Some(raw.detail), at)
+                self.command
+                    .pressed(control_r == Some(raw.detail), at, editor)
             }
             Event::XinputRawButtonPress(_) => {
                 self.command.clicked();
@@ -292,7 +305,7 @@ impl Watch {
             }
             Event::XinputRawKeyRelease(raw) if control_r == Some(raw.detail) => {
                 let at = self.instant(raw.time);
-                self.command.released(at)
+                self.command.released(at, editor)
             }
             _ => None,
         };
@@ -437,6 +450,23 @@ impl X11 {
         }
     }
 
+    /// Every event there is, each with the editor that has focus as it is
+    /// received (for the command key's edges: a command is for the field its
+    /// speaker was looking at, not the one focus has moved to by the time the
+    /// audio has caught up with the key).
+    fn next_events(&mut self) -> Result<Vec<(Event, u64)>> {
+        let mut events = Vec::new();
+        while let Some(event) = self.next_event()? {
+            let editor = if self.watch.is_command_edge(&event) {
+                self.editor()
+            } else {
+                0
+            };
+            events.push((event, editor));
+        }
+        Ok(events)
+    }
+
     /// Connect to the accessibility bus. Without it nothing is read back, so
     /// nothing is ever erased.
     pub fn watch_accessibility(&mut self) -> std::result::Result<(), String> {
@@ -511,8 +541,8 @@ impl X11 {
             let _ = self.wait_released();
             // What is left is the hotkey's key repeat. The command key's
             // events are not.
-            while let Some(event) = self.next_event()? {
-                self.watch.command_key(&event, &mut keys);
+            for (event, editor) in self.next_events()? {
+                self.watch.command_key(&event, editor, &mut keys);
             }
         }
         Ok(keys)
@@ -520,10 +550,7 @@ impl X11 {
 
     /// Take every event there is. Whether a hotkey was among them.
     fn drain(&mut self, keys: &mut Vec<KeyEvent>) -> Result<bool> {
-        let mut events = Vec::new();
-        while let Some(event) = self.next_event()? {
-            events.push(event);
-        }
+        let events = self.next_events()?;
         Ok(self.watch.take_all(&events, keys))
     }
 
@@ -919,11 +946,11 @@ mod tests {
         };
         let now = Instant::now();
         assert_eq!(
-            watch.command.pressed(true, now),
-            Some(KeyEvent::CmdDown(now))
+            watch.command.pressed(true, now, 7),
+            Some(KeyEvent::CmdDown(now, 7))
         );
         let mut keys = Vec::new();
-        assert!(watch.take_all(&[press(65), press(46)], &mut keys));
+        assert!(watch.take_all(&[(press(65), 0), (press(46), 0)], &mut keys));
         assert_eq!(
             keys,
             [
@@ -937,31 +964,90 @@ mod tests {
     }
 
     #[test]
+    fn each_edge_of_the_command_key_keeps_the_editor_it_was_received_in() {
+        use x11rb::protocol::xinput::RawKeyPressEvent;
+        let raw = |detail| RawKeyPressEvent {
+            response_type: 35,
+            extension: 0,
+            sequence: 0,
+            length: 0,
+            event_type: 0,
+            deviceid: 0,
+            time: 0,
+            detail,
+            sourceid: 0,
+            flags: Default::default(),
+            valuator_mask: Vec::new(),
+            axisvalues: Vec::new(),
+            axisvalues_raw: Vec::new(),
+        };
+        let mut watch = Watch {
+            control_r: Some(105),
+            ..Watch::default()
+        };
+        assert!(watch.is_command_edge(&Event::XinputRawKeyPress(raw(105))));
+        assert!(!watch.is_command_edge(&Event::XinputRawKeyPress(raw(37))));
+        // Both edges were received while field 1 had focus; it is field 2's
+        // by the time they are looked at. Each still says field 1.
+        let mut keys = Vec::new();
+        watch.take_all(
+            &[
+                (Event::XinputRawKeyPress(raw(105)), 1),
+                (Event::XinputRawKeyRelease(raw(105)), 1),
+            ],
+            &mut keys,
+        );
+        assert!(matches!(keys[0], KeyEvent::CmdDown(_, 1)));
+        assert!(matches!(keys[1], KeyEvent::CmdUp { editor: 1, .. }));
+    }
+
+    #[test]
     fn right_ctrl_is_a_command_unless_something_else_happened_while_it_was_held() {
         let at = Instant::now();
         let mut key = CommandKey::default();
         // Nothing is held: other keys and clicks mean nothing.
-        assert_eq!(key.pressed(false, at), None);
+        assert_eq!(key.pressed(false, at, 0), None);
         key.clicked();
-        assert_eq!(key.released(at), None);
+        assert_eq!(key.released(at, 0), None);
         // Key repeat of Right Ctrl is not another press.
-        assert_eq!(key.pressed(true, at), Some(KeyEvent::CmdDown(at)));
-        assert_eq!(key.pressed(true, at), None);
-        assert_eq!(key.released(at), Some(KeyEvent::CmdUp { used: false, at }));
-        assert_eq!(key.released(at), None);
+        assert_eq!(key.pressed(true, at, 0), Some(KeyEvent::CmdDown(at, 0)));
+        assert_eq!(key.pressed(true, at, 0), None);
+        assert_eq!(
+            key.released(at, 0),
+            Some(KeyEvent::CmdUp {
+                used: false,
+                at,
+                editor: 0
+            })
+        );
+        assert_eq!(key.released(at, 0), None);
         // Another key, or a click (Ctrl+click), makes it a shortcut.
         for use_it in [
             |key: &mut CommandKey| {
-                key.pressed(false, Instant::now());
+                key.pressed(false, Instant::now(), 0);
             },
             |key: &mut CommandKey| key.clicked(),
         ] {
-            key.pressed(true, at);
+            key.pressed(true, at, 0);
             use_it(&mut key);
-            assert_eq!(key.released(at), Some(KeyEvent::CmdUp { used: true, at }));
+            assert_eq!(
+                key.released(at, 0),
+                Some(KeyEvent::CmdUp {
+                    used: true,
+                    at,
+                    editor: 0
+                })
+            );
             // And the next hold starts clean.
-            key.pressed(true, at);
-            assert_eq!(key.released(at), Some(KeyEvent::CmdUp { used: false, at }));
+            key.pressed(true, at, 0);
+            assert_eq!(
+                key.released(at, 0),
+                Some(KeyEvent::CmdUp {
+                    used: false,
+                    at,
+                    editor: 0
+                })
+            );
         }
     }
 
@@ -971,16 +1057,16 @@ mod tests {
         let mut key = CommandKey::default();
         // Up and nothing held: nothing to cancel.
         assert_eq!(key.reconcile(false), None);
-        key.pressed(true, at);
+        key.pressed(true, at, 0);
         // The server says it is still down: fine.
         assert_eq!(key.reconcile(true), None);
         // It says it is up, and no release was seen: cancel, once.
         assert_eq!(key.reconcile(false), Some(KeyEvent::CmdCancel));
         assert_eq!(key.reconcile(false), None);
         // A release that turns up late is nothing.
-        assert_eq!(key.released(at), None);
+        assert_eq!(key.released(at, 0), None);
         // A new press works.
-        assert_eq!(key.pressed(true, at), Some(KeyEvent::CmdDown(at)));
+        assert_eq!(key.pressed(true, at, 0), Some(KeyEvent::CmdDown(at, 0)));
     }
 
     #[test]
