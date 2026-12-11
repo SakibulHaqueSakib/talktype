@@ -1,6 +1,6 @@
 # UI/UX Design Plan — TalkType
 
-**Draft 2**, 2026-12-11. Input: `docs/requirements.md`, aligned with `docs/plan-app.md`.
+**Draft 2.1**, 2026-12-11. Input: `docs/requirements.md`, aligned with `docs/plan-app.md` and token audit `.agents/results/06.md`.
 
 ## 1. Design Principles & Constraints
 
@@ -9,7 +9,7 @@ This design plan defines one unified, branded product experience for **TalkType*
 1. **Speed & Peripheral Clarity**: While dictating, the user's eyes stay on their target app (chat, editor, browser, email). TalkType surfaces communicate state—*Idle, Dictating, Translating, Command Triggered, Processing, or Blocked*—at a peripheral glance, preserving target-editor focus on desktop and ergonomic thumb reach on mobile.
 2. **CPU-Friendly Craft (Zero Compositor Dependency)**: Because v1 runs speech recognition, punctuation, and translation on CPU across mid-range phones (4–6 GB RAM) and 8 GB RAM laptops, the visual language avoids frosted-glass background blurs, heavy drop shadows, and shader animations that degrade on non-composited Linux desktops or compete with active CPU inference. Solid matte surfaces, crisp `1 px` borders, and lightweight transform/opacity updates are benchmarked on target hardware under live CPU inference load rather than assuming idle-GPU frame rates.
 3. **100% Open-Source & On-Device Trust**: Every visual asset (typefaces, multilingual script fallbacks, icons) uses permissive open-source licenses (SIL OFL / MIT). Recognition and translation run locally on the device—completely offline after one-time model download or local pack import, with zero accounts, servers, or telemetry—and TalkType clearly explains platform boundaries wherever an OS restricts typing (such as password fields, elevated administrator windows, or apps that opt out of custom keyboards).
-4. **Five-Language Script Equity**: English, Bengali (`বাংলা`), Spanish (`Español`), Mandarin (`简体中文` / `繁體中文`), and Cantonese (`粵語`) are first-class citizens. Line heights, minimum preview text sizes, script selectors, and native endonym labels are tuned so Bengali vowel matras never clip and dense Chinese/Cantonese characters remain sharp even on narrow phones and floating iPad keyboards.
+* **Five-Language Script Equity**: English, Bengali (`বাংলা`), Spanish (`Español`), Mandarin (`简体中文` / `繁體中文`), and Cantonese (`粵語`) are first-class citizens. Line heights (`1.60` Bengali, `1.45` Latin/CJK), minimum preview text sizes, script selectors, and native endonym labels are tuned so Bengali vowel matras never clip and dense Chinese/Cantonese characters remain sharp even on narrow phones and floating iPad keyboards.
 
 ---
 
@@ -20,8 +20,8 @@ The name **TalkType** directly expresses the product's physical cause-and-effect
 ### Option A: "Tactile Studio" (Precision Acoustic Instrument) — *Recommended*
 * **Inspiration**: Studio field recorders, mechanical keycaps, Braun and Teenage Engineering utility hardware.
 * **TalkType Brand Mark & Wordmark**:
-  * **Logomark**: A tactile rounded-square keycap (`4 px` corner scale, crisp `1.5 px` border + subtle bottom keycap bevel) housing two stepped vertical VU sound bars (`▮▮`) transforming directly into a text caret (`▍`)—literally *Talk* becoming *Type*. Scales cleanly down to a `16 × 16 px` monochrome desktop tray/menu-bar icon.
-  * **Wordmark**: **`TalkType`** set in **IBM Plex Sans SemiBold** with tight `-0.02em` tracking, paired in hero/header contexts with a Signal Vermilion terminal cursor bar (`TalkType▍`).
+  * **Logomark**: A tactile rounded-square keycap (`4 px` corner radius `radius.xs`, crisp `1.5 px` border + `0 1.5px 0 0` solid bottom keycap bevel at app-icon scale; flat `0 px` bevel at `16 × 16 px` tray scale) housing two stepped vertical VU sound bars (`▮▮`) transforming directly into a text caret (`▍`)—literally *Talk* becoming *Type*. Scales cleanly down to a `16 × 16 px` monochrome desktop tray/menu-bar icon.
+  * **Wordmark**: **`TalkType`** set in **IBM Plex Sans SemiBold** with tight `-0.02em` tracking (`tracking.display`), paired in hero/header contexts with a Signal Vermilion terminal cursor bar (`TalkType▍`).
 * **Look & Feel**: Warm matte chalk surfaces in light mode and deep carbon-graphite keycaps in dark mode. Crisp `1 px` structural hairlines, subtle physical keycap elevation, discrete segmented VU audio meters, and monospaced technical badges for language codes (`EN`, `BN`, `ES`, `ZH`, `YUE`), model sizes, and hotkeys.
 * **Signal System**: High-contrast studio signal accents—**Signal Vermilion** for live recording, **Command Cobalt** for triggered voice commands, **Bridge Teal** for active translation output, and **Studio Amber** for model loading, setup prompts, or refused edits.
 
@@ -46,67 +46,124 @@ All specifications below implement **Option A: Tactile Studio**.
 
 ## 3. Visual Design System
 
-### 3.1 Colour Palette (Light & Dark)
+### 3.1 Colour Palette (Light, Dark & High Contrast)
 
-Every foreground/background pairing actually rendered in the UI is verified against **WCAG 2.2 AA** (`≥ 4.5:1` for text, `≥ 3.0:1` for interactive control borders and state indicators), with primary reading text achieving **AAA (`> 14:1`)**.
+Every active foreground/background pairing actually rendered in the UI is verified against **WCAG 2.2 AA** (`≥ 4.5:1` for text, `≥ 3.0:1` for interactive control borders, focus rings, and state indicators), with primary reading text achieving **AAA (`> 13:1`)** and High Contrast themes achieving **AAA (`≥ 7.2:1`)** across all active tokens. *(Token namespace mapping: plan shorthand tokens `bg.*`, `border.*`, `text.*`, `accent.*`, `status.*`, and `bevel.*` map 1:1 to `color.bg.*`, `color.border.*`, `color.ink.*`, `color.accent.*`, `color.status.*`, and `color.bevel.*` in the design-token files; inactive `*.disabled` controls are exempt from WCAG 1.4.3/1.4.11 contrast floors so they remain visually distinct from active controls while staying legible).*
 
 #### Light Mode — *Chalk & Graphite*
 | Role | Token | Hex | Actual Surface Pairings & Verified Contrast |
 | :--- | :--- | :--- | :--- |
 | Canvas Background | `bg.canvas` | `#F4F3EF` | App window background, mobile keyboard well |
 | Elevated Surface | `bg.surface` | `#FFFFFF` | Mobile keycaps, cards, desktop floating overlay pill |
+| Active / Hover Surface | `bg.active` | `#E2DFD7` | Pressed keycap, hovered list/settings row |
 | Recessed Tray | `bg.recessed` | `#EAE8E1` | Live preview strip, search inputs, segmented track |
-| Subtle Divider | `border.subtle` | `#D6D3C9` | Decorative non-interactive hairlines only |
-| Control Border | `border.control` | `#78746C` | Keycaps, inputs, pill border (`4.6:1` on `#FFFFFF`, `4.2:1` on `#F4F3EF`, `3.8:1` on `#EAE8E1`) |
-| Primary Text | `text.primary` | `#171715` | Confirmed text & key legends (`17.9:1` on `#FFFFFF`, `16.2:1` on `#F4F3EF`, `14.6:1` on `#EAE8E1`) |
-| Secondary Text | `text.secondary` | `#52504A` | Metadata, timestamps, sub-labels (`8.1:1` on `#FFFFFF`, `7.3:1` on `#F4F3EF`, `6.6:1` on `#EAE8E1`) |
+| Warning Surface Tint | `bg.tint.warning` | `#FEF3C7` | Processing, missing-pack, setup, and refused-erase banners |
+| Error Surface Tint | `bg.tint.error` | `#FEE2E2` | Mic blocked, storage full, and error alert banners |
+| Success Surface Tint | `bg.tint.success` | `#DCFCE7` | Permission granted and verified-pack confirmation chips |
+| Disabled Surface | `bg.disabled` | `#ECEAE3` | Unavailable options (e.g., gated Cantonese MT), locked password mic pad |
+| Subtle Divider | `border.subtle` | `#D6D3C9` | Decorative non-interactive hairlines & dual-row track divider only |
+| Control Border | `border.control` | `#78746C` | Keycaps, inputs, pill border (`4.6:1` on `#FFFFFF`, `4.2:1` on `#F4F3EF`, `3.8:1` on `#EAE8E1`, `3.5:1` on `#E2DFD7`) |
+| Disabled Border | `border.disabled` | `#C8C4BA` | Non-interactive disabled control outline (`1.6:1` on `#F4F3EF`, WCAG-exempt) |
+| Focus Ring | `border.focus` | `#0F5EC7` | `2 px` solid ring at `2 px` outer offset (`6.1:1` on `#FFFFFF`, `5.5:1` on `#F4F3EF`, `5.0:1` on `#EAE8E1`, `4.6:1` on `#E2DFD7`) |
+| Keycap Bottom Bevel | `bevel.keycap` | `#B8B4A8` | `0 1px 0 0` crisp bottom lip on resting mobile keycaps & tactile buttons |
+| Primary Text | `text.primary` | `#171715` | Confirmed text & key legends (`18.0:1` on `#FFFFFF`, `16.2:1` on `#F4F3EF`, `14.6:1` on `#EAE8E1`, `13.5:1` on `#E2DFD7`, `14.7:1–16.4:1` on status tints) |
+| Secondary Text | `text.secondary` | `#52504A` | Metadata, timestamps, sub-labels (`8.1:1` on `#FFFFFF`, `7.3:1` on `#F4F3EF`, `6.6:1` on `#EAE8E1`, `6.1:1` on `#E2DFD7`) |
 | Tentative Text | `text.tentative` | `#5C5952` | Streaming unconfirmed words + dotted underline (`5.7:1` on `bg.recessed` `#EAE8E1`; `7.0:1` on `bg.surface` `#FFFFFF`) |
-| Live Dictation | `accent.record` | `#B82B14` | Signal Vermilion: active mic fill w/ `#FFFFFF` ink (`6.2:1`), live badge/text on `#EAE8E1` (`5.1:1`) |
-| Command Trigger | `accent.command` | `#0F5EC7` | Command Cobalt: `CMD` fill w/ `#FFFFFF` ink (`6.1:1`), badge/frame on `#EAE8E1` (`5.0:1`) |
-| Translation Output | `accent.translate` | `#0B6E66` | Bridge Teal: target chip w/ `#FFFFFF` ink (`6.1:1`), preview accent on `#EAE8E1` (`5.0:1`) |
-| Warning / Processing | `status.warning` | `#92400E` | Studio Amber: fill w/ `#FFFFFF` (`7.1:1`), text/icon on `#EAE8E1` (`5.8:1`) and on `#FEF3C7` tint (`6.4:1`) |
-| Error | `status.error` | `#B91C1C` | Error fill w/ `#FFFFFF` (`6.4:1`), text/icon on `#EAE8E1` (`5.2:1`) and on `#FEE2E2` tint (`5.5:1`) |
-| Ready / Installed | `status.success` | `#157347` | Installed badge w/ `#FFFFFF` (`5.8:1`), text/icon on `#EAE8E1` (`4.7:1`) |
+| Disabled Text | `text.disabled` | `#8A867C` | Muted label on unavailable controls (`3.0:1` on `bg.disabled` `#ECEAE3`, `3.6:1` on `#FFFFFF`; WCAG-exempt) |
+| On-Fill Text | `text.onFill` | `#FFFFFF` | Foreground ink on all 6 solid accent & status fills (`5.9:1–7.1:1`) |
+| Live Dictation | `accent.record` | `#B82B14` | Signal Vermilion: active mic fill w/ `#FFFFFF` (`6.2:1`), live badge/text on `#EAE8E1` (`5.0:1`) |
+| Command Trigger | `accent.command` | `#0F5EC7` | Command Cobalt: `CMD` fill w/ `#FFFFFF` (`6.1:1`), badge/frame on `#EAE8E1` (`5.0:1`) |
+| Translation Output | `accent.translate` | `#0B6E66` | Bridge Teal: target chip w/ `#FFFFFF` (`6.1:1`), preview accent on `#EAE8E1` (`5.0:1`) |
+| Warning / Processing | `status.warning` | `#92400E` | Studio Amber: fill w/ `#FFFFFF` (`7.1:1`), text/icon on `#EAE8E1` (`5.8:1`) and on `bg.tint.warning` `#FEF3C7` (`6.4:1`) |
+| Error | `status.error` | `#B91C1C` | Error fill w/ `#FFFFFF` (`6.5:1`), text/icon on `#EAE8E1` (`5.3:1`) and on `bg.tint.error` `#FEE2E2` (`5.3:1`) |
+| Ready / Installed | `status.success` | `#157347` | Installed fill w/ `#FFFFFF` (`5.9:1`), text/icon on `#EAE8E1` (`4.8:1`) and on `bg.tint.success` `#DCFCE7` (`5.4:1`) |
 
 #### Dark Mode — *Graphite & Phosphor*
 | Role | Token | Hex | Actual Surface Pairings & Verified Contrast |
 | :--- | :--- | :--- | :--- |
 | Canvas Background | `bg.canvas` | `#141413` | App window background, mobile keyboard well |
 | Elevated Surface | `bg.surface` | `#20201E` | Mobile keycaps, cards, desktop floating overlay pill |
-| Active / Hover Surface | `bg.active` | `#2C2C29` | Pressed keycap, hovered row |
-| Recessed Tray | `bg.recessed` | `#0D0D0C` | Live preview strip, search inputs |
-| Subtle Divider | `border.subtle` | `#302F2C` | Decorative non-interactive hairlines only |
+| Active / Hover Surface | `bg.active` | `#2C2C29` | Pressed keycap, hovered list/settings row |
+| Recessed Tray | `bg.recessed` | `#0D0D0C` | Live preview strip, search inputs, segmented track |
+| Warning Surface Tint | `bg.tint.warning` | `#2B2111` | Dark amber surface for processing, missing-pack, and refused-erase banners |
+| Error Surface Tint | `bg.tint.error` | `#2D1618` | Dark crimson surface for mic-blocked, storage, and error banners |
+| Success Surface Tint | `bg.tint.success` | `#112920` | Dark forest surface for permission-granted and installed chips |
+| Disabled Surface | `bg.disabled` | `#1A1A18` | Unavailable options and locked password mic pad |
+| Subtle Divider | `border.subtle` | `#302F2C` | Decorative non-interactive hairlines & dual-row track divider only |
 | Control Border | `border.control` | `#7A776E` | Keycap & control borders (`3.6:1` on `bg.surface` `#20201E`, `3.1:1` on `bg.active` `#2C2C29`, `4.1:1` on `#141413`) |
-| Primary Text | `text.primary` | `#F5F4F0` | Confirmed text & key legends (`14.8:1` on `#20201E`, `16.7:1` on `#141413`, `17.6:1` on `#0D0D0C`) |
-| Secondary Text | `text.secondary` | `#ABA89F` | Metadata, timestamps (`6.8:1` on `#20201E`, `7.7:1` on `#141413`, `8.2:1` on `#0D0D0C`) |
-| Tentative Text | `text.tentative` | `#B8B5AC` | Streaming unconfirmed words + dotted underline (`9.5:1` on `bg.recessed` `#0D0D0C`; `7.9:1` on `bg.surface` `#20201E`) |
-| Live Dictation | `accent.record` | `#FF5A3D` | Signal Vermilion Dark: solid fill w/ `#141413` ink (`5.9:1`), icon/frame on `#20201E` (`5.3:1`) |
-| Command Trigger | `accent.command` | `#5CA3FF` | Command Cobalt Dark: solid fill w/ `#141413` ink (`7.1:1`), icon/frame on `#20201E` (`6.3:1`) |
-| Translation Output | `accent.translate` | `#38D3C4` | Bridge Teal Dark: solid fill w/ `#141413` ink (`9.9:1`), preview accent on `#0D0D0C` (`10.5:1`) and `#20201E` (`8.8:1`) |
-| Warning / Processing | `status.warning` | `#FBBF24` | Studio Amber Dark: w/ `#141413` ink (`11.2:1`), on `#20201E` (`9.9:1`) |
-| Error | `status.error` | `#F87171` | Error text/border on `#20201E` (`5.9:1`), on `#141413` (`6.7:1`) |
-| Ready / Installed | `status.success` | `#34D399` | Installed badge/text on `#20201E` (`8.4:1`), on `#141413` (`9.5:1`) |
+| Disabled Border | `border.disabled` | `#3A3935` | Non-interactive disabled control outline (WCAG-exempt) |
+| Focus Ring | `border.focus` | `#5CA3FF` | `2 px` solid ring at `2 px` outer offset (`7.1:1` on `#141413`, `6.3:1` on `#20201E`, `5.4:1` on `#2C2C29`) |
+| Keycap Bottom Bevel | `bevel.keycap` | `#080807` | `0 1px 0 0` crisp bottom lip on resting mobile keycaps & tactile buttons |
+| Primary Text | `text.primary` | `#F5F4F0` | Confirmed text & key legends (`14.8:1` on `#20201E`, `16.7:1` on `#141413`, `17.7:1` on `#0D0D0C`, `14.0:1–15.4:1` on dark status tints) |
+| Secondary Text | `text.secondary` | `#ABA89F` | Metadata, timestamps (`6.9:1` on `#20201E`, `7.8:1` on `#141413`, `8.2:1` on `#0D0D0C`) |
+| Tentative Text | `text.tentative` | `#B8B5AC` | Streaming unconfirmed words + dotted underline (`9.5:1` on `bg.recessed` `#0D0D0C`; `8.0:1` on `bg.surface` `#20201E`) |
+| Disabled Text | `text.disabled` | `#6E6B63` | Muted label on unavailable controls (`3.3:1` on `bg.disabled` `#1A1A18`, `3.6:1` on `#141413`; WCAG-exempt) |
+| On-Fill Text | `text.onFill` | `#141413` | Foreground dark ink on **all 6** solid accent & status fills (`6.0:1–11.0:1`) |
+| Live Dictation | `accent.record` | `#FF5A3D` | Signal Vermilion Dark: solid fill w/ `text.onFill` `#141413` (`6.0:1`), icon/frame on `#20201E` (`5.3:1`) |
+| Command Trigger | `accent.command` | `#5CA3FF` | Command Cobalt Dark: solid fill w/ `text.onFill` `#141413` (`7.1:1`), icon/frame on `#20201E` (`6.3:1`) |
+| Translation Output | `accent.translate` | `#38D3C4` | Bridge Teal Dark: solid fill w/ `text.onFill` `#141413` (`9.9:1`), preview accent on `#0D0D0C` (`10.4:1`) and `#20201E` (`8.8:1`) |
+| Warning / Processing | `status.warning` | `#FBBF24` | Studio Amber Dark: solid fill w/ `text.onFill` `#141413` (`11.0:1`), on `#20201E` (`9.8:1`), on `bg.tint.warning` `#2B2111` (`9.5:1`) |
+| Error | `status.error` | `#F87171` | Error fill w/ `text.onFill` `#141413` (`6.7:1`), text/border on `#20201E` (`5.9:1`) and on `bg.tint.error` `#2D1618` (`6.1:1`) |
+| Ready / Installed | `status.success` | `#34D399` | Installed fill w/ `text.onFill` `#141413` (`9.6:1`), text/icon on `#20201E` (`8.5:1`) and on `bg.tint.success` `#112920` (`8.0:1`) |
 
-* **Theme Modes**: `Follow System` (default), `Light (Chalk)`, `Dark (Graphite)`, and `High Contrast` (pure `#FFFFFF`/`#000000` surfaces with `2 px` solid borders).
+#### High Contrast Mode — *Light High Contrast & Dark High Contrast*
+Selecting `High Contrast` in Settings (or automatically via OS `prefers-contrast: more` / Windows `forced-colors` fallback when Theme is `Follow System`) switches to a zero-shadow, `2 px`-border (`3 px` Command Capture) **WCAG AAA (`≥ 7.2:1`)** palette that follows the active Light or Dark polarity:
+
+| Token | High Contrast Light (Hex & Verified Contrast) | High Contrast Dark (Hex & Verified Contrast) |
+| :--- | :--- | :--- |
+| `bg.canvas` / `bg.surface` | `#FFFFFF` / `#FFFFFF` (separated by `2 px` `#000000` borders) | `#000000` / `#000000` (separated by `2 px` `#FFFFFF` borders) |
+| `bg.active` / `bg.recessed` | `#E5E5E5` / `#F2F2F2` | `#1C1C1C` / `#0A0A0A` |
+| `bg.tint.warning` / `error` / `success` | `#FFF4CC` / `#FFE5E5` / `#E0F8EA` | `#1F1600` / `#24080A` / `#062115` |
+| `bg.disabled` | `#EFEFEF` (paired w/ `2 px` **dashed** `border.disabled`) | `#121212` (paired w/ `2 px` **dashed** `border.disabled`) |
+| `border.subtle` / `border.control` | `#000000` / `#000000` (`21.0:1` on `#FFFFFF`, `16.7:1` on `#E5E5E5`) | `#FFFFFF` / `#FFFFFF` (`21.0:1` on `#000000`, `17.0:1` on `#1C1C1C`) |
+| `border.disabled` | `#767676` (`4.5:1` on `#FFFFFF`, `2 px` dashed) | `#8A8A8A` (`6.1:1` on `#000000`, `2 px` dashed) |
+| `border.focus` | `#003380` (`11.8:1` on `#FFFFFF`, `2 px` solid at `2 px` offset) | `#FFEA00` (`17.5:1` on `#000000`, `13.8:1` on `#1C1C1C`, `2 px` solid at `2 px` offset) |
+| `bevel.keycap` | `none` (`0 0 0 0`) | `none` (`0 0 0 0`) |
+| `text.primary` | `#000000` (`21.0:1` on `#FFFFFF`) | `#FFFFFF` (`21.0:1` on `#000000`) |
+| `text.secondary` | `#1F1F1F` (`16.6:1` on `#FFFFFF`, `14.7:1` on `#F2F2F2`) | `#E0E0E0` (`15.9:1` on `#000000`, `12.9:1` on `#1C1C1C`) |
+| `text.tentative` | `#262626` (`13.5:1` on `#F2F2F2` + `2 px` dotted underline) | `#D6D6D6` (`14.5:1` on `#000000` + `2 px` dotted underline) |
+| `text.disabled` | `#595959` (`6.1:1` on `#EFEFEF`) | `#9E9E9E` (`7.0:1` on `#121212`) |
+| `text.onFill` | `#FFFFFF` (used on all 6 solid accent & status fills) | `#000000` (used on all 6 solid accent & status fills) |
+| `accent.record` | `#9E1C08` (`8.0:1` w/ `#FFFFFF`, `7.2:1` on `#F2F2F2`) | `#FF8570` (`8.8:1` w/ `#000000`, `7.2:1` on `#1C1C1C`) |
+| `accent.command` | `#00439C` (`9.2:1` w/ `#FFFFFF`, `8.2:1` on `#F2F2F2`) | `#85BCFF` (`10.6:1` w/ `#000000`, `8.6:1` on `#1C1C1C`) |
+| `accent.translate` | `#005750` (`8.5:1` w/ `#FFFFFF`, `7.6:1` on `#F2F2F2`) | `#5CE6D8` (`13.8:1` w/ `#000000`, `11.2:1` on `#1C1C1C`) |
+| `status.warning` | `#6E2E00` (`10.2:1` w/ `#FFFFFF`, `9.3:1` on `#FFF4CC`) | `#FFD24D` (`14.6:1` w/ `#000000`, `12.4:1` on `#1F1600`) |
+| `status.error` | `#8F0E0E` (`9.4:1` w/ `#FFFFFF`, `7.9:1` on `#FFE5E5`) | `#FF9494` (`9.9:1` w/ `#000000`, `8.9:1` on `#24080A`) |
+| `status.success` | `#0B5733` (`8.7:1` w/ `#FFFFFF`, `7.8:1` on `#E0F8EA`) | `#5CE8A8` (`13.6:1` w/ `#000000`, `11.0:1` on `#062115`) |
+
+* **Theme Modes**: `Follow System` (default — honors OS light/dark and OS high-contrast preferences), `Light (Chalk)`, `Dark (Graphite)`, `High Contrast Light`, and `High Contrast Dark` (exposed in Settings as `High Contrast`, following system/selected polarity).
 
 ### 3.2 Typography (100% Open-Source, Five-Script Tuned)
 
 * **Primary UI & Latin Script (English, Spanish)**: **IBM Plex Sans** (SIL Open Font License). High legibility at compact overlay sizes, crisp punctuation, complete Spanish diacritics (`á é í ó ú ü ñ ¿ ¡`), and unmistakable `I / l / 1`.
 * **Technical Badges & Hotkeys**: **IBM Plex Mono** (SIL OFL) in SemiBold (`600`). Used for ISO language chips (`EN`, `BN`, `ES`, `ZH`, `YUE`), hotkey caps (`Ctrl+Shift+Space`, `⌥Space`), file sizes (`128 MB`), and durations (`0:14`).
-* **Bundled / Referenced Script Fonts (SIL OFL)**:
-  * **Bengali (`বাংলা`)**: **Noto Sans Bengali**. Whenever Bengali appears in a preview strip, picker, or history card, container line-height expands automatically to **`1.55`** (vs. `1.35` Latin) with `3 px` top/bottom vertical padding so ascending/descending vowel signs (*ikar*, *ukar*, *reph*, *chandrabindu*) never clip—including when Large (`18 sp/pt`) preview text is active on narrow screens.
-  * **Mandarin (`简体中文` / `繁體中文`)**: **Noto Sans SC** (and **Noto Sans TC** / **HK** when Traditional script is chosen), rendered at Regular `400` / Medium `500` (never Bold `700` below `16 px`, preventing dense stroke merging).
-  * **Cantonese (`粵語`)**: **Noto Sans HK** (default Traditional Hong Kong glyphs, supporting colloquial Cantonese characters such as `嘅`, `喺`, `唔`, `咁`, `咗`, `嚟`, `咩`, with user option for Simplified output).
+* **Bundled / Referenced Script Fonts & Selection Rule (SIL OFL)**:
+  * **Bengali (`বাংলা`)**: **Noto Sans Bengali**. Whenever Bengali appears in a preview strip, picker, or history card, preview/body line-height uses the **`1.60`** Bengali multiplier (`lineHeight.bengali`, vs. `1.45` for Latin and CJK) with `3 px` (`space.0_75`) top/bottom vertical safety padding so ascending/descending vowel signs (*ikar*, *ukar*, *reph*, *chandrabindu*) never clip—including at Large (`18 sp/pt`) preview size.
+  * **Mandarin (`简体中文` / `繁體中文`)**: **Noto Sans SC** for Simplified Mandarin (`zh-Hans`). When Traditional Mandarin (`zh-Hant`) is active, TalkType uses **Noto Sans HK** when the system locale is `zh-HK` and **Noto Sans TC** for `zh-TW` and all other locales. Rendered at Regular `400` / Medium `500` (never Bold `700` below `16 px`, preventing dense stroke merging).
+  * **Cantonese (`粵語`)**: Always defaults to **Noto Sans HK** (Traditional Hong Kong glyphs supporting colloquial Cantonese characters such as `嘅`, `喺`, `唔`, `咁`, `咗`, `嚟`, `咩`; falls back to **Noto Sans SC** only if the user explicitly selects Simplified Cantonese output in Settings).
+* **Deterministic Fallback Font Stacks**:
+  * `font.sans` *(Base UI & Latin/mixed)*: `"IBM Plex Sans", "Noto Sans Bengali", "Noto Sans SC", "Noto Sans TC", "Noto Sans HK", system-ui, -apple-system, "Segoe UI", sans-serif`
+  * `font.sans.bn` *(Bengali track)*: `"IBM Plex Sans", "Noto Sans Bengali", sans-serif`
+  * `font.sans.zhHans` *(Simplified Chinese track)*: `"IBM Plex Sans", "Noto Sans SC", sans-serif`
+  * `font.sans.zhHantTW` *(Traditional Mandarin, non-HK)*: `"IBM Plex Sans", "Noto Sans TC", "Noto Sans HK", sans-serif`
+  * `font.sans.zhHantHK` *(Cantonese & `zh-HK` Traditional Mandarin)*: `"IBM Plex Sans", "Noto Sans HK", "Noto Sans TC", sans-serif`
+  * `font.mono` *(Badges, hotkeys, sizes, durations)*: `"IBM Plex Mono", ui-monospace, "Cascadia Mono", "Source Code Pro", monospace`
+
+#### Line-Height & Letter-Spacing Rules
+* **Single Authoritative Line-Height Rule**: The exact integer pixel line-heights in the Type Scale table below are authoritative. Unitless script multipliers—**`lineHeight.latin = 1.45`**, **`lineHeight.cjk = 1.45`** (Mandarin & Cantonese), and **`lineHeight.bengali = 1.60`**, rounded to the nearest even pixel (`2 px` grid)—govern **`Overlay & Preview`** (`Compact 14`, `Default 15`, `Large 18`) and **`Body / Control`** (`15`), including under dynamic OS text scaling up to `200%`. Fixed UI chrome and heading styles (`Badge Mono`, `Caption`, `Section Header`, `Onboarding Title`) use their dedicated fixed pixel line-heights.
+* **Letter-Spacing (`tracking.*`) Rule**: Non-Latin scripts (`বাংলা`, `简体中文`, `繁體中文`, `粵語`) always enforce **`0em`** tracking so Bengali headline *matra* strokes never separate.
 
 #### Cross-Platform Type Scale (`px` / `dp` / `sp`)
-| Style | Size / Line-Height | Weight | Usage |
-| :--- | :--- | :--- | :--- |
-| `Badge Mono` | `11 / 14` | `600` Mono | Language code chips (`EN → ES`), hotkey tags, status pills |
-| `Caption` | `12 / 16` | `400`–`500` | Timestamps, model MB counts, secondary hints |
-| `Overlay & Preview` | `15 / 22` (`24` BN; Large `18 / 28` BN) | `400`–`500` | Live streaming speech & translation preview (minimum `14`, default `15`) |
-| `Body / Control` | `15 / 22` | `400` / `600` | Settings rows, history entries, custom words, buttons |
-| `Section Header` | `18 / 24` | `600` | Companion app card headers, modal titles |
-| `Onboarding Title` | `24 / 30` | `600` | First-run step headings |
+| Style | Size | Line-Height (Latin & CJK / Bengali) | Weight | Letter-Spacing (Latin / Non-Latin) | Usage |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `Badge Mono` | `11` | `14` *(fixed)* | `600` Mono | `+0.04em` (`tracking.badge`) / `0em` | Language code chips (`EN → ES`), hotkey tags, status pills |
+| `Caption` | `12` | `16` *(fixed)* | `400`–`500` | `+0.01em` (`tracking.caption`) / `0em` | Timestamps, model MB counts, secondary hints |
+| `Overlay & Preview — Compact` | `14` | `20` / `22` *(BN)* | `400`–`500` | `0em` (`tracking.body`) / `0em` | Compact live speech & translation preview |
+| `Overlay & Preview — Default` | `15` | `22` / `24` *(BN)* | `400`–`500` | `0em` (`tracking.body`) / `0em` | Default live speech & translation preview |
+| `Overlay & Preview — Large` | `18` | `26` / `28` *(BN)* | `400`–`500` | `0em` (`tracking.body`) / `0em` | Large accessibility live speech & translation preview |
+| `Body / Control` | `15` | `22` / `24` *(BN)* | `400` / `600` | `0em` (`tracking.body`) / `0em` | Settings rows, history entries, custom words, buttons |
+| `Section Header` | `18` | `24` *(fixed)* | `600` | `-0.01em` (`tracking.heading`) / `0em` | Companion app card headers, modal titles |
+| `Onboarding Title` | `24` | `30` *(fixed)* | `600` | `-0.02em` (`tracking.display`) / `0em` | First-run step headings & hero wordmark |
 
 ### 3.3 Iconography
 
@@ -126,15 +183,76 @@ Every foreground/background pairing actually rendered in the UI is verified agai
 
 ### 3.4 Motion & Haptics
 
-* **CPU-Conscious Motion Budget**: Animate only `transform` and `opacity`; preview containers keep fixed height per mode so keys and pills never reflow mid-sentence. Rather than assuming unverified 60 fps rendering during heavy CPU speech/translation inference, UI updates target smooth non-blocking rendering with the VU level meter driven at a lightweight `15–30 Hz` cadence aligned to audio frame batches—verified on the 4 GB phone and 8 GB CPU laptop test matrix so visual updates never starve recognition latency.
-* **Timings**:
-  * *Mode Transition (Idle ↔ Dictating ↔ Command)*: `90 ms` ease-out border/fill change.
-  * *Tentative → Final Lock-in*: `120 ms` dotted-underline fade-out + ink darken.
-  * *Verified Erase Toast*: `160 ms` highlight settle into a `2.5 s` `"Erased: … [Undo]"` confirmation pill.
+* **CPU-Conscious Motion Budget**:
+  * **Continuous & Spatial Animations** (VU meter bars, cold-load spinner, popover/toast/overlay entrance & exit, keycap press displacement) animate **only `transform` and `opacity`**—never layout geometry (`width`, `height`, `top`, `left`, `margin`) and never blur shaders (`backdrop-filter`, `box-shadow` blur radius).
+  * **Discrete Single-Control State Snaps (`≤ 120 ms`)** are **explicitly allowed** to transition flat `color`, `background-color`, and `border-color` on the active pill/button. State `border-width` changes (`1 px` ↔ `1.5 px` ↔ `2 px`) render via non-reflowing inner inset rings or `0 ms` instant width switches inside a fixed outer box so controls never jitter by `0.5–1 px`.
+  * **VU Level Meter Cadence**: Driven directly by audio frame amplitude batches at **`15–30 Hz`** (discrete frame updates via `transform: scaleY()`, zero CSS transition interpolation between frames), verified on the 4 GB phone and 8 GB CPU laptop test matrix so visual updates never starve recognition threads.
+* **Easing Curves**:
+  * `easing.snap` = `cubic-bezier(0.2, 0, 0, 1)` — crisp mechanical ease-out for state switches, layer flips, and surface entrances.
+  * `easing.exit` = `cubic-bezier(0.4, 0, 1, 1)` — quick clean dismissal for overlay hide, toasts, and popovers.
+  * `easing.linear` = `cubic-bezier(0, 0, 1, 1)` — continuous cold-load spinner rotation.
+* **Named Transitions**:
+  | Transition | Duration | Easing | Animated Properties |
+  | :--- | :--- | :--- | :--- |
+  | *Keycap Press / Release* | `60 ms` | `cubic-bezier(0.2, 0, 0, 1)` | `transform` (`translateY(1px)`), `background-color` (`bg.active`) |
+  | *Mode State Transition* (Idle ↔ Listening ↔ Command) | `90 ms` | `cubic-bezier(0.2, 0, 0, 1)` | `background-color`, `border-color`, `color` (border width snaps without layout shift) |
+  | *Tentative → Final Word Lock-in* | `120 ms` | `cubic-bezier(0.2, 0, 0, 1)` | Underline `opacity` (`1 → 0`) + text `color` (`text.tentative → text.primary`) |
+  | *Keyboard Layer Flip* (`[ABC]` ↔ `[🎙 Voice]`) | `120 ms` | `cubic-bezier(0.2, 0, 0, 1)` | `opacity` (`0 → 1`) + `transform` (`translateY(4px → 0)`) |
+  | *Desktop Overlay Appear* | `120 ms` | `cubic-bezier(0.2, 0, 0, 1)` | `opacity` (`0 → 1`) + `transform` (`translateY(4px → 0)`) |
+  | *Desktop Overlay Idle Hide* (after `1200 ms` idle delay) | `180 ms` | `cubic-bezier(0.4, 0, 1, 1)` | `opacity` (`1 → 0`) + `transform` (`translateY(0 → 4px)`) |
+  | *Popover / Modal / Picker Enter* | `140 ms` | `cubic-bezier(0.2, 0, 0, 1)` | `opacity` (`0 → 1`) + `transform` (`scale(0.98 → 1)`) |
+  | *Popover / Modal / Picker Exit* | `100 ms` | `cubic-bezier(0.4, 0, 1, 1)` | `opacity` (`1 → 0`) |
+  | *Verified Erase / Refusal Toast Enter & Exit* | `160 ms` in / `120 ms` out | `cubic-bezier(0.2, 0, 0, 1)` in / `cubic-bezier(0.4, 0, 1, 1)` out | `opacity` + `transform` (`translateY(4px ↔ 0)`); holds visible `2500 ms` |
+  | *Cold-Load / Processing Spinner* | `900 ms` loop | `cubic-bezier(0, 0, 1, 1)` | `transform` (`rotate(0deg → 360deg)`) |
 * **Haptics & Sound Restraint**:
   * **Mobile Haptics**: Light tick on dictation start/stop; distinct double-tick on `CMD` activation or confirmed erase (configurable off in Settings).
   * **Silent by Default While Mic Is Open**: Loudspeaker audio chimes are **off by default** on all platforms so an open microphone never captures the app's own speaker output.
-* **Reduced Motion**: Respects OS `Reduce Motion`—replaces movement transitions with instant cuts and simplifies the segmented VU meter to a 2-state active ring ("Quiet" vs. "Speech Detected").
+* **Reduced Motion**: Respects OS `Reduce Motion` (`prefers-reduced-motion: reduce`)—sets all transition durations to **`0 ms`** and simplifies the 5/9-bar VU meter and spinner to static 2-state indicators ("Quiet" vs. "Speech Detected").
+
+### 3.5 Layout Scales: Spacing, Radii, Borders & Elevation
+
+#### Base Spacing Scale (`px` / `dp` / `pt`)
+| Token | Value | Primary Component Usage |
+| :--- | :--- | :--- |
+| `space.0` | `0` | Flush edges |
+| `space.0_5` | `2` | Focus-ring outer offset (`focusRing.offset`), chip vertical padding, mobile console bar top/bottom inset |
+| `space.0_75` | `3` | Bengali preview strip top/bottom matra safety padding |
+| `space.1` | `4` | Tight inline icon-to-text gap, minimum horizontal keycap gutter on `320` narrow/floating keyboards |
+| `space.1_5` | `6` | Standard mobile keyboard keycap & `HOLD CMD`–`Mic` dead-zone gutter, vertical gap between keyboard bars |
+| `space.2` | `8` | Chip/badge horizontal padding, button vertical padding, compact overlay pill inner padding, tight stack gap |
+| `space.3` | `12` | Button & input horizontal padding, settings row vertical padding, card internal element gap |
+| `space.4` | `16` | Standard card padding, settings row horizontal padding, standard vertical stack gap |
+| `space.5` | `20` | Modal & picker popover padding, mobile companion app screen horizontal padding |
+| `space.6` | `24` | Desktop companion app pane padding, section stack gap, preview strip left-edge fade mask width |
+| `space.8` | `32` | Onboarding hero vertical spacing, two-column layout gap |
+| `space.12` | `48` | Desktop bottom-center floating overlay offset above OS dock/taskbar |
+
+#### Corner Radius Scale (`px` / `dp` / `pt`)
+| Token | Value | Assigned Surfaces |
+| :--- | :--- | :--- |
+| `radius.none` | `0` | Full-bleed mobile keyboard outer container & inline dividers |
+| `radius.2xs` | `2` | Segmented VU meter bars, slim linear download/command progress tracks |
+| `radius.xs` | `4` | TalkType `[▮▮▍]` logomark keycap, inline monospaced hotkey caps (`Ctrl`), ISO code badges |
+| `radius.sm` | `6` | **Mobile keycaps** (Voice Console edit keys & Basic Typing `[ABC]` keys), **chips** / filter pills / status tags |
+| `radius.md` | `8` | **Buttons**, **text inputs / search bars**, dropdowns, primary mobile `Mic` & `HOLD CMD` console pads |
+| `radius.lg` | `12` | **Cards** (model packs, history entries, rescue banners), inline Language & Mode Picker popovers |
+| `radius.xl` | `16` | **Modals / dialogs**, **Expanded Dual-Row Desktop Overlay Pill** (`76 px` tall) |
+| `radius.pill` | `9999` | **Compact Single-Row Desktop Overlay Pill** (`44 px` tall), segmented mode toggle capsules |
+
+#### State Border Widths, Focus Ring & Elevation
+* **State Border Widths (`borderWidth.*`)**:
+  * `borderWidth.default` = **`1 px` solid** (`border.control` on interactive controls/keycaps/idle overlay; `border.subtle` on passive card dividers).
+  * `borderWidth.listening` = **`1.5 px` solid** (`accent.record`) — Active Speech-to-Text dictation.
+  * `borderWidth.translating` = **`1.5 px` solid** (`accent.translate` outer pill/preview frame, with `1 px` `border.subtle` inner divider between source and target tracks) — Active Speak & Translate dictation.
+  * `borderWidth.warning` = **`1.5 px` solid** (`status.warning`) — Processing / Cold-Loading, Erase Refused, iOS Session Inactive/Expired/Interrupted, Blocked/Unsupported Setup banners, and Offline Pack Missing cards.
+  * `borderWidth.error` = **`1.5 px` solid** (`status.error`) — Mic/Storage/Memory Error and Undelivered Text Rescue alerts.
+  * `borderWidth.command` = **`2 px` solid** (`accent.command`) — Command Capture Active (`CMD` held or `"Hey TalkType"` window), providing clear perimeter thickness escalation over `1.5 px` listening/warning states.
+  * `borderWidth.highContrast` = **`2 px` solid** across all controls, cards, and active states in High Contrast themes (**`3 px` solid** for Command Capture Active; **`2 px` dashed** for Disabled controls).
+* **Focus Ring**: **`2 px` solid `border.focus`** (`borderWidth.focus = 2 px`) at a **`2 px` outer offset** (`focusRing.offset = 2 px`).
+* **Bevel & Elevation (`elevation.*`)**:
+  * *Mobile Keycaps & Tactile Buttons (`elevation.keycap`)*: Crisp `0 1px 0 0` bottom lip in `bevel.keycap` (`#B8B4A8` Light / `#080807` Dark / `none` High Contrast), zero blur radius; collapses to `0 0 0 0` with `translateY(1px)` while pressed.
+  * *Cards (`elevation.card`)*: `none` (defined strictly by `1 px` border against `bg.canvas`).
+  * *Floating Surfaces (`elevation.floating` — Desktop Overlay Pills, Picker Popovers, Modals)*: `0 4px 12px rgba(23, 23, 21, 0.12)` in Light Mode, `0 4px 12px rgba(0, 0, 0, 0.48)` in Dark Mode, and `none` in High Contrast.
 
 ---
 
@@ -145,12 +263,12 @@ Every foreground/background pairing actually rendered in the UI is verified agai
 TalkType ships as a **voice-first keyboard with a built-in basic typing fallback layer** (`[ABC]`), ensuring users can type characters, numbers, and punctuation at any time—including on Android password fields and on iOS/iPadOS even when `Allow Full Access` is turned off.
 
 #### Touch Target & Narrow/Floating Layout Rules
-Every interactive control on the mobile keyboard enforces **`≥ 48 × 48 dp` on Android** and **`≥ 44 × 44 pt` on iOS/iPadOS**, verified across narrow phones (`320–360 dp`), floating iPad keyboards (`320 pt` wide), Bengali `1.55` line-height, and Large (`18 sp/pt`) preview text:
+Every interactive control on the mobile keyboard enforces **`≥ 48 × 48 dp` on Android** and **`≥ 44 × 44 pt` on iOS/iPadOS**, verified across narrow phones (`320–360 dp`), floating iPad keyboards (`320 pt` wide), Bengali `1.60` line-height, and Large (`18 sp/pt`) preview text:
 
 #### Layer 1: Voice Console (Default in Normal Text Fields)
 
 ```text
-Android Phone Portrait (~244–264 dp total height; all touch targets ≥ 48×48 dp):
+Android Phone Portrait (~244–264 dp total height; all touch targets ≥ 48×48 dp, 9 VU bars):
 ┌──────────────────────────────────────────────────────────────────┐
 │ [🎙 বাংলা → ⌨ EN ▾]      [ ⇄ ]                 [ ⚙ ]    [ ⌨ ]   │ ← Bar 1: Mode & Utility (48dp)
 ├──────────────────────────────────────────────────────────────────┤
@@ -158,13 +276,13 @@ Android Phone Portrait (~244–264 dp total height; all touch targets ≥ 48×48
 │ ⌨ Draft: We have a meeting tomorrow morning                      │   (60dp 1-track / 72–80dp 2-track)
 ├──────────────────────────────────────────────────────────────────┤
 │  ┌──────────────────┐   ┌─────────────────────────────────────┐  │
-│  │   ⚡ HOLD CMD    │   │     ● ▮▮▮▮▯▯   LISTENING            │  │ ← Bar 3: Voice Console (60dp;
+│  │   ⚡ HOLD CMD    │   │   ● ▮▮▮▮▮▮▯▯▯   LISTENING           │  │ ← Bar 3: Voice Console (60dp;
 │  │  Voice Command   │   │          Tap to Stop                │  │   pads 56dp tall, 6dp gutter)
 │  └──────────────────┘   └─────────────────────────────────────┘  │
 │  [  ABC  ]   [ . , ? ]   [       Space       ]   [  ⌫  ]  [ ⏎ ] │ ← Bar 4: Edit & Keys (48dp)
 └──────────────────────────────────────────────────────────────────┘
 
-iOS / iPadOS Phone & Floating Portrait (~228–248 pt; all touch targets ≥ 44×44 pt):
+iOS / iPadOS Phone & Floating Portrait (~228–248 pt; all touch targets ≥ 44×44 pt, 9 VU bars):
 ┌──────────────────────────────────────────────────────────────────┐
 │ [🎙 Español → ⌨ EN ▾]    [ ⇄ ]                [● Session Ready]  │ ← Bar 1: Mode & Session (44pt)
 ├──────────────────────────────────────────────────────────────────┤
@@ -172,17 +290,19 @@ iOS / iPadOS Phone & Floating Portrait (~228–248 pt; all touch targets ≥ 44�
 │ ⌨ Draft: I need to move the meeting to four                      │   (56pt 1-track / 68–78pt 2-track)
 ├──────────────────────────────────────────────────────────────────┤
 │  ┌──────────────────┐   ┌─────────────────────────────────────┐  │
-│  │   ⚡ HOLD CMD    │   │     ● ▮▮▮▮▯▯   LISTENING            │  │ ← Bar 3: Voice Console (56pt)
+│  │   ⚡ HOLD CMD    │   │   ● ▮▮▮▮▮▮▯▯▯   LISTENING           │  │ ← Bar 3: Voice Console (56pt;
+│  │  Voice Command   │   │          Tap to Stop                │  │   pads 52pt tall, 6pt gutter)
 │  └──────────────────┘   └─────────────────────────────────────┘  │
 │  [🌐*] [ ABC ]  [.,?]   [      Space      ]    [  ⌫  ]   [ ⏎ ]  │ ← Bar 4: Edit & Keys (44pt)
 └──────────────────────────────────────────────────────────────────┘
   (*[🌐] rendered only when iOS requires an in-keyboard globe key; omitted on Face ID devices)
 ```
 
-* **Narrow Phone (`320 dp`) & Floating iPad (`320 pt`) Fit**:
+* **Pad Heights, Gutters & Narrow (`320 dp` / `320 pt`) Fit**:
+  * **Console Pad Heights & Gutters**: On Android, Bar 3 (`60 dp`) houses **`56 dp`-tall** `HOLD CMD` and `Mic` pads (`2 dp` top/bottom inset) separated by a **`6 dp` dead-zone gutter** (`6 dp` vertical gutter between bars; `4 dp` minimum horizontal key gutter on `320 dp`-wide screens). On iOS/iPadOS, Bar 3 (`56 pt`) houses **`52 pt`-tall** `HOLD CMD` and `Mic` pads (`2 pt` top/bottom inset) separated by a **`6 pt` dead-zone gutter** (`6 pt` vertical gutter between bars; `4 pt` minimum horizontal key gutter on `320 pt` narrow/floating keyboards). Both platforms display the **9-segment** live VU meter inside the `Mic` pad.
   * Bar 1 combines source and target into a single compact `[🎙 BN → ⌨ EN ▾]` button (`≥ 48 dp` / `44 pt` tall) rather than two wide separate dropdowns, preventing Bengali/Chinese label truncation.
   * Bar 4 consolidates quick punctuation into a single `[ . , ? ]` key (`≥ 48 × 48 dp` / `44 × 44 pt`: tap inserts `.` or `。`/`।` matching target script; long-press opens a large thumb strip for `, ? ! ¿ ¡ ؛`), keeping all 5–6 bottom keys at or above `48 × 48 dp` (Android) / `44 × 44 pt` (iOS) even at `320` width.
-  * When **Large (`18 sp/pt`)** preview text and **Bengali (`1.55` line-height, `28 sp` track height)** are active simultaneously, Bar 2 expands to `80 dp` (`78 pt`) so top and bottom vowel matras never clip.
+  * When **Large (`18 sp/pt`)** preview text and **Bengali (`1.60` line-height, `28 sp` track height)** are active simultaneously, Bar 2 expands to `80 dp` (`78 pt`) so top and bottom vowel matras never clip.
 * **Bar 1 Platform Differences (No Companion-App Launch Link on iOS)**:
   * **Android**: Includes `[⚙]` (`48 × 48 dp`) to open the TalkType companion app and `[⌨]` (`48 × 48 dp`) to switch back to the user's previous IME.
   * **iOS & iPadOS**: Because Apple prohibits keyboard extensions from launching other apps (including TalkType itself), **there is no `[⚙]` launch button in the iOS keyboard**. Instead, Bar 1 shows a non-launching **`[● Session Ready]`** (or expired/inactive) status pill; tapping it expands inline manual instructions right inside Bar 2/3 without attempting a prohibited app launch.
@@ -255,7 +375,7 @@ dot       chip     (tentative underlined)       status  (Hotkey)
 └──────────────────────────────────────────────────────────────────┘
 ```
 
-* **Idle Visibility**: Hides `1.2 s` after stopping dictation by default (leaving the Tray/Menu Bar icon), with an optional *"Show mini mic button at bottom-center when idle"* toggle in Settings on platforms that support the floating overlay.
+* **Idle Visibility**: After stopping dictation, waits `1.2 s` (`1200 ms`) and fades out over `180 ms` (`cubic-bezier(0.4, 0, 1, 1)`) by default (leaving the Tray/Menu Bar icon), with an optional *"Show mini mic button at bottom-center when idle"* toggle in Settings on platforms that support the floating overlay.
 
 ---
 
@@ -487,36 +607,36 @@ Every state pairs **colour + distinct icon + explicit copy** across mobile keybo
 
 | State | Visual Indicator | Primary Copy / Surface Behaviour | User Action / Recovery |
 | :--- | :--- | :--- | :--- |
-| **Idle / Ready** | Neutral border + Outline Mic (`🎙` / `[▮▮▍]`) | Mobile: `Tap to Speak · EN` (plus `[ABC]`). Desktop: Overlay hidden (or mini button); Tray outline `[▮▮▍]`. | Tap Mic or press shortcut (`Ctrl+Shift+Space` / `⌥Space`) to start dictating. |
-| **Listening (Speech-to-Text)** | **Signal Vermilion** (`1.5 px` border + filled `●` + segmented VU bars) | `Listening…` → live tentative/committed words; pauses (`~600 ms`) commit phrases while staying live. | Speak naturally; hold `CMD` or say `"Hey TalkType"` for commands; tap Mic / press shortcut to stop. |
-| **Listening (Translation)** | **Signal Vermilion** source chip + **Bridge Teal** target chip | Dual row: `🎙` live source speech on top; `⌨ Draft:` forming translation below; **only finalized sentences enter target app**. | Speak in source language; tap `⇄` to swap (prompts download if reverse packs missing). |
-| **Command Capture Active** | **Command Cobalt** (`2 px` solid frame + filled `⚡` badge) | `⚡ COMMAND` + quarantined command speech; duration follows core command state. | Finish command phrase (`"Hey TalkType"`) or release `CMD` key/button. |
-| **Processing / Cold-Loading** | **Studio Amber** spinner ring (`◐`) | Cold model warm-up (`Loading Spanish model…`) or finalizing trailing sentence on Stop (`Finishing…`). | Pre-roll audio is buffered; keep target editor focused briefly until final commit completes. |
-| **Erase Refused (Safety Guard)** | **Studio Amber** badge (`⚠`) for `2.5 s` | `Can't delete — cursor or text changed` (document left untouched). | Use `[⌫]` backspace key or reposition cursor manually. |
-| **iOS Session Inactive / Expired / Interrupted** | **Studio Amber** pill on iOS keyboard (`● Session Off / Timed Out / Interrupted`) | `Open TalkType → Start Voice Session, then switch back` (or explains `Allow Full Access` if disabled). | Switch to TalkType to start/resume session, or tap **`[ABC]`** to type immediately without leaving host app. |
-| **Unsupported / Incomplete Setup & Blocked Fields** | **Studio Amber** banner (`⚙⚠` / `🔒`) | Android password field (`Mic disabled` + Basic Typing); macOS Secure Input (`Paused in secure field`); Windows Admin window (`Blocked by Windows`); Linux Wayland missing IM (`Set up TalkType Input Method before recording`). | Follow setup card in TalkType (`Home` / Tray menu), switch keyboard in secure fields, or use `[Copy Text]` rescue for Admin windows. |
-| **Undelivered Text Rescue** | **Studio Amber/Red** Clipboard Rescue (`📋⚠`) | `Couldn't type into target window — text saved` | Click **`[Copy Text]`** on Overlay, in **TalkType `Home` Rescue Card**, via **Tray Menu**, or from **History (`Not Typed` badge)**—dictated speech is never lost. |
-| **Offline Pack Missing** | **Studio Amber** border + Pack icon (`↓⚠`) | Lists exact missing Core / Speech / Directed Translation packs and total MB (or marks Cantonese translation `Unavailable`). | Click **`[Download XX MB]`**, **`[Import .ttpack]`** in TalkType, or switch to an already-installed language. |
-| **Error: Mic / Storage / Memory** | **Error Red** border (`🎙⃠` / `⚠`) | `Microphone permission needed`, `Need 2× pack size free storage`, or `Low memory — session paused`. | Grant mic access in app, switch mic device, free storage/remove unused packs, or tap `[Retry]`. |
+| **Idle / Ready** | `1 px` `border.control` + Outline Mic (`🎙` / `[▮▮▍]`) | Mobile: `Tap to Speak · EN` (plus `[ABC]`). Desktop: Overlay hidden (or mini button); Tray outline `[▮▮▍]`. | Tap Mic or press shortcut (`Ctrl+Shift+Space` / `⌥Space`) to start dictating. |
+| **Listening (Speech-to-Text)** | **Signal Vermilion** (`1.5 px` border + filled `●` + 5/9 segmented VU bars) | `Listening…` → live tentative/committed words; pauses (`~600 ms`) commit phrases while staying live. | Speak naturally; hold `CMD` or say `"Hey TalkType"` for commands; tap Mic / press shortcut to stop. |
+| **Listening (Translation)** | **Bridge Teal** `1.5 px` outer border (`1 px` `border.subtle` track divider) + **Signal Vermilion** source chip + **Bridge Teal** target chip | Dual row: `🎙` live source speech on top; `⌨ Draft:` forming translation below; **only finalized sentences enter target app**. | Speak in source language; tap `⇄` to swap (prompts download if reverse packs missing). |
+| **Command Capture Active** | **Command Cobalt** (`2 px` solid frame, `3 px` in High Contrast + filled `⚡` badge) | `⚡ COMMAND` + quarantined command speech; duration follows core command state. | Finish command phrase (`"Hey TalkType"`) or release `CMD` key/button. |
+| **Processing / Cold-Loading** | **Studio Amber** `1.5 px` border + `bg.tint.warning` + spinner ring (`◐`) | Cold model warm-up (`Loading Spanish model…`) or finalizing trailing sentence on Stop (`Finishing…`). | Pre-roll audio is buffered; keep target editor focused briefly until final commit completes. |
+| **Erase Refused (Safety Guard)** | **Studio Amber** `1.5 px` border + `bg.tint.warning` + badge (`⚠`) for `2.5 s` | `Can't delete — cursor or text changed` (document left untouched). | Use `[⌫]` backspace key or reposition cursor manually. |
+| **iOS Session Inactive / Expired / Interrupted** | **Studio Amber** `1.5 px` border + `bg.tint.warning` pill (`● Session Off / Timed Out / Interrupted`) | `Open TalkType → Start Voice Session, then switch back` (or explains `Allow Full Access` if disabled). | Switch to TalkType to start/resume session, or tap **`[ABC]`** to type immediately without leaving host app. |
+| **Unsupported / Incomplete Setup & Blocked Fields** | **Studio Amber** `1.5 px` border + `bg.tint.warning` banner (`⚙⚠` / `🔒`) | Android password field (`Mic disabled` + Basic Typing); macOS Secure Input (`Paused in secure field`); Windows Admin window (`Blocked by Windows`); Linux Wayland missing IM (`Set up TalkType Input Method before recording`). | Follow setup card in TalkType (`Home` / Tray menu), switch keyboard in secure fields, or use `[Copy Text]` rescue for Admin windows. |
+| **Undelivered Text Rescue** | **Error Red** `1.5 px` border + `bg.tint.error` + Clipboard Rescue (`📋⚠`) | `Couldn't type into target window — text saved` | Click **`[Copy Text]`** on Overlay, in **TalkType `Home` Rescue Card**, via **Tray Menu**, or from **History (`Not Typed` badge)**—dictated speech is never lost. |
+| **Offline Pack Missing** | **Studio Amber** `1.5 px` border + `bg.tint.warning` + Pack icon (`↓⚠`) | Lists exact missing Core / Speech / Directed Translation packs and total MB (or marks Cantonese translation `Unavailable` in `bg.disabled` / `text.disabled`). | Click **`[Download XX MB]`**, **`[Import .ttpack]`** in TalkType, or switch to an already-installed language. |
+| **Error: Mic / Storage / Memory** | **Error Red** `1.5 px` border + `bg.tint.error` (`🎙⃠` / `⚠`) | `Microphone permission needed`, `Need 2× pack size free storage`, or `Low memory — session paused`. | Grant mic access in app, switch mic device, free storage/remove unused packs, or tap `[Retry]`. |
 
 ---
 
 ## 7. Accessibility Standards
 
 1. **Verified Contrast & Visual Redundancy**:
-   * Every foreground/background pair actually rendered meets **`≥ 4.5:1`** (primary text `14.6:1–17.9:1`; tentative text **`5.7:1`** on Light `bg.recessed` `#EAE8E1`, **`7.0:1`** on Light `#FFFFFF`, and **`7.9:1–9.5:1`** in Dark mode), pairing tentative ink with a **`1 px` dotted underline** so word state never depends on brightness alone.
-   * Every interactive control border and keycap outline meets **`≥ 3.0:1`** across canvas, elevated, recessed, and active surfaces (`3.1:1–4.6:1`).
-   * **High Contrast** theme provides pure `#000000` / `#FFFFFF` surfaces and `2 px` solid borders.
+   * Every active foreground/background pair actually rendered meets **`≥ 4.5:1`** (primary text `13.5:1–18.0:1`; tentative text **`5.7:1`** on Light `bg.recessed` `#EAE8E1`, **`7.0:1`** on Light `#FFFFFF`, and **`8.0:1–9.5:1`** in Dark mode), pairing tentative ink with a **`1 px` dotted underline** (`2 px` dotted in High Contrast) so word state never depends on brightness alone.
+   * Every active interactive control border, focus ring, and keycap outline meets **`≥ 3.0:1`** across canvas, elevated, recessed, and active surfaces (`3.1:1–4.6:1` control borders; `4.6:1–7.1:1` focus rings).
+   * **High Contrast Light & High Contrast Dark** themes provide pure `#FFFFFF` / `#000000` surfaces, `2 px` solid borders (`3 px` Command Capture, `2 px` dashed Disabled), and **WCAG AAA (`7.2:1–21.0:1`)** contrast across all active tokens.
    * All operational states combine colour + distinct glyph + label (`●` Vermilion + VU = Dictating; `⚡` Cobalt + `2 px` frame = Command; `🎙→⌨` Teal = Translating; `⚠` Amber/Red = Refused/Blocked/Error).
 2. **Compliant Touch & Click Target Sizes**:
-   * **Android Keyboard**: Every interactive control across all four bars (language chip, swap, settings, IME switch, `HOLD CMD`, `Mic`, `ABC`, punctuation, `Space`, `Backspace`, `Return`) and the Basic Typing controls enforces **`≥ 48 × 48 dp`** (`HOLD CMD` & `Mic` `56 dp` tall) with `4–6 dp` dead-zone gutters.
-   * **iOS & iPadOS Keyboard**: Every interactive control (including on `320 pt` floating iPad keyboards) enforces **`≥ 44 × 44 pt`**.
-   * **Desktop**: Companion app controls enforce **`≥ 40 × 40 px`**; floating overlay hit targets enforce **`≥ 32 × 32 px`** (`36 px` click box).
+   * **Android Keyboard**: Every interactive control across all four bars (language chip, swap, settings, IME switch, `HOLD CMD`, `Mic`, `ABC`, punctuation, `Space`, `Backspace`, `Return`) and Basic Typing keys enforces **`≥ 48 × 48 dp`** (`HOLD CMD` & `Mic` pads `56 dp` tall inside a `60 dp` bar) with `6 dp` standard dead-zone gutters (`4 dp` minimum horizontal key gutter on `320 dp`-wide narrow screens).
+   * **iOS & iPadOS Keyboard**: Every interactive control (including on `320 pt` floating iPad keyboards) enforces **`≥ 44 × 44 pt`** (`HOLD CMD` & `Mic` pads `52 pt` tall inside a `56 pt` bar) with `6 pt` standard dead-zone gutters (`4 pt` minimum horizontal key gutter on `320 pt` narrow/floating keyboards).
+   * **Desktop**: Companion app controls enforce **`≥ 40 × 40 px`**. Inside the `44 px`-tall Compact Desktop Overlay Pill, each interactive button renders as a **`32 × 32 px` visual keycap box** expanded by `2 px` transparent hit-padding on every side to form a **`36 × 36 px` interactive pointer hit box** (preserving `4 px` top/bottom pill clearance and `4 px` separation between adjacent hit boxes).
 3. **Multilingual Text Scaling & Narrow-Viewport Resilience**:
    * Companion app screens reflow cleanly up to **`200%` OS font scale** without horizontal clipping.
-   * Mobile and overlay preview strips support `Compact (14)`, `Default (15)`, and `Large (18)` sizes, dynamically applying `1.55` line-height and expanded preview strip height (`up to 80 dp / 78 pt`) whenever Bengali script is displayed so matras never clip on narrow phones or floating iPad pads.
+   * Mobile and overlay preview strips support `Compact (14 / 20, 22 BN)`, `Default (15 / 22, 24 BN)`, and `Large (18 / 26, 28 BN)` sizes, dynamically applying the `1.60` Bengali line-height multiplier (`1.45` for Latin and CJK) and expanded preview strip height (`up to 80 dp / 78 pt`) whenever Bengali script is displayed so matras never clip on narrow phones or floating iPad pads.
 4. **Full Keyboard Navigation**:
-   * All companion app views, pickers, model queues, history cards, and onboarding steps are 100% keyboard operable (`Tab`, `Shift+Tab`, `Arrow` keys, `Enter`/`Space`, `Esc`) with `2 px` high-contrast offset focus rings.
+   * All companion app views, pickers, model queues, history cards, and onboarding steps are 100% keyboard operable (`Tab`, `Shift+Tab`, `Arrow` keys, `Enter`/`Space`, `Esc`) with `2 px` solid `border.focus` rings (`#0F5EC7` Light / `#5CA3FF` Dark / `#003380` HC Light / `#FFEA00` HC Dark) at a `2 px` outer offset.
 5. **Screen Reader Anti-Echo Harmony**:
    * While the microphone is actively open, verbose `aria-live` speech announcements are suppressed so VoiceOver, TalkBack, NVDA, or Orca do not speak out loud into the live microphone (relying on mobile haptics and silent Braille-display updates during capture).
    * Polite screen-reader announcements fire upon mic stop, command completion, or refusal/error (e.g., `"Erased: on Thursday"`, `"Can't delete, cursor or text changed"`, `"Not typed, text saved for copy"`), and every control exposes explicit localized accessible names, roles, and states.
