@@ -1,2 +1,4 @@
 .agents/
 .worktrees/
+target/
+models/cache/
