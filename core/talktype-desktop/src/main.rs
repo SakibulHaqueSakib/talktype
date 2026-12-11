@@ -1,6 +1,7 @@
 //! talktype-dictate: press Ctrl+Shift+Space, speak, and the words are typed
 //! into the focused X11 window, as spoken or translated.
 
+mod a11y;
 mod asr;
 mod audio;
 mod lang;
@@ -23,14 +24,17 @@ use std::time::{Duration, Instant};
 
 use sherpa_onnx::Wave;
 use talktype_core::agc::Agc;
-use talktype_core::{CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind, Translation};
+use talktype_core::{
+    Capture, Command, Commands, CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind,
+    Translation, Word,
+};
 use talktype_mt::OpenCc;
 
 use asr::{Recognizer, Utterance};
 use audio::{Mic, SAMPLE_RATE};
 use lang::{Lang, Script};
 use vad::{Gate, Vad};
-use x11::{Hotkey, X11};
+use x11::{Hotkey, KeyEvent, X11};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -59,7 +63,13 @@ Options:
                           its quality gate (for testing)
 --model replaces the starting language's model directory.
 Ctrl+Shift+Space starts and stops dictation, Ctrl+Shift+L switches to the next
-language, Ctrl+C quits.";
+language, Ctrl+C quits. While dictating, hold Right Ctrl and say a command:
+delete word, delete N words, delete that, undo, new line, new paragraph, stop
+listening (commands/*.toml). Nothing is erased that was not typed here and read
+back through AT-SPI; otherwise it says why not.
+  --test-feed <file>      testing: lines \"say <words>\" are dictated as if
+                          recognized, and a line \"cmd <words>\" is what the next
+                          command key press hears (the file is read as it grows)";
 
 #[derive(Clone, Copy)]
 struct Options {
@@ -69,16 +79,32 @@ struct Options {
     /// None types what was said.
     translate_to: Option<talktype_mt::Lang>,
     allow_unvalidated: bool,
+    /// Testing: type words exactly as given, without punctuation.
+    plain: bool,
 }
+
+/// Wait for the command key's audio only this long (a key held on by mistake).
+const MAX_COMMAND_S: usize = 15;
 
 /// Where committed text goes.
 trait Sink {
     /// The focused editor, or 0 for none.
-    fn focused(&self) -> u32;
+    fn focused(&self) -> u64;
     /// On failure, returns the number of bytes typed and the reason.
-    fn type_text(&mut self, window: u32, text: &str) -> std::result::Result<(), (usize, String)>;
-    /// The last text this sink typed into `window`, or "".
-    fn typed_before(&self, window: u32) -> &str;
+    fn type_text(&mut self, editor: u64, text: &str) -> std::result::Result<(), (usize, String)>;
+    /// The last text this sink typed into `editor`, or "".
+    fn typed_before(&self, editor: u64) -> &str;
+    /// After typing: the longest tail of `ledger` that the editor shows right
+    /// before its caret, waiting until it covers `cover` bytes. "" when the
+    /// editor can't be read.
+    fn read_back(&mut self, _editor: u64, _ledger: &str, _cover: usize) -> String {
+        String::new()
+    }
+    /// A verified erase or reinsert, or a line break. Err says why not, and
+    /// then nothing has been changed that is not reported.
+    fn edit(&mut self, _editor: u64, _op: &TextOpKind) -> std::result::Result<(), String> {
+        Err(a11y::UNSUPPORTED.into())
+    }
 }
 
 struct Models {
@@ -88,7 +114,10 @@ struct Models {
     vad: Option<Vad>,
     /// Converts Chinese output to the user's script.
     opencc: Option<OpenCc>,
+    /// The command phrases; Chinese is matched in Simplified characters.
+    commands: Commands,
     translation: Option<translate::Running>,
+    plain: bool,
 }
 
 impl Models {
@@ -113,9 +142,11 @@ impl Models {
                 .then(|| vad::load(&cache.join(VAD_MODEL), lang == Lang::Es))
                 .transpose()?,
             opencc: lang.opencc(options.script).map(OpenCc::open).transpose()?,
+            commands: commands(lang)?,
             translation: direction
                 .map(|(from, to)| translate::start(cache, from, to))
                 .transpose()?,
+            plain: options.plain,
         };
         // Loading leaves much freed memory resident (Bergamot reads each model
         // and then copies it, and a switch drops a whole set): hand it back.
@@ -123,6 +154,22 @@ impl Models {
         unsafe { malloc_trim(0) };
         Ok(models)
     }
+}
+
+/// The phrases of `lang`, which Chinese matches in Simplified characters.
+fn commands(lang: Lang) -> Result<Commands> {
+    if !matches!(lang, Lang::Zh | Lang::Yue) {
+        return Ok(Commands::plain(lang.core()));
+    }
+    let to_simplified = OpenCc::open("t2s.json")?;
+    Ok(Commands::new(
+        lang.core(),
+        Box::new(move |text| {
+            to_simplified
+                .convert(text)
+                .unwrap_or_else(|_| text.to_owned())
+        }),
+    ))
 }
 
 unsafe extern "C" {
@@ -138,24 +185,35 @@ struct Session<'a> {
     /// The policy generation whose audio `utterance` holds.
     generation: u64,
     policy: CommitPolicy,
-    editor: u32,
+    editor: u64,
     audio: Vec<f32>,
     samples_fed: u64,
     copies_shown: usize,
+    /// While the command key is held.
+    command: Option<CommandKey>,
+}
+
+/// What the command key collects while it is down.
+#[derive(Default)]
+struct CommandKey {
+    audio: Vec<f32>,
+    /// The ops for the text before the key went down. Typing waits for the key
+    /// to come up: Ctrl held down would turn typed text into shortcuts.
+    held: Option<TextOp>,
 }
 
 impl<'a> Session<'a> {
-    fn new(models: &'a Models, editor: u32, sink: &impl Sink) -> Self {
+    fn new(models: &'a Models, editor: u64, sink: &impl Sink) -> Self {
         let config = Config {
             language: models.lang.core(),
-            format: (!models.lang.punctuates_itself()).then_some(punct::format),
+            format: (!models.lang.punctuates_itself() && !models.plain).then_some(punct::format),
             translation: models.translation.as_ref().map(|running| Translation {
                 target: running.target,
                 translate: translate::hook,
             }),
             ..Config::default()
         };
-        let mut policy = CommitPolicy::new(editor.into(), config);
+        let mut policy = CommitPolicy::new(editor, config);
         policy.seed_ledger(sink.typed_before(editor));
         Self {
             models,
@@ -168,11 +226,19 @@ impl<'a> Session<'a> {
             audio: Vec::new(),
             samples_fed: 0,
             copies_shown: 0,
+            command: None,
         }
     }
 
     /// Process newly captured audio. Returns false once typing has failed.
     fn push(&mut self, sink: &mut impl Sink, samples: Vec<f32>) -> bool {
+        // Audio heard while the command key is held goes only to the parser.
+        if let Some(command) = &mut self.command {
+            if command.audio.len() < MAX_COMMAND_S * SAMPLE_RATE as usize {
+                command.audio.extend(samples);
+            }
+            return true;
+        }
         let moved = self.focus_change(sink);
         self.deliver(sink, moved);
         self.poll_translation(sink, false);
@@ -283,6 +349,10 @@ impl<'a> Session<'a> {
 
     /// Flush the remaining audio, ending with `last`, and type everything left.
     fn stop(mut self, sink: &mut impl Sink, last: Vec<f32>) {
+        // The key is not held any more: what it held back is typed.
+        if let Some(command) = self.command.take() {
+            self.deliver(sink, command.held);
+        }
         self.push(sink, last);
         let rest = std::mem::take(&mut self.audio);
         if !rest.is_empty() && self.policy.failure().is_none() {
@@ -296,23 +366,36 @@ impl<'a> Session<'a> {
         self.poll_translation(sink, true);
     }
 
-    /// Tell core if another window has focus now.
+    /// Tell core if another editor has focus now.
     fn focus_change(&mut self, sink: &impl Sink) -> Option<TextOp> {
         let focused = sink.focused();
         if focused == self.editor {
             return None;
         }
         self.editor = focused;
-        eprintln!("\r\x1b[Kfocus moved to window {focused:#x}");
-        let op = self.policy.handle(Event::EditorChanged(focused.into()));
+        eprintln!(
+            "\r\x1b[Kfocus moved to window {:#x}, field {}",
+            focused as u32,
+            focused >> 32
+        );
+        let op = self.policy.handle(Event::EditorChanged(focused));
         self.policy.seed_ledger(sink.typed_before(focused));
         op
     }
 
     /// Apply ops to the sink and acknowledge each one.
     fn deliver(&mut self, sink: &mut impl Sink, mut next: Option<TextOp>) {
+        if let Some(command) = &mut self.command {
+            // Typing waits for the command key to come up.
+            if let Some(op) = next {
+                debug_assert!(command.held.is_none());
+                command.held.get_or_insert(op);
+            }
+            return;
+        }
         while let Some(op) = next {
             let moved = self.focus_change(sink);
+            let before = self.policy.ledger().to_owned();
             let ack = if self.policy.can_apply(&op) {
                 apply(sink, &op)
             } else {
@@ -322,16 +405,172 @@ impl<'a> Session<'a> {
                     reason: "stale op".into(),
                 }
             };
+            let applied = matches!(ack, SinkAck::Ack { .. });
             // Core must hear about a focus change before the ack of an op
             // it interrupted, or it counts that as a typing failure.
             let moved = moved.or_else(|| self.focus_change(sink));
             let after = self.policy.handle(Event::Sink(ack));
-            next = moved.or(after);
+            let confirmed = if applied {
+                self.confirm(sink, &op, before)
+            } else {
+                None
+            };
+            next = moved.or(after).or(confirmed);
         }
         for text in &self.policy.undelivered()[self.copies_shown..] {
             eprintln!("\r\x1b[Knot typed (copy it from here): {text}");
         }
         self.copies_shown = self.policy.undelivered().len();
+    }
+
+    /// Tell core what the editor shows after an applied op: that typed text
+    /// and line breaks were read back, and what an erase or reinsert left.
+    fn confirm(&mut self, sink: &mut impl Sink, op: &TextOp, before: String) -> Option<TextOp> {
+        let editor = op.editor;
+        let event = match &op.kind {
+            TextOpKind::Commit { stable, .. } => Event::Verified {
+                editor,
+                tail: sink.read_back(editor, self.policy.ledger(), stable.len()),
+            },
+            TextOpKind::Key(_) => Event::Verified {
+                editor,
+                tail: sink.read_back(editor, self.policy.ledger(), 1),
+            },
+            TextOpKind::Erase { range, .. } => Event::EditConfirmed {
+                after: before[..range.start].to_owned(),
+                before,
+                editor,
+            },
+            TextOpKind::Reinsert { text, .. } => Event::EditConfirmed {
+                after: [before.as_str(), text].concat(),
+                before,
+                editor,
+            },
+            TextOpKind::Tentative(_) | TextOpKind::Clear => return None,
+        };
+        self.policy.handle(event)
+    }
+
+    /// The command key went down: commit what was said before it (typing
+    /// waits for the key to come up), then listen for the command.
+    fn command_down(&mut self, sink: &mut impl Sink) {
+        if self.command.is_some() {
+            return;
+        }
+        self.command = Some(CommandKey::default());
+        let rest = std::mem::take(&mut self.audio);
+        if !rest.is_empty() && self.policy.failure().is_none() {
+            self.feed(sink, rest);
+        }
+        let capture = self.policy.capture();
+        let at = self.samples_fed * 1_000 / u64::from(SAMPLE_RATE);
+        let first = self.policy.handle(Event::CmdDown(at));
+        self.deliver(sink, first);
+        // The audio before the key, decoded to the end.
+        let mut words = Vec::new();
+        if capture.generation == self.generation && self.gate.as_ref().is_none_or(Gate::is_open) {
+            self.utterance.finish();
+            while let Some(heard) = self.utterance.decode(
+                &self.models.recognizer,
+                self.models.opencc.as_ref(),
+                capture,
+                at,
+                (true, false, true),
+            ) {
+                words = heard;
+            }
+        }
+        let last = self
+            .policy
+            .handle(Event::CmdFinalized(capture.generation, words));
+        self.deliver(sink, last);
+        self.new_utterance();
+        self.gate = self.models.vad.as_ref().map(Gate::new);
+        self.reset_level();
+    }
+
+    /// The command key came up: type what was held for it, then say what the
+    /// command audio (or `said`, in tests) was. None if the key was a shortcut.
+    fn command_up(
+        &mut self,
+        sink: &mut impl Sink,
+        used: bool,
+        said: Option<String>,
+    ) -> Option<Command> {
+        let command = self.command.take()?;
+        self.deliver(sink, command.held);
+        self.poll_translation(sink, true);
+        if used {
+            return None;
+        }
+        let heard = said.unwrap_or_else(|| self.hear(&command.audio));
+        eprintln!("\r\x1b[Kheard: {heard:?}");
+        self.models.commands.parse(&heard)
+    }
+
+    /// What the recognizer makes of the audio, as one line of text.
+    fn hear(&self, audio: &[f32]) -> String {
+        let mut utterance = self.models.recognizer.start();
+        let mut agc = Agc::default();
+        for chunk in audio.chunks(CHUNK) {
+            let mut chunk = chunk.to_vec();
+            agc.apply(&mut chunk);
+            utterance.accept(&chunk);
+        }
+        utterance.finish();
+        let mut words = Vec::new();
+        while let Some(heard) = utterance.decode(
+            &self.models.recognizer,
+            self.models.opencc.as_ref(),
+            Capture::default(),
+            0,
+            (true, false, true),
+        ) {
+            words = heard;
+        }
+        words
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Carry out a command. Returns true for `stop`.
+    fn run_command(&mut self, sink: &mut impl Sink, command: Command) -> bool {
+        let Command::Edit(intent) = command else {
+            return true;
+        };
+        match self.policy.edit(intent) {
+            Ok(op) => {
+                self.deliver(sink, Some(op));
+                if let Some(reason) = self.policy.refusal() {
+                    eprintln!("\r\x1b[K{reason}");
+                }
+            }
+            Err(reason) => eprintln!("\r\x1b[K{reason}"),
+        }
+        false
+    }
+
+    /// Testing: say `text` as if it had been recognized, and end the utterance.
+    fn say(&mut self, sink: &mut impl Sink, text: &str) {
+        let moved = self.focus_change(sink);
+        self.deliver(sink, moved);
+        let capture = self.policy.capture();
+        let now = self.samples_fed * 1_000 / u64::from(SAMPLE_RATE);
+        let words = text
+            .split_whitespace()
+            .map(|word| Word {
+                text: word.into(),
+                timestamps: None,
+                first_seen: now,
+            })
+            .collect();
+        let op = self.policy.handle(Event::Hypothesis(capture, words));
+        self.deliver(sink, op);
+        let op = self.policy.handle(Event::Endpoint(capture.generation));
+        self.generation = self.policy.capture().generation;
+        self.deliver(sink, op);
     }
 }
 
@@ -348,8 +587,7 @@ fn apply(sink: &mut impl Sink, op: &TextOp) -> SinkAck {
             String::new()
         }
         TextOpKind::Commit { stable, rest } => {
-            // The core's editor ids are X11 window ids, so they fit in u32.
-            if let Err((typed, reason)) = sink.type_text(op.editor as u32, stable) {
+            if let Err((typed, reason)) = sink.type_text(op.editor, stable) {
                 eprintln!("\r\x1b[Ktyping stopped: {reason}");
                 return SinkAck::Fail {
                     seq,
@@ -362,11 +600,20 @@ fn apply(sink: &mut impl Sink, op: &TextOp) -> SinkAck {
             stable.clone()
         }
         TextOpKind::Erase { .. } | TextOpKind::Reinsert { .. } | TextOpKind::Key(_) => {
-            return SinkAck::Fail {
-                seq,
-                delivered_prefix: String::new(),
-                reason: "not supported yet".into(),
-            };
+            if let Err(reason) = sink.edit(op.editor, &op.kind) {
+                eprintln!("\r\x1b[K{reason}");
+                return SinkAck::Fail {
+                    seq,
+                    delivered_prefix: String::new(),
+                    reason,
+                };
+            }
+            match &op.kind {
+                TextOpKind::Erase { expected, .. } => eprintln!("\r\x1b[Kerased: {expected:?}"),
+                TextOpKind::Reinsert { text, .. } => eprintln!("\r\x1b[Kput back: {text:?}"),
+                _ => eprintln!("\r\x1b[Kline break"),
+            }
+            String::new()
         }
     };
     SinkAck::Ack { seq, delivered }
@@ -380,20 +627,29 @@ fn show_tail(text: &str) {
     let _ = std::io::stderr().flush();
 }
 
-fn dictate(mut options: Options, model: Option<PathBuf>) -> Result<()> {
+fn dictate(mut options: Options, model: Option<PathBuf>, feed: Option<PathBuf>) -> Result<()> {
     let quit = Arc::new(AtomicBool::new(false));
     let flag = quit.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
     let mut models = Models::load(options, model.as_deref(), true)?;
     let mut x = X11::connect()?;
     x.grab_hotkeys()?;
+    if let Err(e) = x.watch_command_key() {
+        eprintln!("no command key: {e}");
+    }
+    if let Err(e) = x.watch_accessibility() {
+        eprintln!(
+            "no accessibility bus ({e}): typed text can't be read back, so nothing can be erased"
+        );
+    }
+    let mut feed = feed.map(Feed::open).transpose()?;
     eprintln!("language: {} ({})", models.lang.name(), models.lang.code());
     eprintln!(
-        "ready: Ctrl+Shift+Space starts and stops dictation, Ctrl+Shift+L switches language, \
-         Ctrl+C quits"
+        "ready: Ctrl+Shift+Space starts and stops dictation, hold Right Ctrl for a command, \
+         Ctrl+Shift+L switches language, Ctrl+C quits"
     );
 
-    while run(&models, &mut x, &quit, options.punct)? {
+    while run(&models, &mut x, &quit, options.punct, feed.as_mut())? {
         let start = Instant::now();
         // Unload before loading, so that two recognizers are never in memory
         // at once (plan §1.5).
@@ -412,51 +668,122 @@ fn dictate(mut options: Options, model: Option<PathBuf>) -> Result<()> {
             start.elapsed().as_millis()
         );
         // Presses made while loading are not further switches.
-        x.hotkey_pressed()?;
+        x.keys()?;
     }
     Ok(())
 }
 
+/// Testing: lines appended to a file, read as they come.
+struct Feed {
+    reader: std::io::BufReader<std::fs::File>,
+    /// What the next command key press hears.
+    said: Option<String>,
+}
+
+impl Feed {
+    fn open(path: PathBuf) -> Result<Self> {
+        Ok(Self {
+            reader: std::io::BufReader::new(std::fs::File::open(path)?),
+            said: None,
+        })
+    }
+
+    /// The text to dictate, and sets what the command key will hear.
+    fn read(&mut self) -> Vec<String> {
+        let mut say = Vec::new();
+        let mut line = String::new();
+        while self.reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+            // A line still being written has no newline yet.
+            if !line.ends_with('\n') {
+                break;
+            }
+            match line.trim_end().split_once(' ') {
+                Some(("say", text)) => say.push(text.to_owned()),
+                Some(("cmd", text)) => self.said = Some(text.to_owned()),
+                _ => {}
+            }
+            line.clear();
+        }
+        say
+    }
+}
+
 /// Dictate in one language until the user quits (false) or asks for the next
 /// language (true).
-fn run(models: &Models, x: &mut X11, quit: &AtomicBool, punct: punct::Backend) -> Result<bool> {
+fn run(
+    models: &Models,
+    x: &mut X11,
+    quit: &AtomicBool,
+    punct: punct::Backend,
+    mut feed: Option<&mut Feed>,
+) -> Result<bool> {
     let mut session: Option<(Session, Mic)> = None;
     let mut switch = false;
     while !switch && !quit.load(Ordering::Relaxed) {
-        match x.hotkey_pressed()? {
-            Some(Hotkey::Toggle) => {
-                if let Some(active) = session.take() {
-                    stop(active, x)?;
-                } else {
-                    let window = x.focused();
-                    if window == 0 {
-                        eprintln!("can't type here: no focused window");
+        for key in x.keys()? {
+            match key {
+                KeyEvent::Hotkey(Hotkey::Toggle) => {
+                    if let Some(active) = session.take() {
+                        stop(active, x)?;
                     } else {
-                        match Mic::open() {
-                            Ok(mic) => {
-                                session = Some((Session::new(models, window, x), mic));
-                                eprintln!("dictation on, typing into window {window:#x}");
+                        let window = x.focused();
+                        if window == 0 {
+                            eprintln!("can't type here: no focused window");
+                        } else {
+                            match Mic::open() {
+                                Ok(mic) => {
+                                    x.refresh_focus();
+                                    session =
+                                        Some((Session::new(models, Sink::focused(x), x), mic));
+                                    eprintln!("dictation on, typing into window {window:#x}");
+                                }
+                                Err(e) => eprintln!("cannot open the microphone: {e}"),
                             }
-                            Err(e) => eprintln!("cannot open the microphone: {e}"),
                         }
                     }
                 }
-            }
-            Some(Hotkey::NextLanguage) => {
-                if matches!(punct, punct::Backend::English) {
-                    eprintln!("can't switch language: --punct en is English only");
-                } else {
-                    switch = true;
+                KeyEvent::Hotkey(Hotkey::NextLanguage) => {
+                    if matches!(punct, punct::Backend::English) {
+                        eprintln!("can't switch language: --punct en is English only");
+                    } else {
+                        switch = true;
+                    }
+                }
+                KeyEvent::CmdDown => {
+                    if let Some((active, _)) = &mut session {
+                        active.command_down(x);
+                    }
+                }
+                KeyEvent::CmdUp { used } => {
+                    let Some((active, _)) = &mut session else {
+                        continue;
+                    };
+                    let said = feed.as_mut().and_then(|feed| feed.said.take());
+                    match active.command_up(x, used, said) {
+                        _ if used => {}
+                        Some(command) => {
+                            if active.run_command(x, command) {
+                                stop(session.take().unwrap(), x)?;
+                            }
+                        }
+                        // Nothing is typed: the words were for us, not the document.
+                        None if active.command.is_none() => eprintln!("\r\x1b[KNot a command"),
+                        None => {}
+                    }
                 }
             }
-            None => {}
         }
-        if let Some((active, mic)) = &mut session
-            && !active.push(x, mic.read(false))
-        {
-            session = None;
-            x.restore_keymap()?;
-            eprintln!("\r\x1b[Kdictation off after a typing failure");
+        if let Some((active, mic)) = &mut session {
+            if let Some(feed) = feed.as_mut() {
+                for text in feed.read() {
+                    active.say(x, &text);
+                }
+            }
+            if !active.push(x, mic.read(false)) {
+                session = None;
+                x.restore_keymap()?;
+                eprintln!("\r\x1b[Kdictation off after a typing failure");
+            }
         }
         sleep(Duration::from_millis(10));
     }
@@ -478,19 +805,19 @@ fn stop((session, mut mic): (Session, Mic), x: &mut X11) -> Result<()> {
 
 /// A sink that collects the text, for `--transcribe`.
 #[derive(Default)]
-struct Transcript(HashMap<u32, String>);
+struct Transcript(HashMap<u64, String>);
 
 impl Sink for Transcript {
-    fn focused(&self) -> u32 {
+    fn focused(&self) -> u64 {
         1
     }
 
-    fn type_text(&mut self, window: u32, text: &str) -> std::result::Result<(), (usize, String)> {
-        self.0.entry(window).or_default().push_str(text);
+    fn type_text(&mut self, editor: u64, text: &str) -> std::result::Result<(), (usize, String)> {
+        self.0.entry(editor).or_default().push_str(text);
         Ok(())
     }
 
-    fn typed_before(&self, _window: u32) -> &str {
+    fn typed_before(&self, _editor: u64) -> &str {
         ""
     }
 }
@@ -631,6 +958,7 @@ fn parse_options(args: &mut Vec<std::ffi::OsString>) -> Option<Options> {
         punct: punct::Backend::Multi,
         translate_to: None,
         allow_unvalidated: false,
+        plain: false,
     };
     while let Some(
         flag @ ("--lang" | "--script" | "--punct" | "--translate-to" | "--allow-unvalidated"),
@@ -666,14 +994,25 @@ fn parse_options(args: &mut Vec<std::ffi::OsString>) -> Option<Options> {
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
-    let Some(options) = parse_options(&mut args) else {
+    // For tests: where to read what to dictate (and its words are typed as given).
+    let feed = args
+        .iter()
+        .position(|arg| arg == "--test-feed")
+        .filter(|&at| at + 1 < args.len());
+    let feed = feed.map(|at| {
+        let path = PathBuf::from(args.remove(at + 1));
+        args.remove(at);
+        path
+    });
+    let Some(mut options) = parse_options(&mut args) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    options.plain = feed.is_some();
     let punct = options.punct;
     let result = match args.as_slice() {
-        [] => dictate(options, None),
-        [flag, dir] if flag == "--model" => dictate(options, Some(dir.into())),
+        [] => dictate(options, None, feed),
+        [flag, dir] if flag == "--model" => dictate(options, Some(dir.into()), feed),
         [flag] if flag == "--punctuate" => punctuate(punct, false),
         [flag] if flag == "--translate" && options.translate_to.is_some() => {
             translate_lines(options, options.translate_to.unwrap())
@@ -707,6 +1046,60 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use talktype_core::{Intent, Language};
+
+    /// Every Chinese phrase, said in Taiwan or Hong Kong characters (as the
+    /// recognizer's output is converted before it is typed), is still the
+    /// command: OpenCC brings it back to Simplified before matching.
+    #[test]
+    fn chinese_phrases_match_in_every_script_the_dictation_types() {
+        for (language, file, forms) in [
+            (Language::Mandarin, "zh.toml", ["s2tw.json", "s2t.json"]),
+            (Language::Cantonese, "yue.toml", ["s2hk.json", "s2t.json"]),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../commands")
+                .join(file);
+            let phrases: Vec<String> = std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .flat_map(|line| {
+                    line.split('"')
+                        .skip(1)
+                        .step_by(2)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert!(phrases.len() > 20);
+            let commands = commands(if language == Language::Mandarin {
+                Lang::Zh
+            } else {
+                Lang::Yue
+            })
+            .unwrap();
+            for form in forms {
+                let script = OpenCc::open(form).unwrap();
+                for phrase in &phrases {
+                    let said = script.convert(&phrase.replace("{n}", "3")).unwrap();
+                    let heard = commands.parse(&said);
+                    assert!(
+                        heard.is_some(),
+                        "{language:?} {form}: {said:?} (from {phrase:?})"
+                    );
+                    if phrase.contains("{n}") {
+                        assert_eq!(heard, Some(Command::Edit(Intent::DeleteWords(3))));
+                    }
+                }
+            }
         }
     }
 }

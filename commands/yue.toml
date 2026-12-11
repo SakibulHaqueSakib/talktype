@@ -1,0 +1,13 @@
+# Exact voice-command phrases, Cantonese (plan §4.4), in standard written
+# Chinese. Draft by the build agent: a native speaker has not checked it yet.
+# Write phrases in Simplified characters: what is heard is converted to
+# Simplified (OpenCC) before it is matched. Chinese numerals become digits.
+reviewed = false
+
+delete_word = ["删除一个词", "删除上一个词", "删走一个词", "删除词"]
+delete_words = ["删除{n}个词", "删走{n}个词", "删除最后{n}个词"]
+delete_segment = ["删除嗰个", "删走嗰个", "删除嗰句", "删除呢句", "删除那个"]
+undo = ["还原", "撤销", "撤销嗰个"]
+new_line = ["换行", "新一行", "下一行"]
+new_paragraph = ["新段落", "另起一段"]
+stop = ["停止听写", "停止收音", "停止聆听"]

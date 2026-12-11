@@ -1,4 +1,5 @@
-//! X11: the focused window, the toggle hotkey, and typing with XTest.
+//! X11: the focused window, the toggle hotkey, the command key, and typing
+//! with XTest.
 
 use std::collections::HashMap;
 use std::thread::sleep;
@@ -6,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ConnectionExt as _, GrabMode, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, ModMask, Window,
@@ -14,10 +16,16 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use crate::Result;
+use crate::a11y::{self, A11y};
+use talktype_core::{Key, TextOpKind};
 
 const SPACE: u32 = 0x20;
 const L: u32 = 0x6c;
 const SHIFT_L: u32 = 0xffe1;
+const CONTROL_R: u32 = 0xffe4;
+const RETURN: u32 = 0xff0d;
+/// XInput2's "all master devices".
+const ALL_MASTER: xinput::DeviceId = 1;
 const CORE_KEYBOARD: u16 = 0x100;
 /// Time for clients to reload the keymap before the remapped key arrives.
 const REMAP_SETTLE: Duration = Duration::from_millis(30);
@@ -42,6 +50,19 @@ pub enum Hotkey {
     Toggle,
     /// Ctrl+Shift+L: switch to the next language.
     NextLanguage,
+}
+
+/// What the keyboard did that this program cares about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEvent {
+    Hotkey(Hotkey),
+    /// Right Ctrl went down: the command key (plan §3.8).
+    CmdDown,
+    /// Right Ctrl came up. `used` means another key was pressed while it was
+    /// held, so it was a shortcut and not a command.
+    CmdUp {
+        used: bool,
+    },
 }
 
 /// The server's core keyboard mapping.
@@ -149,14 +170,19 @@ pub struct X11 {
     active_window: u32,
     space: u8,
     l: u8,
+    /// The command key, if the keyboard has one.
+    control_r: Option<u8>,
+    return_key: u8,
+    cmd_down: bool,
+    cmd_used: bool,
+    a11y: Option<A11y>,
     remap: Remap,
     /// When the last key was sent.
     last_key: Instant,
     /// The last text typed into each window.
-    // ponytail: X11 cannot read the field back, so a session started after the
-    // user moved the caret or cleared the field still adds a space. Fix with
-    // AT-SPI read-back (plan §4.5).
-    typed: HashMap<Window, String>,
+    // ponytail: a session started after the user moved the caret or cleared
+    // the field still adds a space. Seed from the AT-SPI text instead.
+    typed: HashMap<u64, String>,
 }
 
 impl X11 {
@@ -177,6 +203,11 @@ impl X11 {
             active_window,
             space: 0,
             l: 0,
+            control_r: None,
+            return_key: 0,
+            cmd_down: false,
+            cmd_used: false,
+            a11y: None,
             last_key: Instant::now(),
             typed: HashMap::new(),
             remap: Remap {
@@ -190,7 +221,57 @@ impl X11 {
             .find(SPACE, &[])
             .ok_or("no space key on this keyboard")?;
         (this.l, _) = keymap.find(L, &[]).ok_or("no L key on this keyboard")?;
+        (this.return_key, _) = keymap
+            .find(RETURN, &[])
+            .ok_or("no Return key on this keyboard")?;
+        this.control_r = keymap.find(CONTROL_R, &[]).map(|(code, _)| code);
         Ok(this)
+    }
+
+    /// Start seeing Right Ctrl press and release, as XInput2 raw events: they
+    /// come to us and to nobody else's expense, so Ctrl shortcuts keep working
+    /// in every app (a grab would take the key away from them).
+    pub fn watch_command_key(&mut self) -> Result<()> {
+        let version = self.conn.xinput_xi_query_version(2, 0)?.reply()?;
+        if version.major_version < 2 {
+            return Err("the X server has no XInput 2".into());
+        }
+        self.conn
+            .xinput_xi_select_events(
+                self.root,
+                &[xinput::EventMask {
+                    deviceid: ALL_MASTER,
+                    mask: vec![
+                        xinput::XIEventMask::RAW_KEY_PRESS | xinput::XIEventMask::RAW_KEY_RELEASE,
+                    ],
+                }],
+            )?
+            .check()?;
+        if self.control_r.is_none() {
+            return Err("no Right Ctrl on this keyboard".into());
+        }
+        Ok(())
+    }
+
+    /// Connect to the accessibility bus. Without it nothing is read back, so
+    /// nothing is ever erased.
+    pub fn watch_accessibility(&mut self) -> std::result::Result<(), String> {
+        self.a11y = Some(A11y::connect()?);
+        Ok(())
+    }
+
+    /// Look for the focused accessible object afresh.
+    pub fn refresh_focus(&self) {
+        if let Some(a11y) = &self.a11y {
+            a11y.refresh();
+        }
+    }
+
+    /// The focused editor: the window, and the accessible object in it that
+    /// has focus. Two fields of one window are two editors.
+    pub fn editor(&self) -> u64 {
+        let object = self.a11y.as_ref().map_or(0, A11y::focus);
+        u64::from(self.focused()) | u64::from(object) << 32
     }
 
     /// The window the window manager reports as focused, or 0.
@@ -232,25 +313,55 @@ impl X11 {
         Ok(())
     }
 
-    /// The hotkey pressed since the last call, if any. Waits for its release,
-    /// so that key repeat does not trigger it again.
-    pub fn hotkey_pressed(&self) -> Result<Option<Hotkey>> {
-        let mut pressed = None;
+    /// What the keyboard did since the last call. A hotkey waits for its
+    /// release, so that key repeat does not trigger it again.
+    pub fn keys(&mut self) -> Result<Vec<KeyEvent>> {
+        let mut keys = Vec::new();
+        let mut hotkey = false;
         while let Some(event) = self.conn.poll_for_event()? {
             if let Event::KeyPress(key) = event {
-                pressed = Some(if key.detail == self.l {
+                hotkey = true;
+                keys.push(KeyEvent::Hotkey(if key.detail == self.l {
                     Hotkey::NextLanguage
                 } else {
                     Hotkey::Toggle
-                });
+                }));
+            } else {
+                self.command_key(&event, &mut keys);
             }
         }
-        if pressed.is_some() {
+        if hotkey {
             // Still held after the timeout is not fatal: typing waits again.
             let _ = self.wait_released();
-            while self.conn.poll_for_event()?.is_some() {}
+            // What is left is the hotkey's key repeat. The command key's
+            // events are not.
+            while let Some(event) = self.conn.poll_for_event()? {
+                self.command_key(&event, &mut keys);
+            }
         }
-        Ok(pressed)
+        Ok(keys)
+    }
+
+    /// Track Right Ctrl through its raw events. Any other key pressed while it
+    /// is held makes it a shortcut (Ctrl+C), not a command.
+    fn command_key(&mut self, event: &Event, keys: &mut Vec<KeyEvent>) {
+        let is_command_key = |raw_detail: u32| self.control_r == Some(raw_detail as u8);
+        match event {
+            Event::XinputRawKeyPress(raw) if is_command_key(raw.detail) => {
+                if !self.cmd_down {
+                    (self.cmd_down, self.cmd_used) = (true, false);
+                    keys.push(KeyEvent::CmdDown);
+                }
+            }
+            Event::XinputRawKeyPress(_) => self.cmd_used |= self.cmd_down,
+            Event::XinputRawKeyRelease(raw) if is_command_key(raw.detail) && self.cmd_down => {
+                self.cmd_down = false;
+                keys.push(KeyEvent::CmdUp {
+                    used: self.cmd_used,
+                });
+            }
+            _ => {}
+        }
     }
 
     /// Type `text` into `window`. On failure, returns how many bytes of
@@ -525,25 +636,68 @@ impl Drop for X11 {
     }
 }
 
+impl X11 {
+    /// Press Shift+Enter in `window`.
+    fn shift_enter(&mut self, window: u32) -> Result<()> {
+        self.wait_released()?;
+        if self.focused() != window {
+            return Err("focus changed".into());
+        }
+        let keymap = self.keymap()?;
+        let (shift, _) = keymap
+            .find(SHIFT_L, &self.remap.scratch)
+            .ok_or("no Shift key")?;
+        self.key(KEY_PRESS_EVENT, shift)?;
+        self.key(KEY_PRESS_EVENT, self.return_key)?;
+        self.key(KEY_RELEASE_EVENT, self.return_key)?;
+        self.key(KEY_RELEASE_EVENT, shift)?;
+        self.sync()?;
+        self.last_key = Instant::now();
+        Ok(())
+    }
+}
+
 impl crate::Sink for X11 {
-    fn focused(&self) -> u32 {
-        X11::focused(self)
+    fn focused(&self) -> u64 {
+        self.editor()
     }
 
-    fn type_text(&mut self, window: u32, text: &str) -> std::result::Result<(), (usize, String)> {
-        let result = X11::type_text(self, window, text);
+    fn type_text(&mut self, editor: u64, text: &str) -> std::result::Result<(), (usize, String)> {
+        let result = X11::type_text(self, editor as u32, text);
         let sent = match &result {
             Ok(()) => text,
             Err((bytes, _)) => &text[..*bytes],
         };
         if !sent.is_empty() {
-            self.typed.insert(window, sent.to_owned());
+            self.typed.insert(editor, sent.to_owned());
         }
         result
     }
 
-    fn typed_before(&self, window: u32) -> &str {
-        self.typed.get(&window).map_or("", String::as_str)
+    fn typed_before(&self, editor: u64) -> &str {
+        self.typed.get(&editor).map_or("", String::as_str)
+    }
+
+    fn read_back(&mut self, editor: u64, ledger: &str, cover: usize) -> String {
+        let token = (editor >> 32) as u32;
+        self.a11y
+            .as_mut()
+            .map_or_else(String::new, |a11y| a11y.read_back(token, ledger, cover))
+    }
+
+    fn edit(&mut self, editor: u64, op: &TextOpKind) -> std::result::Result<(), String> {
+        let token = (editor >> 32) as u32;
+        let Some(a11y) = self.a11y.as_mut() else {
+            return Err(a11y::UNSUPPORTED.into());
+        };
+        match op {
+            TextOpKind::Erase { expected, .. } => a11y.erase(token, expected),
+            TextOpKind::Reinsert { text, after } => a11y.reinsert(token, text, after),
+            TextOpKind::Key(Key::ShiftEnter) => {
+                self.shift_enter(editor as u32).map_err(|e| e.to_string())
+            }
+            _ => Err("not an edit".into()),
+        }
     }
 }
 

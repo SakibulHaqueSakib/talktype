@@ -1,0 +1,23 @@
+# Exact voice-command phrases, Bengali (plan §4.4). Draft by the build agent:
+# a native speaker has not checked it yet. Number words and Bengali digits
+# become ASCII digits, and "টি", "টা", "টো" after a number are one suffix.
+reviewed = false
+
+delete_word = [
+  "শব্দ মুছুন",
+  "শেষ শব্দ মুছুন",
+  "শব্দ মুছো",
+  "একটি শব্দ মুছুন",
+]
+delete_words = [
+  "{n}টি শব্দ মুছুন",
+  "{n}টা শব্দ মুছো",
+  "{n} শব্দ মুছুন",
+  "শেষ {n}টি শব্দ মুছুন",
+  "শেষ {n}টা শব্দ মুছো",
+]
+delete_segment = ["ওটা মুছুন", "ওটা মুছো", "ওটা মুছে ফেলুন", "এটা মুছুন", "সেটা মুছুন"]
+undo = ["আনডু", "আগের অবস্থায় ফিরুন", "ফিরিয়ে আনুন"]
+new_line = ["নতুন লাইন", "নিউ লাইন"]
+new_paragraph = ["নতুন অনুচ্ছেদ", "নতুন প্যারাগ্রাফ"]
+stop = ["শোনা বন্ধ করুন", "ডিক্টেশন বন্ধ করুন", "লেখা বন্ধ করুন"]

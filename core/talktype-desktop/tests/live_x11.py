@@ -10,8 +10,15 @@ English gets the detailed checks; then one clip in each of the five languages
 then translation mode: en→es, en→zh, es→en, switching while translating, and
 the refusal of Cantonese.
 
-Needs: a release build, all models, Xvfb, python3-gi (GTK 3), pactl, pw-play,
-xmodmap, uconv.
+Also, on a private session bus with its own accessibility bus (AT-SPI), the
+G8 checks of plan §4.5 for erase on X11: voice commands (hold Right Ctrl) that
+delete words and segments, undo, and break lines, in all five scripts, in GTK
+text views; and the refusals, which must leave the text alone. Dictated text and
+commands are fed through `--test-feed`, so that the text is known; one check
+holds the command key over real speech. --only-g8 runs just these.
+
+Needs: a release build, all models, Xvfb, dbus-daemon, at-spi2-core,
+python3-gi (GTK 3), pactl, pw-play, xmodmap, uconv.
 Run: /usr/bin/python3 core/talktype-desktop/tests/live_x11.py [--latency N]
 --latency N also times N clips, from end of speech to the last text appearing
 in the window, against plan gate G1's bars, in each of --modes (default
@@ -27,6 +34,7 @@ import ast
 import ctypes
 import os
 import re
+import shutil
 import signal
 import statistics
 import struct
@@ -152,8 +160,19 @@ xvfb = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd)], pass_fds=[write_f
                         stderr=subprocess.DEVNULL)
 os.close(write_fd)
 os.environ.update(DISPLAY=":" + os.read(read_fd, 16).decode().strip(),
-                  GDK_BACKEND="x11", GTK_IM_MODULE="gtk-im-context-simple", NO_AT_BRIDGE="1")
+                  GDK_BACKEND="x11", GTK_IM_MODULE="gtk-im-context-simple")
 os.environ.pop("WAYLAND_DISPLAY", None)
+os.environ.pop("NO_AT_BRIDGE", None)
+os.environ.pop("AT_SPI_BUS_ADDRESS", None)
+# A private session bus, and so a private accessibility bus: the activated
+# at-spi-bus-launcher puts its socket under this daemon's XDG_RUNTIME_DIR.
+bus_dir = tempfile.mkdtemp(prefix="talktype-test-bus-")
+os.chmod(bus_dir, 0o700)
+bus_read, bus_write = os.pipe()
+session_bus = subprocess.Popen(["dbus-daemon", "--session", "--nofork", f"--print-address={bus_write}"],
+                               pass_fds=[bus_write], env={**os.environ, "XDG_RUNTIME_DIR": bus_dir})
+os.close(bus_write)
+os.environ["DBUS_SESSION_BUS_ADDRESS"] = os.read(bus_read, 256).decode().strip()
 modules, processes = [], []
 try:
     import gi
@@ -367,11 +386,367 @@ try:
         print(f"     switching through all five, Spanish dictated: {peak(child)}")
         quit(child)
 
+    # --- G8: verified erase on X11 (plan §4.5, §8) ---
+    CONTROL_R = 0xffe4
+
+    def command_key(seconds=0.4, during=None, used=False):
+        """Hold Right Ctrl for a while, as a person speaking a command would."""
+        code = x11.XKeysymToKeycode(display, CONTROL_R)
+        xtst.XTestFakeKeyEvent(display, code, 1, 0)
+        x11.XFlush(display)
+        pump(seconds / 2)
+        if during:
+            during()
+        if used:
+            press(0x63)  # Ctrl+C: a shortcut, not a command
+        pump(seconds / 2)
+        xtst.XTestFakeKeyEvent(display, code, 0, 0)
+        x11.XFlush(display)
+        pump(0.2)
+
+    def new_editor(fields=1):
+        """A fresh window (so a fresh editor for the program) and its text view(s)."""
+        window = Gtk.Window()
+        window.set_default_size(600, 200)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        views = [Gtk.TextView() for _ in range(fields)]
+        for view in views:
+            view.set_wrap_mode(Gtk.WrapMode.WORD)
+            box.pack_start(view, True, True, 0)
+        window.add(box)
+        window.show_all()
+        pump(0.5)
+        return [(window, view) for view in views]
+
+    def focus_view(target):
+        focus(target)
+        pump(0.3)
+
+    class Live:
+        """One talktype-dictate, fed words to dictate and commands to hear."""
+
+        RESULT = re.compile(r"erased:|put back:|line break|Can't|Nothing to|Wait:|Not a command|"
+                            r"only \d+ confirmed|dictation off")
+
+        def __init__(self, *args):
+            self.feed_path = tempfile.NamedTemporaryFile(suffix=".feed", delete=False).name
+            self.child, self.output = start(*args, "--test-feed", self.feed_path)
+
+        def send(self, line):
+            with open(self.feed_path, "a") as feed:
+                feed.write(line + "\n")
+
+        def begin(self):
+            hotkey()
+            wait(lambda: "dictation on" in self.output(), 10)
+
+        def say(self, words):
+            typed = self.output().count("typed:")
+            self.send("say " + words)
+            wait(lambda: self.output().count("typed:") > typed, 20)
+            pump(0.3)
+
+        def command(self, phrase, expect_result=True, **keys):
+            """Hold the command key over `phrase`; the log it produced."""
+            mark = len(self.output())
+            self.send("cmd " + phrase)
+            pump(0.2)
+            command_key(**keys)
+            if expect_result:
+                wait(lambda: self.RESULT.search(self.output()[mark:]), 15)
+            pump(0.5)
+            return self.output()[mark:]
+
+    stats = dict(erases=0, erased_ok=0, refusals=0, refused_ok=0, wrong=0)
+
+    def erase_case(name, target, live, phrase, wanted, **keys):
+        """A valid erase, which must leave exactly `wanted`."""
+        before = text(target)
+        log = live.command(phrase, **keys)
+        after = text(target)
+        stats["erases"] += 1
+        ok = after == wanted
+        stats["erased_ok"] += ok
+        stats["wrong"] += (not ok) and after != before
+        check(name, ok, f"before {before!r}\n     after  {after!r}\n     wanted {wanted!r}\n     log {log!r}")
+        return after
+
+    def erase_shape(name, target, live, phrase, shorter):
+        """A valid erase of text whose words are the dictionary's (Chinese): what is
+        left must be a shorter start of what was there, and a little must go."""
+        before = text(target)
+        log = live.command(phrase)
+        after = text(target)
+        stats["erases"] += 1
+        ok = before.startswith(after) and 0 < len(before) - len(after) <= shorter
+        stats["erased_ok"] += ok
+        stats["wrong"] += (not ok) and after != before
+        check(name, ok, f"before {before!r}\n     after  {after!r}\n     log {log!r}")
+        return after
+
+    def refuse_case(name, target, live, phrase, message, **keys):
+        """A command that must be refused, with `message`, and change nothing."""
+        before = text(target)
+        log = live.command(phrase, **keys)
+        after = text(target)
+        stats["refusals"] += 1
+        ok = after == before and re.search(message, log)
+        stats["refused_ok"] += bool(ok)
+        stats["wrong"] += after != before
+        check(name, bool(ok), f"before {before!r}\n     after  {after!r}\n     log {log!r}")
+
+    # Per language: two utterances, the native command phrases (as recognized: the
+    # Cantonese ones in Traditional characters), and whether words are spaces.
+    G8_LANGUAGES = {
+        "en": dict(say=["Hello brave", "new world."], del1="delete word", del2="delete two words",
+                   segment="delete that", undo="undo", line="new line", many="delete 20 words"),
+        "bn": dict(say=["আমি বাংলায়", "ব্যবহার করি সংস্কৃতি।"], del1="শব্দ মুছুন", del2="দুটি শব্দ মুছুন",
+                   segment="ওটা মুছুন", undo="আনডু", line="নতুন লাইন", many="২০টি শব্দ মুছুন"),
+        "es": dict(say=["¿Cómo estás", "hoy amigo?"], del1="Borrar palabra.", del2="borra dos palabras",
+                   segment="borra eso", undo="deshacer", line="nueva línea", many="borra veinte palabras"),
+        "zh": dict(say=["今天 天气", "很好 我们 去 公园"], del1="删除一个词", del2="删除两个词",
+                   segment="删除那个", undo="撤销", line="换行", many="删除二十个词"),
+        "yue": dict(say=["今日 天氣", "好好 我哋 去 公園"], del1="刪走一個詞", del2="刪走兩個詞",
+                    segment="刪走嗰個", undo="還原", line="換行", many="刪除二十個詞"),
+    }
+
+    def g8_language(lang, spec):
+        live = Live("--lang", lang)
+        spaced = lang not in ("zh", "yue")
+        join = (lambda parts: " ".join(parts)) if spaced else (lambda parts: "".join(p.replace(" ", "") for p in parts))
+        first, second = spec["say"]
+        [target] = new_editor()
+        focus_view(target)
+        live.begin()
+        refuse_case(f"{lang}: erase with nothing typed is refused", target, live, spec["del1"], r"Nothing to erase")
+        refuse_case(f"{lang}: undo with nothing to undo is refused", target, live, spec["undo"], r"Nothing to undo")
+        live.say(first)
+        live.say(second)
+        whole = text(target)
+        check(f"{lang}: the two utterances are typed as one text", whole == join([first, second]),
+              f"{whole!r}")
+        refuse_case(f"{lang}: asking for more words than there are is refused", target, live, spec["many"],
+                    r"only \d+ confirmed")
+        if spaced:
+            words = whole.split(" ")
+            one = erase_case(f"{lang}: delete word", target, live, spec["del1"], " ".join(words[:-1]))
+            two = erase_case(f"{lang}: delete two words", target, live, spec["del2"], " ".join(words[:-3]))
+            back2 = erase_case(f"{lang}: undo puts the two words back", target, live, spec["undo"], one)
+            erase_case(f"{lang}: undo puts the last word back", target, live, spec["undo"], whole)
+        else:
+            one = erase_shape(f"{lang}: delete word", target, live, spec["del1"], 6)
+            two = erase_shape(f"{lang}: delete two words", target, live, spec["del2"], 12)
+            erase_case(f"{lang}: undo puts the two words back", target, live, spec["undo"], one)
+            erase_case(f"{lang}: undo puts the last word back", target, live, spec["undo"], whole)
+        refuse_case(f"{lang}: nothing is left to undo", target, live, spec["undo"], r"Nothing to undo")
+        erase_case(f"{lang}: delete that takes the last utterance", target, live, spec["segment"],
+                   join([first]))
+        erase_case(f"{lang}: undo puts the utterance back", target, live, spec["undo"], whole)
+        erase_case(f"{lang}: new line", target, live, spec["line"], whole + "\n")
+        erase_case(f"{lang}: undo removes the line break", target, live, spec["undo"], whole)
+        erase_case(f"{lang}: delete that, delete that", target, live, spec["segment"], join([first]))
+        erase_case(f"{lang}: the first utterance too", target, live, spec["segment"], "")
+        check(f"{lang}: the ledger and the window agree all along (no 'text changed' refusal)",
+              "the text changed" not in live.output(), live.output()[-600:])
+        check(f"{lang}: quits cleanly", quit(live.child) == 0)
+
+    def g8():
+        print("\nG8: verified erase on X11 through AT-SPI")
+        for lang, spec in G8_LANGUAGES.items():
+            g8_language(lang, spec)
+
+        live = Live()
+        # An emoji ZWJ sequence stays whole.
+        [target] = new_editor()
+        focus_view(target)
+        live.begin()
+        family = "\U0001F468‍\U0001F469‍\U0001F467"
+        live.say(f"family {family} photo")
+        check("emoji: typed with the ZWJ sequence", text(target) == f"family {family} photo", repr(text(target)))
+        erase_case("emoji: delete word", target, live, "delete word", f"family {family}")
+        erase_case("emoji: delete word takes the whole sequence", target, live, "delete word", "family")
+        erase_case("emoji: undo", target, live, "undo", f"family {family}")
+        erase_case("emoji: undo again", target, live, "undo", f"family {family} photo")
+        erase_case("emoji: delete two words", target, live, "delete 2 words", "family")
+
+        # Two fields in one window: after the focus moves, what was typed in the
+        # first can't be erased from the second, nor from the first again.
+        a, b = new_editor(2)
+        focus_view(a)
+        live.say("Dictated in the first field.")
+        focus_view(b)
+        text_b = text(b)
+        refuse_case("focus change: delete that in the other field is refused", b, live, "delete that",
+                    r"Nothing to erase")
+        check("focus change: the first field is untouched", text(a) == "Dictated in the first field.", text(a))
+        live.say("Second field words.")
+        erase_case("focus change: what is typed in the new field is erasable there", b, live, "delete that", text_b)
+        focus_view(a)
+        refuse_case("focus change: back in the first field nothing is erasable", a, live, "delete that",
+                    r"Nothing to erase")
+
+        # What a person or an app did to the text since: all refused, nothing erased.
+        def scenario(name, change, message=r"Can't erase here: the text changed|Nothing to erase|can't be confirmed"):
+            [target] = new_editor()
+            focus_view(target)
+            live.say("Alpha beta gamma delta.")
+            buffer = target[1].get_buffer()
+            change(buffer)
+            pump(0.3)
+            refuse_case(f"changed since: {name}: delete word is refused", target, live, "delete word", message)
+            refuse_case(f"changed since: {name}: delete that is refused", target, live, "delete that", message)
+
+        scenario("the user typed at the caret", lambda buf: buf.insert_at_cursor("!"))
+        scenario("the caret moved to the start", lambda buf: buf.place_cursor(buf.get_start_iter()))
+        scenario("the caret moved back a word", lambda buf: buf.place_cursor(buf.get_iter_at_offset(11)))
+        scenario("a selection", lambda buf: buf.select_range(buf.get_iter_at_offset(6), buf.get_end_iter()))
+        scenario("the whole text selected", lambda buf: buf.select_range(buf.get_start_iter(), buf.get_end_iter()))
+
+        def autocorrect(buf):
+            buf.set_text("Alpha beta gamma Delta.")
+            buf.place_cursor(buf.get_end_iter())
+        scenario("an app changed a word (autocorrect)", autocorrect)
+
+        def deleted_tail(buf):
+            end = buf.get_end_iter()
+            start = buf.get_iter_at_offset(buf.get_char_count() - 6)
+            buf.delete(start, end)
+        scenario("the user deleted the tail", deleted_tail)
+
+        def emptied(buf):
+            buf.set_text("")
+        scenario("the user cleared the field", emptied)
+
+        # A field that can't be read back (a password field): typing works, erasing doesn't.
+        password_window = Gtk.Window()
+        entry = Gtk.Entry()
+        entry.set_visibility(False)
+        password_window.add(entry)
+        password_window.show_all()
+        pump(0.5)
+        window = password_window.get_window()
+        window.focus(0)
+        entry.grab_focus()
+        xid = ctypes.c_ulong(window.get_xid())
+        x11.XChangeProperty(display, x11.XDefaultRootWindow(display), active_window, 33, 32, 0,
+                            ctypes.byref(xid), 1)
+        x11.XFlush(display)
+        pump(0.6)
+        live.say("secret words")
+        check("unreadable field: the words are typed", entry.get_text() == "secret words", repr(entry.get_text()))
+        log = live.command("delete word")
+        check("unreadable field: delete word is refused, nothing erased",
+              entry.get_text() == "secret words" and re.search(r"can't be confirmed|use the app's Undo", log), log)
+        stats["refusals"] += 1
+        stats["refused_ok"] += entry.get_text() == "secret words"
+
+        # Not a command; a shortcut; stop.
+        [target] = new_editor()
+        focus_view(target)
+        live.say("Keep these words.")
+        refuse_case("not a command: other words are not typed", target, live, "the weather is nice today",
+                    r"Not a command")
+        refuse_case("not a command: near-miss phrase", target, live, "please delete that", r"Not a command")
+        refuse_case("not a command: a phrase with the wrong number", target, live, "delete 21 words",
+                    r"Not a command")
+        log = live.command("delete that", used=True, expect_result=False)
+        check("Right Ctrl with another key is a shortcut, not a command",
+              text(target) == "Keep these words." and "heard" not in log and "erased" not in log, log)
+        erase_case("a command still works after that", target, live, "delete that", "")
+        erase_case("undo after a shortcut", target, live, "undo", "Keep these words.")
+        # The command key is watched, not grabbed: Right Ctrl+A still reaches the app.
+        press(CONTROL_R, 0x61)
+        check("the command key does not steal Ctrl from the app: Right Ctrl+A selected all",
+              target[1].get_buffer().get_has_selection())
+
+        # New lines.
+        [target] = new_editor()
+        focus_view(target)
+        live.say("Dear Sam,")
+        erase_case("paragraph: new paragraph is two line breaks", target, live, "new paragraph", "Dear Sam,\n\n")
+        live.say("Hello.")
+        check("paragraph: dictation goes on after the break, without a space",
+              text(target) == "Dear Sam,\n\nHello.", repr(text(target)))
+        refuse_case("paragraph: undo can't remove a break that has text after it", target, live, "undo",
+                    r"Nothing to undo")
+        erase_case("paragraph: delete word leaves the breaks", target, live, "delete word", "Dear Sam,\n\n")
+        erase_case("paragraph: undo", target, live, "undo", "Dear Sam,\n\nHello.")
+
+        log = live.command("stop listening")
+        pump(0.5)
+        check("the stop command ends capture", "dictation off" in live.output()[-400:], log)
+        check("quits cleanly", quit(live.child) == 0)
+
+        # A translated segment is one segment.
+        live = Live("--translate-to", "es")
+        [target] = new_editor()
+        focus_view(target)
+        live.begin()
+        live.say("Good morning my friend.")
+        translated = text(target)
+        check("translation: the translation is typed", bool(translated) and translated != "Good morning my friend.",
+              repr(translated))
+        live.say("See you tomorrow.")
+        both = text(target)
+        check("translation: a second segment", both.startswith(translated) and len(both) > len(translated), repr(both))
+        erase_case("translation: delete that takes the last translated segment", target, live, "delete that",
+                   translated)
+        erase_case("translation: undo", target, live, "undo", both)
+        erase_case("translation: delete that, delete that", target, live, "delete that", translated)
+        erase_case("translation: the first translated segment", target, live, "delete that", "")
+        check("translation: quits cleanly", quit(live.child) == 0)
+
+        # Real speech: the command key commits what came before it, listens to
+        # what is said while it is down, and a non-command types nothing.
+        live = Live()
+        [target] = new_editor()
+        focus_view(target)
+        live.begin()
+        # The key goes down in the middle of a sentence: what was said so far is
+        # committed (and typed once the key is up), the rest goes to the parser.
+        player = subprocess.Popen(["pw-play", f"--target={SINK}", str(FLEURS / clips[0])])
+        pump(2.6)
+        mark = len(live.output())
+        held = {"before": text(target)}
+
+        def speak():
+            held["down"] = text(target)
+            wait(lambda: player.poll() is not None, 30)
+            held["up"] = text(target)
+        command_key(seconds=0.4, during=speak)
+        wait(lambda: "Not a command" in live.output()[mark:], 40)
+        pump(0.5)
+        typed_text = text(target)
+        print(f"     before the key: {held['before']!r}\n     key down:       {held['down']!r}\n"
+              f"     key up:         {held['up']!r}\n     after:          {typed_text!r}")
+        check("command key: nothing is typed while it is held",
+              held["down"] == held["up"], f"{held['down']!r} then {held['up']!r}")
+        check("command key: the words said before it are typed once it is up, and only those",
+              len(typed_text) > len(held["up"]) and "dinosaur" not in typed_text.lower()
+              and typed_text.lower().startswith(held["before"].lower()),
+              repr(typed_text))
+        check("command key: real speech that is not a command says so and types nothing",
+              "Not a command" in live.output()[mark:] and text(target) == typed_text,
+              live.output()[mark:])
+        check("command key: quits cleanly", quit(live.child) == 0)
+
+        rate = f"{stats['erased_ok']}/{stats['erases']}"
+        print(f"\nG8 on X11: valid erases that succeeded {rate}, refusals correct "
+              f"{stats['refused_ok']}/{stats['refusals']}, wrong deletions {stats['wrong']}")
+        check("G8: zero wrong deletions", stats["wrong"] == 0, str(stats))
+        check("G8: at least 90% of valid erases succeed", stats["erased_ok"] * 10 >= stats["erases"] * 9,
+              rate)
+
     def option(name, default):
         return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
 
     latency_clips = int(option("--latency", 0))
     latency_modes = option("--modes", "en,en:es,en:zh,es,zh").split(",")
+    clips = ["10471564175308895403.wav", "10492135991603561867.wav"]
+    references = read_references(FLEURS)
+    if "--only-g8" in sys.argv:
+        g8()
+        sys.exit(f"failed: {failures}" if failures else 0)
     if "--only-memory" in sys.argv:
         memory_runs()
         sys.exit(f"failed: {failures}" if failures else 0)
@@ -646,6 +1021,8 @@ try:
         check(f"allows it with --allow-unvalidated", "ready:" in output() and quit(child) == 0, output())
     check("keymap intact after translation", run("xmodmap", "-pke") == keymap_before)
 
+    g8()
+
     if latency_clips:
         latency(latency_clips, latency_modes)
 finally:
@@ -659,5 +1036,8 @@ finally:
               (run("pactl", "get-default-sink"), run("pactl", "get-default-source")) == defaults)
     xvfb.terminate()
     xvfb.wait()
+    session_bus.terminate()
+    session_bus.wait()
+    shutil.rmtree(bus_dir, ignore_errors=True)
 
 sys.exit(f"failed: {failures}" if failures else 0)

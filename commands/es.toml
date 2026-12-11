@@ -1,0 +1,28 @@
+# Exact voice-command phrases, Spanish (plan §4.4). Draft by the build agent:
+# a native speaker has not checked it yet. Accents are ignored when matching.
+reviewed = false
+
+delete_word = [
+  "borrar palabra",
+  "borra palabra",
+  "borrar la última palabra",
+  "borra la última palabra",
+  "eliminar palabra",
+  "elimina palabra",
+  "elimina la última palabra",
+  "borrar una palabra",
+  "borra una palabra",
+]
+delete_words = [
+  "borrar {n} palabras",
+  "borra {n} palabras",
+  "borra las últimas {n} palabras",
+  "eliminar {n} palabras",
+  "elimina {n} palabras",
+  "elimina las últimas {n} palabras",
+]
+delete_segment = ["borra eso", "borrar eso", "elimina eso", "eliminar eso", "tacha eso"]
+undo = ["deshacer", "deshaz", "deshacer eso", "deshaz eso"]
+new_line = ["nueva línea", "salto de línea"]
+new_paragraph = ["nuevo párrafo", "nuevo parrafo"]
+stop = ["deja de escuchar", "para de escuchar", "detener dictado", "parar dictado", "detén el dictado"]
