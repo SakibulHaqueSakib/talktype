@@ -5,3 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+hound = "3.5"
+serde_json = "1"
+sherpa-onnx = "2.0.4"
