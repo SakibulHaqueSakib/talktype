@@ -11,7 +11,7 @@ mod translate;
 mod vad;
 mod x11;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -83,7 +83,8 @@ struct Options {
     plain: bool,
 }
 
-/// Wait for the command key's audio only this long (a key held on by mistake).
+/// The command key's audio is kept for this long. A longer hold is not a
+/// command (a key held on by mistake): it is not parsed, and not cut short.
 const MAX_COMMAND_S: usize = 15;
 
 /// Where committed text goes.
@@ -94,10 +95,10 @@ trait Sink {
     fn type_text(&mut self, editor: u64, text: &str) -> std::result::Result<(), (usize, String)>;
     /// The last text this sink typed into `editor`, or "".
     fn typed_before(&self, editor: u64) -> &str;
-    /// After typing: the longest tail of `ledger` that the editor shows right
-    /// before its caret, waiting until it covers `cover` bytes. "" when the
-    /// editor can't be read.
-    fn read_back(&mut self, _editor: u64, _ledger: &str, _cover: usize) -> String {
+    /// After typing `typed`: the longest tail of `ledger` that the editor
+    /// shows right before its caret as text of ours, where we put it. "" when
+    /// the editor can't be read, or the text is not where it should be.
+    fn read_back(&mut self, _editor: u64, _ledger: &str, _typed: &str) -> String {
         String::new()
     }
     /// A verified erase or reinsert, or a line break. Err says why not, and
@@ -191,15 +192,64 @@ struct Session<'a> {
     copies_shown: usize,
     /// While the command key is held.
     command: Option<CommandKey>,
+    /// Samples received so far: the index the next one will have.
+    consumed: u64,
+    /// The command key's edges not yet reached by the audio, as the index of
+    /// the sample each came before.
+    marks: VecDeque<(i64, Mark)>,
 }
+
+/// An edge of the command key, placed among the audio.
+#[derive(Debug)]
+enum Mark {
+    Down,
+    /// `said` is what the command says, in tests.
+    Up {
+        used: bool,
+        said: Option<String>,
+    },
+    /// The key's state was lost.
+    Cancel,
+}
+
+/// The edges that fall within the next `len` samples (the first of which has
+/// index `consumed`), taken off `marks`, each with the number of samples
+/// before it. An edge that is already behind us (it reached us late) comes
+/// first of all; one still ahead stays.
+fn take_marks(marks: &mut VecDeque<(i64, Mark)>, consumed: u64, len: usize) -> Vec<(usize, Mark)> {
+    let mut taken = Vec::new();
+    while let Some(&(at, _)) = marks.front() {
+        let cut = (at - consumed as i64).max(taken.last().map_or(0, |&(cut, _)| cut as i64));
+        if cut > len as i64 {
+            break;
+        }
+        taken.push((cut as usize, marks.pop_front().unwrap().1));
+    }
+    taken
+}
+
+/// What one press of the command key came to: a command, or why not.
+type Heard = std::result::Result<Command, &'static str>;
 
 /// What the command key collects while it is down.
 #[derive(Default)]
 struct CommandKey {
     audio: Vec<f32>,
+    /// More was said than is kept: not a command.
+    too_long: bool,
     /// The ops for the text before the key went down. Typing waits for the key
     /// to come up: Ctrl held down would turn typed text into shortcuts.
     held: Option<TextOp>,
+}
+
+impl CommandKey {
+    fn listen(&mut self, samples: Vec<f32>) {
+        if self.audio.len() + samples.len() > MAX_COMMAND_S * SAMPLE_RATE as usize {
+            self.too_long = true;
+        } else if !self.too_long {
+            self.audio.extend(samples);
+        }
+    }
 }
 
 impl<'a> Session<'a> {
@@ -227,17 +277,54 @@ impl<'a> Session<'a> {
             samples_fed: 0,
             copies_shown: 0,
             command: None,
+            consumed: 0,
+            marks: VecDeque::new(),
         }
     }
 
     /// Process newly captured audio. Returns false once typing has failed.
     fn push(&mut self, sink: &mut impl Sink, samples: Vec<f32>) -> bool {
-        // Audio heard while the command key is held goes only to the parser.
-        if let Some(command) = &mut self.command {
-            if command.audio.len() < MAX_COMMAND_S * SAMPLE_RATE as usize {
-                command.audio.extend(samples);
+        self.push_marked(sink, samples, Vec::new());
+        self.policy.failure().is_none()
+    }
+
+    /// Process newly captured audio, with the command key's edges (as the
+    /// index of the sample each came before, among everything captured): what
+    /// was captured while the key was held goes to the parser and never to
+    /// dictation, and what was captured around it goes to dictation. Returns
+    /// what each press that has ended came to.
+    fn push_marked(
+        &mut self,
+        sink: &mut impl Sink,
+        mut samples: Vec<f32>,
+        marks: Vec<(i64, Mark)>,
+    ) -> Vec<Heard> {
+        self.marks.extend(marks);
+        let mut heard = Vec::new();
+        let mut done = 0;
+        for (cut, mark) in take_marks(&mut self.marks, self.consumed, samples.len()) {
+            let before: Vec<f32> = samples[done..cut].to_vec();
+            done = cut;
+            if !before.is_empty() {
+                self.route(sink, before);
             }
-            return true;
+            match mark {
+                Mark::Down => self.command_down(sink),
+                Mark::Up { used, said } => heard.extend(self.command_up(sink, used, said)),
+                Mark::Cancel => self.command_cancel(sink),
+            }
+        }
+        self.route(sink, samples.split_off(done));
+        heard
+    }
+
+    /// Hand audio to the parser while the command key is held, else to
+    /// dictation.
+    fn route(&mut self, sink: &mut impl Sink, samples: Vec<f32>) {
+        self.consumed += samples.len() as u64;
+        if let Some(command) = &mut self.command {
+            command.listen(samples);
+            return;
         }
         let moved = self.focus_change(sink);
         self.deliver(sink, moved);
@@ -247,7 +334,6 @@ impl<'a> Session<'a> {
             let chunk: Vec<f32> = self.audio.drain(..CHUNK).collect();
             self.feed(sink, chunk);
         }
-        self.policy.failure().is_none()
     }
 
     /// Type any translation that has arrived. With `wait`, all that are due.
@@ -349,11 +435,13 @@ impl<'a> Session<'a> {
 
     /// Flush the remaining audio, ending with `last`, and type everything left.
     fn stop(mut self, sink: &mut impl Sink, last: Vec<f32>) {
+        // What was captured while the command key was held is not dictation,
+        // stopping or not.
+        self.push_marked(sink, last, Vec::new());
         // The key is not held any more: what it held back is typed.
         if let Some(command) = self.command.take() {
             self.deliver(sink, command.held);
         }
-        self.push(sink, last);
         let rest = std::mem::take(&mut self.audio);
         if !rest.is_empty() && self.policy.failure().is_none() {
             self.feed(sink, rest);
@@ -430,11 +518,13 @@ impl<'a> Session<'a> {
         let event = match &op.kind {
             TextOpKind::Commit { stable, .. } => Event::Verified {
                 editor,
-                tail: sink.read_back(editor, self.policy.ledger(), stable.len()),
+                seq: op.seq,
+                tail: sink.read_back(editor, self.policy.ledger(), stable),
             },
             TextOpKind::Key(_) => Event::Verified {
                 editor,
-                tail: sink.read_back(editor, self.policy.ledger(), 1),
+                seq: op.seq,
+                tail: sink.read_back(editor, self.policy.ledger(), "\n"),
             },
             TextOpKind::Erase { range, .. } => Event::EditConfirmed {
                 after: before[..range.start].to_owned(),
@@ -496,16 +586,30 @@ impl<'a> Session<'a> {
         sink: &mut impl Sink,
         used: bool,
         said: Option<String>,
-    ) -> Option<Command> {
+    ) -> Option<Heard> {
         let command = self.command.take()?;
         self.deliver(sink, command.held);
         self.poll_translation(sink, true);
         if used {
             return None;
         }
+        if command.too_long {
+            return Some(Err("Command key held too long: nothing run"));
+        }
         let heard = said.unwrap_or_else(|| self.hear(&command.audio));
         eprintln!("\r\x1b[Kheard: {heard:?}");
-        self.models.commands.parse(&heard)
+        // Nothing is typed: the words were for us, not the document.
+        Some(self.models.commands.parse(&heard).ok_or("Not a command"))
+    }
+
+    /// What the command key did can't be known: its audio is dropped, and
+    /// nothing runs.
+    fn command_cancel(&mut self, sink: &mut impl Sink) {
+        if let Some(command) = self.command.take() {
+            self.deliver(sink, command.held);
+            self.poll_translation(sink, true);
+            eprintln!("\r\x1b[KCommand cancelled: the state of the key was lost");
+        }
     }
 
     /// What the recognizer makes of the audio, as one line of text.
@@ -720,7 +824,52 @@ fn run(
     let mut session: Option<(Session, Mic)> = None;
     let mut switch = false;
     while !switch && !quit.load(Ordering::Relaxed) {
-        for key in x.keys()? {
+        let keys = x.keys()?;
+        // The audio, and the command key's edges among it, come before any
+        // hotkey: what was said before one belongs to the session it ends.
+        let (mut stop_now, mut failed) = (false, false);
+        if let Some((active, mic)) = &mut session {
+            if let Some(feed) = feed.as_mut() {
+                for text in feed.read() {
+                    active.say(x, &text);
+                }
+            }
+            let marks = keys
+                .iter()
+                .filter_map(|key| {
+                    let at = |at| mic.index_at(at).unwrap_or(active.consumed as i64);
+                    Some(match *key {
+                        KeyEvent::CmdDown(when) => (at(when), Mark::Down),
+                        KeyEvent::CmdUp { used, at: when } => {
+                            let said = feed.as_mut().and_then(|feed| feed.said.take());
+                            (at(when), Mark::Up { used, said })
+                        }
+                        KeyEvent::CmdCancel => (at(Instant::now()), Mark::Cancel),
+                        KeyEvent::Hotkey(_) => return None,
+                    })
+                })
+                .collect();
+            for heard in active.push_marked(x, mic.read(false), marks) {
+                match heard {
+                    Ok(command) => {
+                        if active.run_command(x, command) {
+                            stop_now = true;
+                            break;
+                        }
+                    }
+                    Err(why) => eprintln!("\r\x1b[K{why}"),
+                }
+            }
+            failed = active.policy.failure().is_some();
+        }
+        if failed {
+            session = None;
+            x.restore_keymap()?;
+            eprintln!("\r\x1b[Kdictation off after a typing failure");
+        } else if stop_now {
+            stop(session.take().unwrap(), x)?;
+        }
+        for key in keys {
             match key {
                 KeyEvent::Hotkey(Hotkey::Toggle) => {
                     if let Some(active) = session.take() {
@@ -749,40 +898,8 @@ fn run(
                         switch = true;
                     }
                 }
-                KeyEvent::CmdDown => {
-                    if let Some((active, _)) = &mut session {
-                        active.command_down(x);
-                    }
-                }
-                KeyEvent::CmdUp { used } => {
-                    let Some((active, _)) = &mut session else {
-                        continue;
-                    };
-                    let said = feed.as_mut().and_then(|feed| feed.said.take());
-                    match active.command_up(x, used, said) {
-                        _ if used => {}
-                        Some(command) => {
-                            if active.run_command(x, command) {
-                                stop(session.take().unwrap(), x)?;
-                            }
-                        }
-                        // Nothing is typed: the words were for us, not the document.
-                        None if active.command.is_none() => eprintln!("\r\x1b[KNot a command"),
-                        None => {}
-                    }
-                }
-            }
-        }
-        if let Some((active, mic)) = &mut session {
-            if let Some(feed) = feed.as_mut() {
-                for text in feed.read() {
-                    active.say(x, &text);
-                }
-            }
-            if !active.push(x, mic.read(false)) {
-                session = None;
-                x.restore_keymap()?;
-                eprintln!("\r\x1b[Kdictation off after a typing failure");
+                // Placed among the audio above.
+                KeyEvent::CmdDown(_) | KeyEvent::CmdUp { .. } | KeyEvent::CmdCancel => {}
             }
         }
         sleep(Duration::from_millis(10));
@@ -1058,6 +1175,50 @@ mod tests {
     /// Every Chinese phrase, said in Taiwan or Hong Kong characters (as the
     /// recognizer's output is converted before it is typed), is still the
     /// command: OpenCC brings it back to Simplified before matching.
+    #[test]
+    fn audio_is_split_at_the_command_keys_edges_and_only_there() {
+        let mark = |at| (at, Mark::Down);
+        let cuts = |marks: &[i64], consumed, len| {
+            let mut marks: VecDeque<_> = marks.iter().copied().map(mark).collect();
+            let taken: Vec<usize> = take_marks(&mut marks, consumed, len)
+                .into_iter()
+                .map(|(cut, _)| cut)
+                .collect();
+            (taken, marks.len())
+        };
+        // Both edges among this read: the hold is the part between them.
+        assert_eq!(cuts(&[1_000, 3_000], 0, 4_000), (vec![1_000, 3_000], 0));
+        // Indexes count from the first sample ever, not from this read.
+        assert_eq!(cuts(&[5_000, 6_500], 4_000, 4_000), (vec![1_000, 2_500], 0));
+        // An edge at the very end or start of a read belongs to it.
+        assert_eq!(cuts(&[4_000], 0, 4_000), (vec![4_000], 0));
+        assert_eq!(cuts(&[4_000], 4_000, 4_000), (vec![0], 0));
+        // The release is still ahead of the audio that has arrived: it waits,
+        // and what has arrived stays in the hold.
+        assert_eq!(cuts(&[1_000, 9_000], 0, 4_000), (vec![1_000], 1));
+        // Edges that reached us late (behind the audio already taken) apply
+        // at once, in order.
+        assert_eq!(cuts(&[-50, 200, 100], 1_000, 500), (vec![0, 0, 0], 0));
+        // No edges: all of it goes where it was going.
+        assert_eq!(cuts(&[], 0, 4_000), (vec![], 0));
+    }
+
+    #[test]
+    fn a_hold_that_is_too_long_is_not_kept_as_a_prefix() {
+        let second = vec![0.0; SAMPLE_RATE as usize];
+        let mut held = CommandKey::default();
+        for _ in 0..MAX_COMMAND_S {
+            held.listen(second.clone());
+        }
+        assert!(!held.too_long);
+        assert_eq!(held.audio.len(), MAX_COMMAND_S * SAMPLE_RATE as usize);
+        held.listen(second.clone());
+        assert!(held.too_long);
+        // Once over, later audio is not appended either.
+        held.listen(vec![0.0; 1]);
+        assert_eq!(held.audio.len(), MAX_COMMAND_S * SAMPLE_RATE as usize);
+    }
+
     #[test]
     fn chinese_phrases_match_in_every_script_the_dictation_types() {
         for (language, file, forms) in [

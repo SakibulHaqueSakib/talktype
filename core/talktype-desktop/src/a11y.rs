@@ -1,7 +1,19 @@
 //! Verified edits on X11 through AT-SPI (plan §4.5, X11 row): the focused
 //! object is the editor, its Text interface is what is read back, and
 //! EditableText does the deleting and inserting. Nothing here sends a key.
+//!
+//! Text counts as ours only where we put it. After every op of ours the sink
+//! records where the text ended (caret, character count), and an erase or an
+//! undo is allowed only if the editor still looks exactly like that record:
+//! same object, same caret, same count, same text before the caret. AT-SPI has
+//! no compare-and-set, so the application is also watched: every focus event
+//! and every text change we did not cause moves a generation counter, and a
+//! record from an earlier generation is refused. The window that is left is
+//! the time between the last re-check and the mutation reaching the
+//! application (milliseconds): a change made in it can't be seen.
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
@@ -9,22 +21,30 @@ use std::time::{Duration, Instant};
 
 use atspi::events::{Event, ObjectEvents};
 use atspi::proxy::{
-    accessible::AccessibleProxy, editable_text::EditableTextProxy, text::TextProxy,
+    accessible::AccessibleProxy, application::ApplicationProxy, editable_text::EditableTextProxy,
+    text::TextProxy,
 };
 use atspi::zbus::proxy::CacheProperties;
-use atspi::{AccessibilityConnection, Interface, ObjectRefOwned, Role, State};
+use atspi::{AccessibilityConnection, Interface, ObjectRefOwned, Operation, Role, State};
 use futures_lite::{StreamExt as _, future::block_on};
+use talktype_core::commands::is_grapheme_boundary;
 
 /// The messages of plan §4.5.
 pub const CHANGED: &str = "Can't erase here: the text changed";
 pub const UNSUPPORTED: &str = "Can't erase in this app; use the app's Undo";
+/// An edit was sent and what happened to it is not known.
+pub const UNCERTAIN: &str = "Can't tell whether it was erased: check the text";
 
 /// One call to an application that may be busy or gone.
 const CALL: Duration = Duration::from_millis(1500);
 /// How long a typed or edited text may take to show up in the application.
 const SETTLE: Duration = Duration::from_millis(1000);
-/// How much text before the caret is read back to verify: the ledger's tail.
+/// How much text before the caret is read back to verify, at least.
 const WINDOW: i32 = 4096;
+/// Text read before an erased range, so that its first cluster is whole.
+const CONTEXT: i32 = 256;
+/// Text read after the caret, to see that an erase leaves no cluster in two.
+const AFTER: i32 = 16;
 /// Looking for the focused object stops here.
 const MAX_NODES: usize = 3000;
 
@@ -44,16 +64,31 @@ impl Obj {
     }
 }
 
-/// The objects seen so far, numbered from 1, and which one has focus.
-// ponytail: grows by one entry per distinct focused widget; bound it if a
-// session ever runs for days.
-#[derive(Default)]
-struct Focus {
-    objects: Vec<Obj>,
-    focused: Option<usize>,
+/// A text change the focused object reported, in characters of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Change {
+    insert: bool,
+    at: i32,
+    len: i32,
 }
 
-impl Focus {
+/// What the listener thread learns, for the thread that edits.
+#[derive(Default)]
+struct Shared {
+    /// The objects seen so far, numbered from 1.
+    // ponytail: grows by one entry per distinct focused widget; bound it if a
+    // session ever runs for days.
+    objects: Vec<Obj>,
+    focused: Option<usize>,
+    /// Moves on every focus event and every text change that was not ours.
+    generation: u64,
+    /// Changes of the focused object that no op of ours has claimed yet.
+    changes: Vec<Change>,
+    /// Per application (bus name): whether its offsets are validated.
+    toolkits: HashMap<String, bool>,
+}
+
+impl Shared {
     fn token(&mut self, object: Obj) -> u32 {
         let at = self
             .objects
@@ -65,31 +100,55 @@ impl Focus {
             });
         at as u32 + 1
     }
+
+    /// Something other than us touched the focus or the text.
+    fn moved(&mut self) {
+        self.generation += 1;
+        self.changes.clear();
+    }
+
+    fn focus(&mut self, object: Obj, on: bool) {
+        if on {
+            let token = self.token(object);
+            self.focused = Some(token as usize - 1);
+        } else if self.focused.is_some_and(|at| self.objects[at] == object) {
+            self.focused = None;
+        }
+        self.moved();
+    }
+
+    fn is_focused(&self, object: &Obj) -> bool {
+        self.focused.is_some_and(|at| self.objects[at] == *object)
+    }
 }
 
 /// What the editor shows around the caret.
 struct Snapshot {
-    /// Up to `WINDOW` characters before the caret.
+    /// Up to the window's worth of characters before the caret.
     before: String,
+    /// There is more text before `before`.
+    truncated: bool,
     caret: i32,
     count: i32,
     selections: i32,
 }
 
-/// The text just before the caret as an erase left it, so that an undo can
-/// check nothing has moved since. One for each erase that core can undo, the
-/// last on top (core undoes in that order).
-struct Erased {
+/// Where our text ends in an editor, as of our last op there.
+struct Owned {
     object: Obj,
+    generation: u64,
     caret: i32,
     count: i32,
-    before: String,
+    /// How many characters before the caret are ours, without a gap.
+    chars: usize,
 }
 
 pub struct A11y {
     connection: AccessibilityConnection,
-    focus: Arc<Mutex<Focus>>,
-    erased: Vec<Erased>,
+    shared: Arc<Mutex<Shared>>,
+    owned: Option<Owned>,
+    /// The generation when the typing in flight began.
+    typing: Option<u64>,
 }
 
 fn timed<T>(call: impl Future<Output = Result<T, String>>) -> Result<T, String> {
@@ -103,41 +162,60 @@ fn text_error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// GTK 3 counts characters in code points, which is what the checks here
+/// assume. Other toolkits count differently (Qt, UTF-16) or have not been
+/// tried: they are read, never edited.
+fn validated_toolkit(name: &str, version: &str) -> bool {
+    name.eq_ignore_ascii_case("gtk") && version.split('.').next() == Some("3")
+}
+
 impl A11y {
-    /// Connect to the accessibility bus and start following the focus.
+    /// Connect to the accessibility bus and start following the focus and the
+    /// text of the focused object.
     pub fn connect() -> Result<Self, String> {
         let connection = block_on(AccessibilityConnection::new()).map_err(text_error)?;
         block_on(connection.register_event::<atspi::events::object::StateChangedEvent>())
             .map_err(text_error)?;
-        let focus = Arc::new(Mutex::new(Focus::default()));
-        let (listener, shared) = (connection.clone(), focus.clone());
+        block_on(connection.register_event::<atspi::events::object::TextChangedEvent>())
+            .map_err(text_error)?;
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (listener, state) = (connection.clone(), shared.clone());
         std::thread::spawn(move || {
             block_on(async {
                 let mut events = std::pin::pin!(listener.event_stream());
                 while let Some(event) = events.next().await {
-                    let Ok(Event::Object(ObjectEvents::StateChanged(change))) = event else {
+                    let Ok(Event::Object(event)) = event else {
                         continue;
                     };
-                    if change.state != State::Focused {
-                        continue;
-                    }
-                    let Some(object) = Obj::new(&change.item) else {
-                        continue;
-                    };
-                    let mut focus = shared.lock().unwrap();
-                    if change.enabled {
-                        let token = focus.token(object);
-                        focus.focused = Some(token as usize - 1);
-                    } else if focus.focused.is_some_and(|at| focus.objects[at] == object) {
-                        focus.focused = None;
+                    match event {
+                        ObjectEvents::StateChanged(change) if change.state == State::Focused => {
+                            if let Some(object) = Obj::new(&change.item) {
+                                state.lock().unwrap().focus(object, change.enabled);
+                            }
+                        }
+                        ObjectEvents::TextChanged(change) => {
+                            let Some(object) = Obj::new(&change.item) else {
+                                continue;
+                            };
+                            let mut state = state.lock().unwrap();
+                            if state.is_focused(&object) {
+                                state.changes.push(Change {
+                                    insert: change.operation == Operation::Insert,
+                                    at: change.start_pos,
+                                    len: change.length,
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                 }
             })
         });
         let this = Self {
             connection,
-            focus,
-            erased: Vec::new(),
+            shared,
+            owned: None,
+            typing: None,
         };
         this.refresh();
         Ok(this)
@@ -145,17 +223,18 @@ impl A11y {
 
     /// The focused object's number, or 0 when none is known.
     pub fn focus(&self) -> u32 {
-        let focus = self.focus.lock().unwrap();
-        focus.focused.map_or(0, |at| at as u32 + 1)
+        let state = self.shared.lock().unwrap();
+        state.focused.map_or(0, |at| at as u32 + 1)
     }
 
     /// Look for the focused object from the top, for when it was focused
     /// before this program was listening.
     pub fn refresh(&self) {
         if let Ok(Some(found)) = timed(self.find_focused()) {
-            let mut focus = self.focus.lock().unwrap();
-            let token = focus.token(found);
-            focus.focused = Some(token as usize - 1);
+            let mut state = self.shared.lock().unwrap();
+            if !state.is_focused(&found) {
+                state.focus(found, true);
+            }
         }
     }
 
@@ -245,15 +324,17 @@ impl A11y {
             .map_err(text_error)
     }
 
+    /// The object behind `token`, if it is the one that has focus.
     fn object(&self, token: u32) -> Option<Obj> {
-        let focus = self.focus.lock().unwrap();
-        // The editor is the object that has focus, and still does.
+        let state = self.shared.lock().unwrap();
         let at = (token as usize).checked_sub(1)?;
-        (focus.focused == Some(at)).then(|| focus.objects[at].clone())
+        (state.focused == Some(at)).then(|| state.objects[at].clone())
     }
 
-    /// The focused object must be an editable, non-password text field.
-    async fn check_field(&self, object: &Obj, editing: bool) -> Result<(), String> {
+    /// The focused object must be a non-password text field (editable, when
+    /// `editing`). Returns whether its toolkit is one whose offsets are
+    /// validated; editing needs that.
+    async fn check_field(&self, object: &Obj, editing: bool) -> Result<bool, String> {
         let accessible = self.accessible(object).await?;
         let interfaces = accessible.get_interfaces().await.map_err(text_error)?;
         if !interfaces.contains(Interface::Text)
@@ -264,18 +345,53 @@ impl A11y {
         if accessible.get_role().await.map_err(text_error)? == Role::PasswordText {
             return Err(UNSUPPORTED.into());
         }
+        let validated = self.validated(&accessible).await;
+        if editing && !validated {
+            return Err(UNSUPPORTED.into());
+        }
         let state = accessible.get_state().await.map_err(text_error)?;
         if !state.contains(State::Focused) || (editing && !state.contains(State::Editable)) {
             return Err(CHANGED.into());
         }
-        Ok(())
+        Ok(validated)
     }
 
-    async fn snapshot(&self, text: &TextProxy<'_>) -> Result<Snapshot, String> {
+    /// Whether the application of `object` is a validated toolkit (cached).
+    async fn validated(&self, object: &AccessibleProxy<'_>) -> bool {
+        let Ok(app) = object.get_application().await else {
+            return false;
+        };
+        let Some(app) = Obj::new(&app) else {
+            return false;
+        };
+        if let Some(known) = self.shared.lock().unwrap().toolkits.get(&app.bus) {
+            return *known;
+        }
+        let found = async {
+            let proxy = ApplicationProxy::builder(self.connection.connection())
+                .destination(app.bus.clone())
+                .and_then(|b| b.path(app.path.clone()))
+                .map_err(text_error)?
+                .cache_properties(CacheProperties::No)
+                .build()
+                .await
+                .map_err(text_error)?;
+            let name = proxy.toolkit_name().await.map_err(text_error)?;
+            let version = proxy.version().await.map_err(text_error)?;
+            Ok::<_, String>(validated_toolkit(&name, &version))
+        }
+        .await
+        .unwrap_or(false);
+        self.shared.lock().unwrap().toolkits.insert(app.bus, found);
+        found
+    }
+
+    /// `window` characters (at least) before the caret.
+    async fn snapshot(&self, text: &TextProxy<'_>, window: i32) -> Result<Snapshot, String> {
         let caret = text.caret_offset().await.map_err(text_error)?;
         let count = text.character_count().await.map_err(text_error)?;
         let selections = text.get_n_selections().await.map_err(text_error)?;
-        let start = (caret - WINDOW).max(0);
+        let start = (caret - window).max(0);
         let before = if caret > start {
             text.get_text(start, caret).await.map_err(text_error)?
         } else {
@@ -283,154 +399,23 @@ impl A11y {
         };
         Ok(Snapshot {
             before,
+            truncated: start > 0,
             caret,
             count,
             selections,
         })
     }
 
-    /// The longest tail of `ledger` that the editor shows right before the
-    /// caret, once at least `cover` bytes of it do (or after a second).
-    /// Reading it back is what makes typed text erasable.
-    pub fn read_back(&mut self, token: u32, ledger: &str, cover: usize) -> String {
-        let Some(object) = self.object(token) else {
-            return String::new();
-        };
-        let start = Instant::now();
-        loop {
-            let tail = timed(async {
-                self.check_field(&object, false).await?;
-                let text = self.text(&object).await?;
-                let seen = self.snapshot(&text).await?;
-                Ok(common_tail(ledger, &seen.before))
-            });
-            // A field that can't be read is not worth waiting for.
-            if tail.as_ref().is_err_and(|e| e == UNSUPPORTED) {
-                return String::new();
-            }
-            let tail = tail.unwrap_or_default();
-            if tail.len() >= cover.min(ledger.len()) || start.elapsed() > SETTLE {
-                return tail;
-            }
-            sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// Delete `expected`, which must be the text right before the caret, with
-    /// no selection and the same field in focus; then read back that exactly
-    /// that much is gone.
-    pub fn erase(&mut self, token: u32, expected: &str) -> Result<(), String> {
-        let object = self.object(token).ok_or(UNSUPPORTED)?;
-        let erased = timed(async {
-            self.check_field(&object, true).await?;
-            let text = self.text(&object).await?;
-            let before = self.snapshot(&text).await?;
-            let n = expected.chars().count() as i32;
-            if before.selections != 0 || n > before.caret || !before.before.ends_with(expected) {
-                return Err(CHANGED.into());
-            }
-            let editable = self.editable(&object).await?;
-            if !editable
-                .delete_text(before.caret - n, before.caret)
-                .await
-                .map_err(text_error)?
-            {
-                return Err(CHANGED.into());
-            }
-            let kept = &before.before[..before.before.len() - expected.len()];
-            self.settled(&text, |after| {
-                after.caret == before.caret - n
-                    && after.count == before.count - n
-                    && after.selections == 0
-                    && after.before.ends_with(kept)
-            })
-            .await
-        });
-        let after = erased?;
-        // Core undoes a removed line break by typing nothing back.
-        if !expected.chars().all(|c| c == '\n') {
-            // ponytail: entries core forgot stay below the top until the cap.
-            if self.erased.len() >= 64 {
-                self.erased.remove(0);
-            }
-            self.erased.push(Erased {
-                object,
-                caret: after.caret,
-                count: after.count,
-                before: after.before,
-            });
-        }
-        Ok(())
-    }
-
-    /// Put `text` back where an erase took it from: nothing may have moved
-    /// since, and `after` (the ledger then) must be right before the caret.
-    pub fn reinsert(&mut self, token: u32, text: &str, after: &str) -> Result<(), String> {
-        let object = self.object(token).ok_or(UNSUPPORTED)?;
-        let erased = self.erased.last().ok_or(CHANGED)?;
-        if erased.object != object {
-            return Err(CHANGED.into());
-        }
-        let done = timed(async {
-            self.check_field(&object, true).await?;
-            let proxy = self.text(&object).await?;
-            let now = self.snapshot(&proxy).await?;
-            if now.selections != 0
-                || now.caret != erased.caret
-                || now.count != erased.count
-                || now.before != erased.before
-                || !now.before.ends_with(after_tail(after, &now.before))
-            {
-                return Err(CHANGED.into());
-            }
-            let m = text.chars().count() as i32;
-            let editable = self.editable(&object).await?;
-            // Toolkits differ on whether `length` counts bytes or characters;
-            // -1 means all, in every one that has an opinion.
-            if !editable
-                .insert_text(now.caret, text, -1)
-                .await
-                .map_err(text_error)?
-            {
-                return Err(CHANGED.into());
-            }
-            let wanted = [erased.before.as_str(), text].concat();
-            let done = self
-                .settled(&proxy, |seen| {
-                    seen.count == now.count + m
-                        && seen.selections == 0
-                        && seen.before.ends_with(&wanted)
-                })
-                .await;
-            if done.is_ok() {
-                return Ok(());
-            }
-            // Some toolkits leave the caret before inserted text.
-            let _ = proxy.set_caret_offset(now.caret + m).await;
-            self.settled(&proxy, |seen| {
-                seen.caret == now.caret + m
-                    && seen.count == now.count + m
-                    && seen.selections == 0
-                    && seen.before.ends_with(&wanted)
-            })
-            .await
-            .map(drop)
-        });
-        if done.is_ok() {
-            self.erased.pop();
-        }
-        done
-    }
-
     /// Re-read until `done` says the editor looks as it should, or give up.
     async fn settled(
         &self,
         text: &TextProxy<'_>,
+        window: i32,
         done: impl Fn(&Snapshot) -> bool,
     ) -> Result<Snapshot, String> {
         let start = Instant::now();
         loop {
-            let seen = self.snapshot(text).await?;
+            let seen = self.snapshot(text, window).await?;
             if done(&seen) {
                 return Ok(seen);
             }
@@ -439,6 +424,361 @@ impl A11y {
             }
             async_io::Timer::after(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Nothing but ours has happened to the focused object since `generation`.
+    fn quiet(&self, object: &Obj, generation: u64) -> bool {
+        let state = self.shared.lock().unwrap();
+        state.generation == generation && state.changes.is_empty() && state.is_focused(object)
+    }
+
+    /// Typing (or a line break) is about to start. Whatever the focused
+    /// object did since our last op was not ours.
+    pub fn begin(&mut self) {
+        let mut state = self.shared.lock().unwrap();
+        if !state.changes.is_empty() {
+            state.moved();
+        }
+        self.typing = Some(state.generation);
+    }
+
+    /// The longest tail of `ledger` that is ours and that the editor shows
+    /// right before the caret, once `typed` (just typed) is in. Ours means
+    /// the text of this op, and what came before it only if this op started
+    /// exactly where our last one ended in the same editor. "" when it can't
+    /// be shown: then nothing typed so far is erasable.
+    pub fn read_back(&mut self, token: u32, ledger: &str, typed: &str) -> String {
+        let (object, generation) = (self.object(token), self.typing.take());
+        let owned = self.owned.take();
+        let (Some(object), Some(generation)) = (object, generation) else {
+            return String::new();
+        };
+        let n = typed.chars().count() as i32;
+        if n == 0 {
+            return String::new();
+        }
+        let validated = match timed(self.check_field(&object, false)) {
+            Ok(validated) => validated,
+            Err(_) => return String::new(),
+        };
+        let mut claimed = Claim::new(true, n, None);
+        if validated {
+            // The events of this op, and only those.
+            let start = Instant::now();
+            loop {
+                match claimed.poll(&self.shared, generation) {
+                    Poll::Done => break,
+                    Poll::Bad => return String::new(),
+                    Poll::Pending if start.elapsed() > SETTLE => {
+                        self.shared.lock().unwrap().moved();
+                        return String::new();
+                    }
+                    Poll::Pending => sleep(Duration::from_millis(20)),
+                }
+            }
+        }
+        let first = claimed.seen.first().map(|change| change.at);
+        let start = Instant::now();
+        let seen = loop {
+            let seen = timed(async {
+                let text = self.text(&object).await?;
+                self.snapshot(&text, WINDOW).await
+            });
+            let ready = seen.as_ref().is_ok_and(|seen| {
+                tail_agrees(&seen.before, seen.truncated, typed)
+                    && first.is_none_or(|at| seen.caret == at + n)
+            });
+            match seen {
+                Ok(seen) if ready => break seen,
+                _ if start.elapsed() > SETTLE => {
+                    if validated {
+                        self.shared.lock().unwrap().moved();
+                    }
+                    return String::new();
+                }
+                _ => sleep(Duration::from_millis(20)),
+            }
+        };
+        // What of the ledger the editor shows before the caret.
+        let mut chars = common_tail(ledger, &seen.before).chars().count();
+        if validated {
+            // Anything more that happened is not ours.
+            if !self.quiet(&object, generation) {
+                self.shared.lock().unwrap().moved();
+                return String::new();
+            }
+            // Our text reaches back only as far as our records are unbroken.
+            let first = first.unwrap_or(seen.caret - n);
+            chars = match owned {
+                Some(owned)
+                    if owned.object == object
+                        && owned.generation == generation
+                        && owned.caret == first
+                        && owned.count + n == seen.count =>
+                {
+                    chars.min(owned.chars + n as usize)
+                }
+                _ => chars.min(n as usize),
+            };
+            self.owned = Some(Owned {
+                object,
+                generation,
+                caret: seen.caret,
+                count: seen.count,
+                chars,
+            });
+        }
+        ledger
+            .chars()
+            .skip(ledger.chars().count() - chars)
+            .collect()
+    }
+
+    /// Delete `expected`, which must be the text of ours right before the
+    /// caret, with no selection and the same field in focus; then read back
+    /// that exactly that much is gone.
+    pub fn erase(&mut self, token: u32, expected: &str) -> Result<(), String> {
+        let object = self.object(token).ok_or(CHANGED)?;
+        let owned = self.owned.take();
+        let n = expected.chars().count() as i32;
+        let window = WINDOW.max(n + CONTEXT);
+        let dispatched = Cell::new(false);
+        let before = timed(async {
+            // First, whether this is a field we edit at all.
+            self.check_field(&object, true).await?;
+            let owned = owned.as_ref().ok_or(CHANGED)?;
+            let text = self.text(&object).await?;
+            let editable = self.editable(&object).await?;
+            let after = if owned.count > owned.caret {
+                text.get_text(owned.caret, owned.count.min(owned.caret + AFTER))
+                    .await
+                    .map_err(text_error)?
+            } else {
+                String::new()
+            };
+            // The last look before the mutation.
+            let before = self.snapshot(&text, window).await?;
+            let cut = before.before.len().checked_sub(expected.len());
+            let context = [before.before.as_str(), after.as_str()].concat();
+            if owned.object != object
+                || n as usize > owned.chars
+                || before.selections != 0
+                || before.caret != owned.caret
+                || before.count != owned.count
+                || before.caret < n
+                || !tail_agrees(&before.before, before.truncated, expected)
+                || !cut.is_some_and(|cut| {
+                    is_grapheme_boundary(&context, cut)
+                        && is_grapheme_boundary(&context, before.before.len())
+                })
+                || !self.quiet(&object, owned.generation)
+            {
+                return Err(CHANGED.into());
+            }
+            dispatched.set(true);
+            if !editable
+                .delete_text(before.caret - n, before.caret)
+                .await
+                .map_err(text_error)?
+            {
+                dispatched.set(false);
+                return Err(CHANGED.into());
+            }
+            Ok(before)
+        })
+        .map_err(|e| self.failed(&dispatched, e))?;
+        let owned = owned.expect("checked before the edit was sent");
+        let kept = &before.before[..before.before.len() - expected.len()];
+        let done = timed(async {
+            let text = self.text(&object).await?;
+            self.settled(&text, window, |after| {
+                after.caret == before.caret - n
+                    && after.count == before.count - n
+                    && after.selections == 0
+                    && tail_agrees(&after.before, after.truncated, kept)
+            })
+            .await
+        });
+        let mut claimed = Claim::new(false, n, Some((before.caret - n, before.caret)));
+        if done.is_err() || !self.claim(&mut claimed, owned.generation) {
+            return Err(self.failed(&Cell::new(true), UNCERTAIN.into()));
+        }
+        self.owned = Some(Owned {
+            caret: before.caret - n,
+            count: before.count - n,
+            chars: owned.chars - n as usize,
+            ..owned
+        });
+        Ok(())
+    }
+
+    /// Put `text` back where an erase took it from: nothing may have moved
+    /// since, and `after` (the ledger then) must be right before the caret.
+    pub fn reinsert(&mut self, token: u32, text: &str, after: &str) -> Result<(), String> {
+        let object = self.object(token).ok_or(CHANGED)?;
+        let owned = self.owned.take();
+        let m = text.chars().count() as i32;
+        let window = WINDOW.max(m + CONTEXT);
+        let dispatched = Cell::new(false);
+        let now = timed(async {
+            self.check_field(&object, true).await?;
+            let owned = owned.as_ref().ok_or(CHANGED)?;
+            let proxy = self.text(&object).await?;
+            let editable = self.editable(&object).await?;
+            // The last look before the mutation.
+            let now = self.snapshot(&proxy, window).await?;
+            if owned.object != object
+                || now.selections != 0
+                || now.caret != owned.caret
+                || now.count != owned.count
+                || !tail_agrees(&now.before, now.truncated, after)
+                || !self.quiet(&object, owned.generation)
+            {
+                return Err(CHANGED.into());
+            }
+            dispatched.set(true);
+            if !editable
+                // GTK 3 takes the length of the text in bytes.
+                .insert_text(now.caret, text, text.len() as i32)
+                .await
+                .map_err(text_error)?
+            {
+                dispatched.set(false);
+                return Err(CHANGED.into());
+            }
+            Ok(now)
+        })
+        .map_err(|e| self.failed(&dispatched, e))?;
+        let owned = owned.expect("checked before the edit was sent");
+        let wanted = [after, text].concat();
+        let done = timed(async {
+            let proxy = self.text(&object).await?;
+            let seen = self
+                .settled(&proxy, window, |seen| {
+                    seen.count == now.count + m && seen.selections == 0
+                })
+                .await?;
+            // Some toolkits leave the caret before inserted text.
+            if seen.caret != now.caret + m {
+                proxy
+                    .set_caret_offset(now.caret + m)
+                    .await
+                    .map_err(text_error)?;
+            }
+            self.settled(&proxy, window, |seen| {
+                seen.caret == now.caret + m
+                    && seen.count == now.count + m
+                    && seen.selections == 0
+                    && tail_agrees(&seen.before, seen.truncated, &wanted)
+            })
+            .await
+        });
+        let mut claimed = Claim::new(true, m, Some((now.caret, now.caret)));
+        if done.is_err() || !self.claim(&mut claimed, owned.generation) {
+            return Err(self.failed(&Cell::new(true), UNCERTAIN.into()));
+        }
+        self.owned = Some(Owned {
+            caret: now.caret + m,
+            count: now.count + m,
+            chars: owned.chars + m as usize,
+            ..owned
+        });
+        Ok(())
+    }
+
+    /// Wait for the events of our own edit, and for nothing else.
+    fn claim(&self, claim: &mut Claim, generation: u64) -> bool {
+        let start = Instant::now();
+        loop {
+            match claim.poll(&self.shared, generation) {
+                Poll::Done => return self.shared.lock().unwrap().changes.is_empty(),
+                Poll::Bad => return false,
+                Poll::Pending if start.elapsed() > SETTLE => {
+                    self.shared.lock().unwrap().moved();
+                    return false;
+                }
+                Poll::Pending => sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    /// An edit did not go through. After it was sent, its outcome is not
+    /// known; either way nothing recorded about the editor is good any more.
+    fn failed(&mut self, sent: &Cell<bool>, reason: String) -> String {
+        self.owned = None;
+        self.shared.lock().unwrap().moved();
+        if sent.get() { UNCERTAIN.into() } else { reason }
+    }
+}
+
+enum Poll {
+    Pending,
+    Done,
+    /// A change that is not ours, or a focus event.
+    Bad,
+}
+
+/// The change events one op of ours is going to cause.
+struct Claim {
+    insert: bool,
+    total: i32,
+    /// Deletes: the range they lie in. Inserts: where the first one is.
+    range: Option<(i32, i32)>,
+    seen: Vec<Change>,
+}
+
+impl Claim {
+    fn new(insert: bool, total: i32, range: Option<(i32, i32)>) -> Self {
+        Self {
+            insert,
+            total,
+            range,
+            seen: Vec::new(),
+        }
+    }
+
+    fn poll(&mut self, shared: &Mutex<Shared>, generation: u64) -> Poll {
+        let mut state = shared.lock().unwrap();
+        if state.generation != generation {
+            return Poll::Bad;
+        }
+        self.seen.append(&mut state.changes);
+        let sum: i32 = self.seen.iter().map(|change| change.len).sum();
+        let inside = |change: &Change| match (self.insert, self.range) {
+            (true, Some((at, _))) => self.seen.first().is_none_or(|first| first.at == at),
+            (false, Some((from, to))) => change.at >= from && change.at + change.len <= to,
+            _ => true,
+        };
+        let joined = self
+            .seen
+            .windows(2)
+            .all(|pair| !self.insert || pair[1].at == pair[0].at + pair[0].len);
+        if self
+            .seen
+            .iter()
+            .any(|change| change.insert != self.insert || change.len <= 0 || !inside(change))
+            || !joined
+            || sum > self.total
+        {
+            state.moved();
+            return Poll::Bad;
+        }
+        if sum == self.total {
+            Poll::Done
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Whether the text before the caret, as read (`seen`, which has everything
+/// before the caret unless `truncated`), ends with `expected`, even if that
+/// is longer than what was read: then what was read must be its end.
+fn tail_agrees(seen: &str, truncated: bool, expected: &str) -> bool {
+    if expected.chars().count() <= seen.chars().count() {
+        seen.ends_with(expected)
+    } else {
+        truncated && expected.ends_with(seen)
     }
 }
 
@@ -454,17 +794,6 @@ fn common_tail(ledger: &str, seen: &str) -> String {
     ledger.chars().skip(skip).collect()
 }
 
-/// The end of `after` that fits in the window `seen` was read with.
-fn after_tail<'a>(after: &'a str, seen: &str) -> &'a str {
-    let keep = seen.chars().count();
-    let skip = after.chars().count().saturating_sub(keep);
-    let at = after
-        .char_indices()
-        .nth(skip)
-        .map_or(after.len(), |(at, _)| at);
-    &after[at..]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,7 +805,94 @@ mod tests {
         assert_eq!(common_tail("Hello world", "Hello worle"), "");
         assert_eq!(common_tail("আমি ব্যবহার", "ব্যবহার"), "ব্যবহার");
         assert_eq!(common_tail("a", ""), "");
-        assert_eq!(after_tail("abcdef", "xyz"), "def");
-        assert_eq!(after_tail("ab", "xyz"), "ab");
+    }
+
+    #[test]
+    fn a_tail_longer_than_the_window_agrees_by_its_end() {
+        // Read in full: the expected text must be right there.
+        assert!(tail_agrees("xx abc", false, "abc"));
+        assert!(!tail_agrees("bc", false, "abc"));
+        // Read through a window that cuts it: only the end can be compared,
+        // and only when the window is a cut (not the start of the text).
+        assert!(tail_agrees("bc", true, "abc"));
+        assert!(!tail_agrees("xc", true, "abc"));
+        // Wide characters count once.
+        assert!(tail_agrees("😀b", true, "a😀b"));
+    }
+
+    #[test]
+    fn only_gtk_3_is_trusted_with_offsets() {
+        assert!(validated_toolkit("gtk", "3.24.41"));
+        assert!(validated_toolkit("GTK", "3.0"));
+        assert!(!validated_toolkit("GTK", "4.14.5"));
+        assert!(!validated_toolkit("Qt", "5.15.13"));
+        assert!(!validated_toolkit("gtk", ""));
+        assert!(!validated_toolkit("", "3.24"));
+    }
+
+    fn change(insert: bool, at: i32, len: i32) -> Change {
+        Change { insert, at, len }
+    }
+
+    /// What `Claim` says about changes that arrive for one op of ours.
+    fn verdict(mut claim: Claim, changes: &[Change], generation: u64) -> (bool, u64) {
+        let shared = Mutex::new(Shared {
+            generation: 7,
+            changes: changes.to_vec(),
+            ..Shared::default()
+        });
+        let done = matches!(claim.poll(&shared, generation), Poll::Done);
+        let moved = shared.lock().unwrap().generation;
+        (done, moved)
+    }
+
+    #[test]
+    fn only_the_inserts_of_our_own_typing_are_claimed() {
+        let typed = || Claim::new(true, 3, None);
+        // Three characters, one by one, or all at once.
+        assert_eq!(
+            verdict(
+                typed(),
+                &[change(true, 5, 1), change(true, 6, 1), change(true, 7, 1)],
+                7
+            ),
+            (true, 7)
+        );
+        assert_eq!(verdict(typed(), &[change(true, 5, 3)], 7), (true, 7));
+        // Not yet all there: wait.
+        assert_eq!(verdict(typed(), &[change(true, 5, 1)], 7), (false, 7));
+        // A gap, a delete, more than typed, a focus event: not ours.
+        for bad in [
+            vec![change(true, 5, 1), change(true, 9, 2)],
+            vec![change(false, 5, 1)],
+            vec![change(true, 5, 4)],
+            vec![change(true, 5, 1), change(false, 6, 1), change(true, 6, 1)],
+        ] {
+            assert_eq!(verdict(typed(), &bad, 7), (false, 8), "{bad:?}");
+        }
+        assert_eq!(verdict(typed(), &[change(true, 5, 3)], 6), (false, 7));
+    }
+
+    #[test]
+    fn an_erase_claims_deletes_inside_its_range_only() {
+        let erased = || Claim::new(false, 4, Some((10, 14)));
+        assert_eq!(verdict(erased(), &[change(false, 10, 4)], 7), (true, 7));
+        assert_eq!(
+            verdict(erased(), &[change(false, 10, 2), change(false, 10, 2)], 7),
+            (true, 7)
+        );
+        // Outside the range, or an insert (a replacement).
+        assert_eq!(verdict(erased(), &[change(false, 8, 4)], 7), (false, 8));
+        assert_eq!(
+            verdict(erased(), &[change(false, 10, 4), change(true, 10, 1)], 7),
+            (false, 8)
+        );
+    }
+
+    #[test]
+    fn an_undo_claims_one_insert_at_the_caret() {
+        let put_back = || Claim::new(true, 5, Some((20, 20)));
+        assert_eq!(verdict(put_back(), &[change(true, 20, 5)], 7), (true, 7));
+        assert_eq!(verdict(put_back(), &[change(true, 21, 5)], 7), (false, 8));
     }
 }

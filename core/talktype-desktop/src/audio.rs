@@ -2,8 +2,9 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
@@ -15,11 +16,64 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Capacity of the ring: how long the decoder or the typing may stall.
 const RING_SECONDS: usize = 30;
 
+/// Where the stream's samples were on this machine's clock, so that events
+/// from elsewhere (a key press) can be placed among them. The capture callback
+/// writes it, once per block, and nobody else does; a sequence number lets a
+/// reader tell when it saw half an update.
+struct Clock {
+    base: Instant,
+    seq: AtomicU64,
+    /// Samples (at 16 kHz) captured up to the end of the last block.
+    end: AtomicU64,
+    /// When that was, in nanoseconds after `base`.
+    at: AtomicU64,
+}
+
+impl Clock {
+    fn set(&self, end: u64, at: Duration) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        self.end.store(end, Ordering::Release);
+        self.at.store(at.as_nanos() as u64, Ordering::Release);
+        self.seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn get(&self) -> Option<(u64, u64)> {
+        loop {
+            let before = self.seq.load(Ordering::Acquire);
+            if before == 0 {
+                return None;
+            }
+            let pair = (
+                self.end.load(Ordering::Acquire),
+                self.at.load(Ordering::Acquire),
+            );
+            if before.is_multiple_of(2) && self.seq.load(Ordering::Acquire) == before {
+                return Some(pair);
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// The index of the sample captured at `when`, which may be one that has
+    /// not reached us yet (past the end of what was read) or one before the
+    /// stream began (negative).
+    fn index_at(&self, when: Instant) -> Option<i64> {
+        let (end, at) = self.get()?;
+        let nanos = match when.checked_duration_since(self.base) {
+            Some(after) => after.as_nanos() as i128,
+            None => -(self.base.duration_since(when).as_nanos() as i128),
+        };
+        // 16 samples per millisecond.
+        Some((i128::from(end) + (nanos - i128::from(at)) / 62_500) as i64)
+    }
+}
+
 pub struct Mic {
     _stream: cpal::Stream,
     ring: rtrb::Consumer<f32>,
     resampler: LinearResampler,
     overflowed: Arc<AtomicBool>,
+    clock: Arc<Clock>,
 }
 
 impl Mic {
@@ -35,11 +89,18 @@ impl Mic {
         let (producer, ring) = rtrb::RingBuffer::new(rate as usize * RING_SECONDS);
         let overflowed = Arc::new(AtomicBool::new(false));
         let flag = overflowed.clone();
+        let clock = Arc::new(Clock {
+            base: Instant::now(),
+            seq: AtomicU64::new(0),
+            end: AtomicU64::new(0),
+            at: AtomicU64::new(0),
+        });
+        let stamps = clock.clone();
         let stream = match format {
-            SampleFormat::F32 => capture::<f32>(&device, config, producer, flag)?,
-            SampleFormat::I16 => capture::<i16>(&device, config, producer, flag)?,
-            SampleFormat::I32 => capture::<i32>(&device, config, producer, flag)?,
-            SampleFormat::U8 => capture::<u8>(&device, config, producer, flag)?,
+            SampleFormat::F32 => capture::<f32>(&device, config, producer, flag, stamps)?,
+            SampleFormat::I16 => capture::<i16>(&device, config, producer, flag, stamps)?,
+            SampleFormat::I32 => capture::<i32>(&device, config, producer, flag, stamps)?,
+            SampleFormat::U8 => capture::<u8>(&device, config, producer, flag, stamps)?,
             other => return Err(format!("unsupported sample format {other}").into()),
         };
         stream.play()?;
@@ -48,7 +109,15 @@ impl Mic {
             ring,
             resampler: resampler(rate)?,
             overflowed,
+            clock,
         })
+    }
+
+    /// Where the sample captured at `when` is among those that `read` has
+    /// returned and will return, counting from the first. None before the
+    /// first block has come in.
+    pub fn index_at(&self, when: Instant) -> Option<i64> {
+        self.clock.index_at(when)
     }
 
     /// Everything captured since the last call. `flush` also drains the
@@ -75,21 +144,35 @@ fn capture<T: SizedSample>(
     config: cpal::StreamConfig,
     mut ring: rtrb::Producer<f32>,
     overflowed: Arc<AtomicBool>,
+    clock: Arc<Clock>,
 ) -> Result<cpal::Stream>
 where
     f32: FromSample<T>,
 {
     let channels = usize::from(config.channels);
+    let rate = u64::from(config.sample_rate);
+    let mut frames = 0_u64;
     Ok(device.build_input_stream(
         config,
         // Real-time thread: no allocation, no locks.
-        move |data: &[T], _: &_| {
+        move |data: &[T], info: &cpal::InputCallbackInfo| {
             for frame in data.chunks_exact(channels) {
                 let sum: f32 = frame.iter().map(|&s| f32::from_sample_(s)).sum();
                 if ring.push(sum / channels as f32).is_err() {
                     overflowed.store(true, Ordering::Relaxed);
                 }
             }
+            frames += (data.len() / channels) as u64;
+            // The block was captured `delay` before this call.
+            let stamp = info.timestamp();
+            let delay = stamp.callback.duration_since(stamp.capture);
+            let captured = Instant::now()
+                .checked_sub(delay)
+                .unwrap_or_else(Instant::now);
+            clock.set(
+                frames * u64::from(SAMPLE_RATE) / rate,
+                captured.saturating_duration_since(clock.base),
+            );
         },
         |err| eprintln!("\naudio stream: {err}"),
         None,
@@ -99,6 +182,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clock_places_an_instant_among_the_samples() {
+        let base = Instant::now();
+        let clock = Clock {
+            base,
+            seq: AtomicU64::new(0),
+            end: AtomicU64::new(0),
+            at: AtomicU64::new(0),
+        };
+        assert_eq!(clock.index_at(base), None);
+        // 16000 samples (one second) were in by 1.5 s after the start.
+        clock.set(16_000, Duration::from_millis(1500));
+        let at = |ms: u64| clock.index_at(base + Duration::from_millis(ms));
+        assert_eq!(at(1500), Some(16_000));
+        assert_eq!(at(1000), Some(8_000));
+        assert_eq!(at(1600), Some(17_600), "not arrived yet");
+        assert_eq!(at(0), Some(-8_000), "before the stream began");
+    }
 
     fn tone(hz: f32, rate: u32) -> Vec<f32> {
         (0..rate)

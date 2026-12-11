@@ -181,7 +181,13 @@ impl Table {
                 let n = text
                     .strip_prefix(before.as_str())?
                     .strip_suffix(after.as_str())?;
-                let n: usize = n.parse().ok().filter(|_| !n.starts_with('0'))?;
+                // A plain unsigned integer: parse() would also take "+2".
+                let n: usize = n
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| n.parse().ok())
+                    .flatten()
+                    .filter(|_| !n.starts_with('0'))?;
                 (2..=MAX_WORDS)
                     .contains(&n)
                     .then_some(edit(Intent::DeleteWords(n)))
@@ -311,8 +317,18 @@ fn normalize(language: Language, text: &str, simplify: &Simplify) -> String {
             'ú' | 'ü' => 'u',
             // Bengali digits
             '\u{9e6}'..='\u{9ef}' => char::from(b'0' + (c as u32 - 0x9e6) as u8),
-            c if GeneralCategoryGroup::Punctuation.contains(categories.get(c)) => ' ',
             c => c,
+        })
+        .collect();
+    // Before punctuation becomes spacing, which would hide a sign or a point.
+    let text: String = poison_numbers(&categories, &text)
+        .chars()
+        .map(|c| {
+            if GeneralCategoryGroup::Punctuation.contains(categories.get(c)) {
+                ' '
+            } else {
+                c
+            }
         })
         .collect();
     if chinese(language) {
@@ -323,6 +339,49 @@ fn normalize(language: Language, text: &str, simplify: &Simplify) -> String {
         .map(|token| number_word(language, token).unwrap_or_else(|| token.to_owned()))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A count is a whole unsigned integer or a number word. A digit run next to a
+/// sign, or with other punctuation between it and another digit ("-2", "+2",
+/// "2.0", "1,5", "2。0"), becomes U+FFFD, which no phrase has: dropping the
+/// punctuation must not make it a count.
+fn poison_numbers(categories: &CodePointMapDataBorrowed<GeneralCategory>, text: &str) -> String {
+    let punct = |c: Option<char>| {
+        c.is_some_and(|c| GeneralCategoryGroup::Punctuation.contains(categories.get(c)) || c == '+')
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let digit = |at: Option<usize>| {
+        at.and_then(|i| chars.get(i))
+            .is_some_and(char::is_ascii_digit)
+    };
+    let mut out = String::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() {
+            out.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while digit(Some(at)) {
+            at += 1;
+        }
+        let prev = start.checked_sub(1).map(|i| chars[i]);
+        let next = chars.get(at).copied();
+        let signed = prev.is_some_and(|c| {
+            matches!(c, '+' | '\u{2212}' | '\u{b1}')
+                || categories.get(c) == GeneralCategory::DashPunctuation
+        });
+        let before =
+            punct(prev) && (matches!(prev, Some('.' | ',')) || digit(start.checked_sub(2)));
+        let after = punct(next) && digit(Some(at + 1));
+        if signed || before || after {
+            out.push('\u{fffd}');
+        } else {
+            out.extend(&chars[start..at]);
+        }
+    }
+    out
 }
 
 const EN: &[(&str, u8)] = &[
@@ -520,19 +579,14 @@ pub(crate) fn with_spacing(text: &str, start: usize) -> usize {
 }
 
 /// Whether `at` falls between two grapheme clusters of `text`, so that a cut
-/// there leaves a Bengali conjunct or an emoji sequence whole.
-pub(crate) fn is_grapheme_boundary(text: &str, at: usize) -> bool {
-    let mut lo = at.saturating_sub(64);
-    while !text.is_char_boundary(lo) {
-        lo -= 1;
-    }
-    let mut hi = (at + 64).min(text.len());
-    while !text.is_char_boundary(hi) {
-        hi += 1;
-    }
-    GraphemeClusterSegmenter::new()
-        .segment_str(&text[lo..hi])
-        .any(|bound| lo + bound == at)
+/// there leaves a Bengali conjunct, an emoji sequence or a flag whole. The
+/// whole text is segmented: a flag is a pair of regional indicators, and which
+/// pairs are flags depends on where the run of them starts.
+pub fn is_grapheme_boundary(text: &str, at: usize) -> bool {
+    text.is_char_boundary(at)
+        && GraphemeClusterSegmenter::new()
+            .segment_str(text)
+            .any(|bound| bound == at)
 }
 
 #[cfg(test)]

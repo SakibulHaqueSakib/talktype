@@ -15,6 +15,8 @@ struct Test {
     editor: String,
     /// Whether the sink reads typed text back and reports it verified.
     reads_back: bool,
+    /// The seq of the last op delivered.
+    last_seq: u64,
 }
 
 fn config(language: Language) -> Config {
@@ -42,6 +44,7 @@ impl Test {
             policy: CommitPolicy::new(EDITOR, config),
             editor: String::new(),
             reads_back: true,
+            last_seq: 0,
         }
     }
 
@@ -89,6 +92,7 @@ impl Test {
                 TextOpKind::Tentative(_) | TextOpKind::Clear => {}
             }
             kinds.push(op.kind.clone());
+            self.last_seq = op.seq;
             next = self.policy.handle(Event::Sink(SinkAck::Ack {
                 seq: op.seq,
                 delivered,
@@ -106,12 +110,23 @@ impl Test {
                 let tail = self.policy.ledger().to_owned();
                 let more = self.policy.handle(Event::Verified {
                     editor: EDITOR,
+                    seq: op.seq,
                     tail,
                 });
                 next = next.or(more);
             }
         }
         kinds
+    }
+
+    /// Say what the sink read back for the commit that was just acknowledged.
+    fn verify_last(&mut self, tail: &str) {
+        let seq = self.last_seq;
+        self.policy.handle(Event::Verified {
+            editor: EDITOR,
+            seq,
+            tail: tail.into(),
+        });
     }
 
     fn edit(&mut self, intent: Intent) -> Result<Vec<TextOpKind>, Refusal> {
@@ -231,10 +246,6 @@ fn text_that_was_never_read_back_is_never_erased() {
     // the sink's read-back covers only "later words."
     t.reads_back = true;
     t.say(&["Later", "words."]);
-    t.policy.handle(Event::Verified {
-        editor: EDITOR,
-        tail: " Later words.".into(),
-    });
     t.refuses(DeleteWords(3), Refusal::TooShort { have: 2, asked: 3 });
     t.edit(DeleteSegment).unwrap();
     t.ends("Typed blind.");
@@ -245,12 +256,11 @@ fn text_that_was_never_read_back_is_never_erased() {
 #[test]
 fn a_word_cut_by_the_unverified_edge_is_not_erased() {
     let mut t = Test::new(Language::English);
+    t.reads_back = false;
     t.say(&["alpha", "beta", "gamma"]);
     // Only "ta gamma" was read back: "beta" is cut through.
-    t.policy.handle(Event::Verified {
-        editor: EDITOR,
-        tail: "ta gamma".into(),
-    });
+    t.verify_last("ta gamma");
+    t.reads_back = true;
     t.refuses(DeleteWords(2), Refusal::TooShort { have: 1, asked: 2 });
     t.edit(DeleteWords(1)).unwrap();
     t.ends("alpha beta");
@@ -465,4 +475,148 @@ fn nothing_is_edited_while_text_is_in_flight_or_after_stop() {
     t.refuses(DeleteWords(1), Refusal::Busy);
     t.policy.handle(Event::Cancel);
     t.refuses(DeleteWords(1), Refusal::Stopped);
+}
+
+#[test]
+fn a_later_read_back_never_promotes_an_earlier_unconfirmed_commit() {
+    let mut t = Test::new(Language::English);
+    t.reads_back = false;
+    t.say(&["alpha", "beta."]);
+    t.reads_back = true;
+    t.say(&["gamma", "delta."]);
+    // The sink swears the whole text is there, matching what it sees. It is
+    // only entitled to the text of the op it confirms.
+    t.verify_last("alpha beta. gamma delta.");
+    t.refuses(DeleteWords(4), Refusal::TooShort { have: 2, asked: 4 });
+    t.refuses(DeleteWords(3), Refusal::TooShort { have: 2, asked: 3 });
+    t.edit(DeleteWords(2)).unwrap();
+    t.ends("alpha beta.");
+    t.refuses(DeleteWords(1), Refusal::Unverified);
+}
+
+#[test]
+fn a_read_back_confirms_only_the_op_it_names_and_only_once() {
+    let mut t = Test::new(Language::English);
+    t.reads_back = false;
+    t.say(&["one", "two."]);
+    let first = t.last_seq;
+    t.say(&["three."]);
+    // A late confirmation of the first commit, after the second was typed.
+    t.policy.handle(Event::Verified {
+        editor: EDITOR,
+        seq: first,
+        tail: "one two. three.".into(),
+    });
+    t.refuses(DeleteWords(1), Refusal::Unverified);
+    // The right seq, but for another editor, or with a tail that is not there.
+    let seq = t.last_seq;
+    for (editor, tail) in [(EDITOR + 1, "three."), (EDITOR, "four.")] {
+        t.policy.handle(Event::Verified {
+            editor,
+            seq,
+            tail: tail.into(),
+        });
+        t.refuses(DeleteWords(1), Refusal::Unverified);
+    }
+    t.verify_last(" three.");
+    // Used up: a second report can't widen it.
+    t.verify_last("one two. three.");
+    t.refuses(DeleteWords(2), Refusal::TooShort { have: 1, asked: 2 });
+    t.reads_back = true;
+    t.edit(DeleteWords(1)).unwrap();
+    t.ends("one two.");
+}
+
+#[test]
+fn a_line_break_typed_on_its_own_is_never_erased_with_text() {
+    let mut t = Test::new(Language::English);
+    t.say(&["alpha"]);
+    t.edit(NewLine).unwrap();
+    t.ends("alpha\n");
+    // "alpha" would take the break with it: refused, nothing changed.
+    t.refuses(DeleteWords(1), Refusal::LineBreak);
+    t.refuses(DeleteSegment, Refusal::LineBreak);
+    // Undo takes the break, and only it.
+    assert_eq!(t.edit(Undo).unwrap(), [erase(5..6, "\n")]);
+    t.ends("alpha");
+    t.say(&["beta", "gamma."]);
+    t.edit(NewLine).unwrap();
+    t.say(&["delta"]);
+    t.ends("alpha beta gamma.\ndelta");
+    // Words before the break are out of reach: it stops there.
+    t.refuses(DeleteWords(2), Refusal::LineBreak);
+    t.refuses(DeleteWords(5), Refusal::TooShort { have: 4, asked: 5 });
+    t.edit(DeleteWords(1)).unwrap();
+    t.ends("alpha beta gamma.\n");
+    t.refuses(DeleteWords(1), Refusal::LineBreak);
+    t.edit(Undo).unwrap();
+    t.ends("alpha beta gamma.\ndelta");
+}
+
+#[test]
+fn words_are_those_of_the_text_that_was_typed_not_of_what_was_said() {
+    // English said, Mandarin typed: no spaces, so whitespace is no guide.
+    let translate: fn(&str) -> Option<String> = |_| Some("今天天气很好".into());
+    let mut t = Test::with(Config {
+        translation: Some(Translation {
+            target: Language::Mandarin,
+            translate,
+        }),
+        ..config(Language::English)
+    });
+    t.say(&["it", "is", "a", "nice", "day"]);
+    t.ends("今天天气很好");
+    assert_eq!(t.edit(DeleteWords(1)).unwrap(), [erase(12..18, "很好")]);
+    t.ends("今天天气");
+    t.edit(DeleteWords(1)).unwrap();
+    t.ends("今天");
+    // And the other way: Spanish typed from Mandarin keeps its spaces.
+    let translate: fn(&str) -> Option<String> = |_| Some("hola buen mundo".into());
+    let mut t = Test::with(Config {
+        translation: Some(Translation {
+            target: Language::Spanish,
+            translate,
+        }),
+        ..config(Language::Mandarin)
+    });
+    t.say(&["你好"]);
+    t.edit(DeleteWords(2)).unwrap();
+    t.ends("hola");
+}
+
+#[test]
+fn flags_are_not_cut_in_half_whatever_the_context_before_them() {
+    // 17 regional indicators, then one more in the next segment: the last two
+    // are one flag. A window of a few bytes sees the pairs the wrong way.
+    let flag = "\u{1F1E6}";
+    // (No spaces between Chinese segments; English puts one there.)
+    let mut t = Test::new(Language::Mandarin);
+    t.say(&[&flag.repeat(17)]);
+    t.say(&[flag]);
+    t.refuses(DeleteSegment, Refusal::Unverified);
+    // One word is one whole flag, the last pair.
+    let mut t = Test::new(Language::Mandarin);
+    t.say(&[&flag.repeat(17)]);
+    t.say(&[flag]);
+    let erased = t.edit(DeleteWords(1)).unwrap();
+    assert_eq!(erased, [erase(64..72, &flag.repeat(2))]);
+    // 16, then 2: the cut falls between flags.
+    let mut t = Test::new(Language::Mandarin);
+    t.say(&[&flag.repeat(16)]);
+    t.say(&[&flag.repeat(2)]);
+    t.edit(DeleteSegment).unwrap();
+    t.ends(&flag.repeat(16));
+}
+
+#[test]
+fn delete_words_outside_one_to_twenty_is_refused_not_a_panic() {
+    let mut t = Test::new(Language::English);
+    t.say(&["one", "two"]);
+    t.refuses(DeleteWords(0), Refusal::BadCount);
+    t.refuses(DeleteWords(21), Refusal::BadCount);
+    t.refuses(DeleteWords(usize::MAX), Refusal::BadCount);
+    t.edit(DeleteWords(1)).unwrap();
+    // Nothing typed at all.
+    let mut t = Test::new(Language::English);
+    t.refuses(DeleteWords(0), Refusal::BadCount);
 }

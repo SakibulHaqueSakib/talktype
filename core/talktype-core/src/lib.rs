@@ -122,10 +122,15 @@ pub enum Event {
         after: String,
     },
     /// After acknowledging a Commit or Key, report the longest tail of the
-    /// ledger that the sink read back from the editor, right before the caret.
-    /// Without it the text stays unverified, and is never erased.
+    /// ledger that the sink read back from the editor, right before the caret,
+    /// and found at the place it recorded for text of ours. `seq` is the op it
+    /// confirms: only the latest op can be confirmed, and the tail reaches no
+    /// further back than text that was confirmed before it, so a later
+    /// read-back never promotes an earlier unconfirmed commit. Without it the
+    /// text stays unverified, and is never erased.
     Verified {
         editor: EditorId,
+        seq: Seq,
         tail: String,
     },
 }
@@ -150,6 +155,11 @@ pub enum Refusal {
     NothingToUndo,
     /// An earlier edit was never confirmed, so the ledger is not trusted.
     Unconfirmed,
+    /// The erase would also remove a line break that was typed on its own
+    /// (undo removes it).
+    LineBreak,
+    /// "Delete N words" outside 1 to 20.
+    BadCount,
 }
 
 impl fmt::Display for Refusal {
@@ -164,6 +174,12 @@ impl fmt::Display for Refusal {
             }
             Self::NothingToUndo => f.write_str("Nothing to undo"),
             Self::Unconfirmed => f.write_str("Can't erase here: the text changed"),
+            Self::LineBreak => f.write_str("Can't erase past a line break; say undo to remove it"),
+            Self::BadCount => write!(
+                f,
+                "Can't erase that many words: 1 to {}",
+                commands::MAX_WORDS
+            ),
         }
     }
 }
@@ -179,6 +195,13 @@ enum Undo {
 enum Plan {
     Erase { start: usize, undoes_break: bool },
     Reinsert { starts: Vec<usize> },
+}
+
+/// The op whose read-back may still raise `erasable_from`, and how far back
+/// it may reach: what was confirmed before the op.
+struct Verify {
+    seq: Seq,
+    limit: usize,
 }
 
 struct PendingEdit {
@@ -329,6 +352,9 @@ pub struct CommitPolicy {
     floor: usize,
     /// Where each segment starts in the ledger (a leading separator included).
     segment_starts: Vec<usize>,
+    /// Where each line break that was typed on its own is in the ledger.
+    breaks: Vec<usize>,
+    verify: Option<Verify>,
     /// Whether the pending commit is the first of its segment.
     pending_starts_segment: bool,
     undo: Vec<Undo>,
@@ -364,6 +390,8 @@ impl CommitPolicy {
             erasable_from: 0,
             floor: 0,
             segment_starts: Vec::new(),
+            breaks: Vec::new(),
+            verify: None,
             pending_starts_segment: false,
             undo: Vec::new(),
             edit: None,
@@ -504,10 +532,13 @@ impl CommitPolicy {
                 before,
                 after,
             } if editor == self.editor && before == self.ledger => self.confirm_edit(after),
-            Event::Verified { editor, tail }
-                if editor == self.editor && self.ledger.ends_with(&tail) =>
+            Event::Verified { editor, seq, tail }
+                if editor == self.editor
+                    && self.verify.as_ref().is_some_and(|verify| verify.seq == seq)
+                    && self.ledger.ends_with(&tail) =>
             {
-                self.erasable_from = (self.ledger.len() - tail.len()).max(self.floor);
+                let Verify { limit, .. } = self.verify.take().unwrap();
+                self.erasable_from = (self.ledger.len() - tail.len()).max(limit).max(self.floor);
             }
             _ => {}
         }
@@ -602,6 +633,8 @@ impl CommitPolicy {
         self.erasable_from = 0;
         self.floor = 0;
         self.segment_starts.clear();
+        self.breaks.clear();
+        self.verify = None;
         self.undo.clear();
         self.edit = None;
         self.breaks_left = 0;
@@ -645,7 +678,12 @@ impl CommitPolicy {
                     self.ledger.push_str(prefix);
                     // Typed after whatever was erased: undo has nothing to go back to.
                     self.undo.clear();
-                    // Unverified until the sink reads it back (`Verified`).
+                    // Unverified until the sink reads it back (`Verified`), and
+                    // then only back to what was confirmed before.
+                    self.verify = Some(Verify {
+                        seq,
+                        limit: self.erasable_from,
+                    });
                     self.erasable_from = self.ledger.len();
                 }
             }
@@ -693,6 +731,9 @@ impl CommitPolicy {
                 TextOpKind::Key(Key::ShiftEnter)
             }
             Intent::DeleteWords(n) => {
+                if !(1..=commands::MAX_WORDS).contains(&n) {
+                    return Err(Refusal::BadCount);
+                }
                 let start = self.words_start(n)?;
                 self.erase(start, false)?
             }
@@ -725,29 +766,44 @@ impl CommitPolicy {
         Ok(self.emit(kind))
     }
 
-    /// Where the erase of the last `n` words starts in the ledger.
+    /// The language of the typed text: the target when translating.
+    fn output_language(&self) -> Language {
+        self.config
+            .translation
+            .map_or(self.config.language, |translation| translation.target)
+    }
+
+    /// Where the text after the last line break typed on its own starts.
+    fn break_end(&self) -> usize {
+        self.breaks.last().map_or(0, |at| at + 1)
+    }
+
+    /// Where the erase of the last `n` words starts in the ledger. Words are
+    /// those of the typed text (the target language, when translating), and
+    /// none reaches back past a line break.
     fn words_start(&self, n: usize) -> Result<usize, Refusal> {
-        let starts = commands::word_starts(self.config.language, &self.ledger);
-        let confirmed = starts
-            .iter()
-            .filter(|&&at| at >= self.erasable_from)
-            .count();
-        if confirmed == 0 {
+        let starts = commands::word_starts(self.output_language(), &self.ledger);
+        let count_from = |from: usize| starts.iter().filter(|&&at| at >= from).count();
+        let limit = self.erasable_from.max(self.break_end());
+        let (confirmed, all) = (count_from(limit), count_from(self.erasable_from));
+        if confirmed < n.max(1) {
             return Err(if starts.is_empty() {
                 Refusal::Nothing
-            } else {
+            } else if all == 0 {
                 Refusal::Unverified
-            });
-        }
-        if confirmed < n {
-            return Err(Refusal::TooShort {
-                have: confirmed,
-                asked: n,
+            } else if all >= n {
+                // Only the line break stands in the way.
+                Refusal::LineBreak
+            } else {
+                Refusal::TooShort {
+                    have: all,
+                    asked: n,
+                }
             });
         }
         let cut = commands::with_spacing(&self.ledger, starts[starts.len() - n]);
         // Spacing that was never confirmed stays.
-        Ok(cut.max(self.erasable_from))
+        Ok(cut.max(limit))
     }
 
     fn erase(&mut self, start: usize, undoes_break: bool) -> Result<TextOpKind, Refusal> {
@@ -757,6 +813,9 @@ impl CommitPolicy {
         }
         if start < self.erasable_from || !commands::is_grapheme_boundary(&self.ledger, start) {
             return Err(Refusal::Unverified);
+        }
+        if !undoes_break && start < self.break_end() {
+            return Err(Refusal::LineBreak);
         }
         self.edit = Some(PendingEdit {
             plan: Plan::Erase {
@@ -783,6 +842,7 @@ impl CommitPolicy {
             // can be trusted any more.
             self.refusal = Some(reason);
             self.edit = None;
+            self.verify = None;
             self.breaks_left = 0;
             self.merge_break = false;
             self.undo.clear();
@@ -791,9 +851,15 @@ impl CommitPolicy {
             return;
         }
         self.refusal = None;
+        self.verify = None;
         if matches!(op.kind, TextOpKind::Key(_)) {
             // In the editor now; unverified until the sink says it read it back.
+            self.breaks.push(self.ledger.len());
             self.ledger.push('\n');
+            self.verify = Some(Verify {
+                seq: op.seq,
+                limit: self.erasable_from,
+            });
             match self.undo.last_mut() {
                 Some(Undo::RemoveBreaks(count)) if self.merge_break => *count += 1,
                 _ => self.undo.push(Undo::RemoveBreaks(1)),
@@ -823,6 +889,7 @@ impl CommitPolicy {
                 undoes_break,
             } if self.ledger.get(..start) == Some(&after) => {
                 let erased = self.ledger.split_off(start);
+                self.breaks.retain(|&at| at < start);
                 let kept = self.segment_starts.partition_point(|&at| at < start);
                 let removed = self.segment_starts.split_off(kept);
                 if undoes_break {

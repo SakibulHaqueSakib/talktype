@@ -15,7 +15,11 @@ G8 checks of plan §4.5 for erase on X11: voice commands (hold Right Ctrl) that
 delete words and segments, undo, and break lines, in all five scripts, in GTK
 text views; and the refusals, which must leave the text alone. Dictated text and
 commands are fed through `--test-feed`, so that the text is known; one check
-holds the command key over real speech. --only-g8 runs just these.
+holds the command key over real speech. Erasing is also tried where it must
+refuse or can't be sure: text that merely looks like ours, an app that changes
+the text or switches documents under it, focus that goes away and comes back, a
+hung app, a toolkit it hasn't validated (GTK 4, tests/gtk4_field.py), and more
+than 4096 characters of text. --only-g8 runs just these.
 
 Needs: a release build, all models, Xvfb, dbus-daemon, at-spi2-core,
 python3-gi (GTK 3), pactl, pw-play, xmodmap, uconv.
@@ -186,6 +190,8 @@ try:
     x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
     x11.XFlush.argtypes = [ctypes.c_void_p]
     xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+    xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+    x11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
     x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
     x11.XDefaultRootWindow.restype = ctypes.c_ulong
     x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
@@ -426,7 +432,7 @@ try:
         """One talktype-dictate, fed words to dictate and commands to hear."""
 
         RESULT = re.compile(r"erased:|put back:|line break|Can't|Nothing to|Wait:|Not a command|"
-                            r"only \d+ confirmed|dictation off")
+                            r"only \d+ confirmed|dictation off|held too long")
 
         def __init__(self, *args):
             self.feed_path = tempfile.NamedTemporaryFile(suffix=".feed", delete=False).name
@@ -617,6 +623,99 @@ try:
             buf.set_text("")
         scenario("the user cleared the field", emptied)
 
+        # Text that only looks like ours, or is not where we left it. Each is refused
+        # and nothing is erased, though the text before the caret still ends with it.
+        refusal = r"Can't erase here: the text changed|Nothing to erase|can't be confirmed"
+        [target] = new_editor()
+        focus_view(target)
+        buffer = target[1].get_buffer()
+        buffer.set_text("alpha ")  # typed by hand
+        buffer.place_cursor(buffer.get_end_iter())
+        pump(0.3)
+        live.say("alpha")
+        check("manual duplicate: both copies are there", text(target) == "alpha alpha", repr(text(target)))
+        buffer.place_cursor(buffer.get_iter_at_offset(5))  # right after the one typed by hand
+        pump(0.3)
+        refuse_case("manual duplicate: delete that after the hand-typed copy is refused", target, live,
+                    "delete that", refusal)
+        refuse_case("manual duplicate: delete word after the hand-typed copy is refused", target, live,
+                    "delete word", refusal)
+
+        def rewritten(buf):
+            # An app rewrites the first letter: same length, same caret, same end.
+            buf.delete(buf.get_start_iter(), buf.get_iter_at_offset(1))
+            buf.insert(buf.get_start_iter(), "X")
+            buf.place_cursor(buf.get_end_iter())
+        scenario("an app rewrote the start (same length, caret and end)", rewritten)
+
+        def prepended(buf):
+            buf.insert(buf.get_start_iter(), "Prefix: ")
+            buf.place_cursor(buf.get_end_iter())
+        scenario("an app put text in front", prepended)
+
+        # The widget is given another document: the text and the caret are as they were.
+        [target] = new_editor()
+        focus_view(target)
+        live.say("Alpha beta.")
+        erase_case("document switch: delete that", target, live, "delete that", "")
+        buffer = target[1].get_buffer()
+        buffer.set_text("another document")
+        buffer.set_text("")
+        pump(0.3)
+        refuse_case("document switch: undo into the other document is refused", target, live, "undo",
+                    r"Can't erase here: the text changed|Nothing to undo")
+        live.say("Gamma delta.")
+        buffer.set_text("x")
+        buffer.set_text("")
+        pump(0.3)
+        buffer.insert_at_cursor("Gamma delta.")  # even the same text, from somewhere else
+        pump(0.3)
+        refuse_case("document switch: same text, other document: delete that is refused", target, live,
+                    "delete that", refusal)
+
+        # Focus leaves and comes back between two looks of the program.
+        a, b = new_editor(2)
+        focus_view(a)
+        live.say("Dictated in the first field.")
+        b[1].grab_focus()
+        a[1].grab_focus()
+        pump(0.4)
+        refuse_case("focus A, B, A: delete that is refused", a, live, "delete that", refusal)
+        check("focus A, B, A: the second field is untouched", text(b) == "", repr(text(b)))
+
+        # A hung application: the edit may or may not have happened. It is not reported
+        # as done, and nothing else is erased on trust.
+        [target] = new_editor()
+        focus_view(target)
+        live.say("Alpha beta gamma.")
+        buffer = target[1].get_buffer()
+        slow = buffer.connect("delete-range", lambda *args: time.sleep(2.3))
+        log = live.command("delete word")
+        buffer.disconnect(slow)
+        pump(3.0)
+        check("hung app: the outcome is reported as uncertain, not as erased",
+              "Can't tell whether it was erased" in log and 'erased: "' not in log, log)
+        check("hung app: the app did the one erase it was asked for", text(target) == "Alpha beta", repr(text(target)))
+        refuse_case("hung app: nothing is erased on trust afterwards", target, live, "delete word", refusal)
+        refuse_case("hung app: nor undone", target, live, "undo", refusal + r"|Nothing to undo")
+
+        # More than 4096 characters before the caret: the read-back is a window.
+        [target] = new_editor()
+        focus_view(target)
+        buffer = target[1].get_buffer()
+        buffer.set_text("lorem ipsum " * 400)
+        buffer.place_cursor(buffer.get_end_iter())
+        pump(0.3)
+        live.say("Alpha beta gamma.")
+        whole = text(target)
+        check("long text: dictated at the end of 4800 characters", whole == "lorem ipsum " * 400 + "Alpha beta gamma.",
+              repr(whole[-60:]))
+        erase_case("long text: delete two words", target, live, "delete two words", whole[:-len(" beta gamma.")])
+        erase_case("long text: undo puts them back (past 4096 characters)", target, live, "undo", whole)
+        check("long text: and the caret is after them",
+              target[1].get_buffer().get_property("cursor-position") == len(whole))
+        erase_case("long text: delete that takes the utterance", target, live, "delete that", "lorem ipsum " * 400)
+
         # A field that can't be read back (a password field): typing works, erasing doesn't.
         password_window = Gtk.Window()
         entry = Gtk.Entry()
@@ -649,8 +748,21 @@ try:
         refuse_case("not a command: near-miss phrase", target, live, "please delete that", r"Not a command")
         refuse_case("not a command: a phrase with the wrong number", target, live, "delete 21 words",
                     r"Not a command")
+        for count in ("-2", "+2", "2.0", "2,0"):
+            refuse_case(f"not a command: the count {count} is not an unsigned integer", target, live,
+                        f"delete {count} words", r"Not a command")
+        refuse_case("command key held too long: nothing is run, nor a prefix of it", target, live,
+                    "delete that", r"held too long", seconds=16)
         log = live.command("delete that", used=True, expect_result=False)
         check("Right Ctrl with another key is a shortcut, not a command",
+              text(target) == "Keep these words." and "heard" not in log and "erased" not in log, log)
+
+        def click():
+            xtst.XTestFakeButtonEvent(display, 1, 1, 0)
+            xtst.XTestFakeButtonEvent(display, 1, 0, 0)
+            x11.XFlush(display)
+        log = live.command("delete that", during=click, expect_result=False)
+        check("Right Ctrl with a mouse click is a shortcut, not a command",
               text(target) == "Keep these words." and "heard" not in log and "erased" not in log, log)
         erase_case("a command still works after that", target, live, "delete that", "")
         erase_case("undo after a shortcut", target, live, "undo", "Keep these words.")
@@ -672,10 +784,83 @@ try:
         erase_case("paragraph: delete word leaves the breaks", target, live, "delete word", "Dear Sam,\n\n")
         erase_case("paragraph: undo", target, live, "undo", "Dear Sam,\n\nHello.")
 
+        # A line break typed on its own never goes with a word or an utterance.
+        [target] = new_editor()
+        focus_view(target)
+        live.say("Dear Sam,")
+        erase_case("line break: new line", target, live, "new line", "Dear Sam,\n")
+        refuse_case("line break: delete word would take the break too: refused", target, live, "delete word",
+                    r"past a line break")
+        refuse_case("line break: delete that would take the break too: refused", target, live, "delete that",
+                    r"past a line break")
+        live.say("Hello there.")
+        erase_case("line break: delete word after the break", target, live, "delete word", "Dear Sam,\nHello")
+        refuse_case("line break: two words would reach back over the break: refused", target, live,
+                    "delete 3 words", r"past a line break")
+
         log = live.command("stop listening")
         pump(0.5)
         check("the stop command ends capture", "dictation off" in live.output()[-400:], log)
         check("quits cleanly", quit(live.child) == 0)
+
+        # A toolkit whose offsets are not validated: read, never edited.
+        field = subprocess.Popen([sys.executable, str(Path(__file__).with_name("gtk4_field.py"))],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        processes.append(field)
+        try:
+            xid = int(field.stdout.readline())
+            x11.XSetInputFocus(display, xid, 2, 0)
+            xid_value = ctypes.c_ulong(xid)
+            x11.XChangeProperty(display, x11.XDefaultRootWindow(display), active_window, 33, 32, 0,
+                                ctypes.byref(xid_value), 1)
+            x11.XFlush(display)
+            pump(1.0)
+            live = Live()
+            live.begin()
+            live.say("alpha beta gamma")
+
+            def gtk4_text():
+                field.stdin.write("\n")
+                field.stdin.flush()
+                return ast.literal_eval(field.stdout.readline())
+            check("GTK 4: the words are typed", gtk4_text() == "alpha beta gamma", gtk4_text())
+            expected = "alpha beta gamma"
+            for phrase in ("delete word", "delete that"):
+                log = live.command(phrase)
+                stats["refusals"] += 1
+                ok = gtk4_text() == expected and "use the app's Undo" in log
+                stats["refused_ok"] += ok
+                stats["wrong"] += gtk4_text() != expected
+                check(f"GTK 4: {phrase} is refused with 'use the app's Undo', nothing erased", ok,
+                      f"{gtk4_text()!r}\n     log {log!r}")
+                # Dictate again: what is typed is read, so that it is the editing that is refused.
+                live.say("again")
+                expected += " again"
+            check("GTK 4: quits cleanly", quit(live.child) == 0)
+        finally:
+            field.stdin.close()
+            field.wait(timeout=10)
+
+        # Command audio stays out of dictation when dictation stops with the key held.
+        live = Live()
+        [target] = new_editor()
+        focus_view(target)
+        live.begin()
+        code = x11.XKeysymToKeycode(display, CONTROL_R)
+        xtst.XTestFakeKeyEvent(display, code, 1, 0)
+        x11.XFlush(display)
+        pump(0.5)
+        speech = subprocess.Popen(["pw-play", f"--target={SINK}", str(FLEURS / clips[0])])
+        pump(3.0)
+        hotkey()  # stops dictation, with Right Ctrl still down
+        wait(lambda: "dictation off" in live.output(), 15)
+        wait(lambda: speech.poll() is not None, 30)
+        xtst.XTestFakeKeyEvent(display, code, 0, 0)
+        x11.XFlush(display)
+        pump(1.5)
+        check("stopping with the command key held: the speech heard meanwhile is not typed",
+              text(target) == "" and "typed:" not in live.output(), f"{text(target)!r}\n{live.output()[-400:]}")
+        check("stopping with the command key held: quits cleanly", quit(live.child) == 0)
 
         # A translated segment is one segment.
         live = Live("--translate-to", "es")
@@ -695,6 +880,20 @@ try:
         erase_case("translation: delete that, delete that", target, live, "delete that", translated)
         erase_case("translation: the first translated segment", target, live, "delete that", "")
         check("translation: quits cleanly", quit(live.child) == 0)
+
+        # Words are those of what was typed (Chinese, here), not of what was said.
+        live = Live("--translate-to", "zh")
+        [target] = new_editor()
+        focus_view(target)
+        live.begin()
+        live.say("Good morning my friend.")
+        chinese = text(target)
+        check("translation to Chinese: typed without spaces", bool(chinese) and " " not in chinese.strip(),
+              repr(chinese))
+        erase_shape("translation to Chinese: delete word takes a word, not the whole sentence", target, live,
+                    "delete word", len(chinese) - 1)
+        check("translation to Chinese: some of it is left", bool(text(target)), repr(text(target)))
+        check("translation to Chinese: quits cleanly", quit(live.child) == 0)
 
         # Real speech: the command key commits what came before it, listens to
         # what is said while it is down, and a non-command types nothing.

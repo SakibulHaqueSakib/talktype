@@ -247,3 +247,46 @@ fn only_english_is_marked_as_checked() {
         );
     }
 }
+
+#[test]
+fn a_count_is_a_whole_unsigned_integer_or_a_number_word() {
+    for language in [Language::English, Language::Spanish, Language::Bengali] {
+        let say = |count: &str| match language {
+            Language::English => format!("delete {count} words"),
+            Language::Spanish => format!("borra {count} palabras"),
+            _ => format!("{count}টি শব্দ মুছুন"),
+        };
+        for count in [
+            "-2", "+2", "2.0", "2.5", "2,0", "1,5", ".2", "−2", "–2", "2.00", "02", "0", "21",
+            "２.０",
+        ] {
+            assert_eq!(parse(language, &say(count)), None, "{language:?} {count:?}");
+        }
+        // A full stop after the count, before the next word (not before a suffix).
+        for count in ["2", "20", "7", "2."] {
+            if language == Language::Bengali && count.ends_with('.') {
+                continue;
+            }
+            assert_eq!(
+                parse(language, &say(count)),
+                edit(DeleteWords(count.trim_end_matches('.').parse().unwrap())),
+                "{language:?} {count:?}"
+            );
+        }
+    }
+    for language in [Language::Mandarin, Language::Cantonese] {
+        for (heard, expected) in [
+            ("删除2个词", edit(DeleteWords(2))),
+            ("删除20个词", edit(DeleteWords(20))),
+            ("删除2.0个词", None),
+            ("删除-2个词", None),
+            ("删除+2个词", None),
+            ("删除2,0个词", None),
+            ("删除2。0个词", None),
+            ("删除2，0个词", None),
+            ("删除二点五个词", None),
+        ] {
+            assert_eq!(parse(language, heard), expected, "{language:?} {heard:?}");
+        }
+    }
+}
