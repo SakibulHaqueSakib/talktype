@@ -3,6 +3,8 @@
 
 mod ffi;
 
+pub use ffi::OpenCc;
+
 use std::path::Path;
 use std::str::FromStr;
 
@@ -113,7 +115,7 @@ fn lexicon(text: &str) -> String {
 }
 
 enum Loaded {
-    Script(ffi::OpenCc),
+    Script(OpenCc),
     Lexicon,
     Model(ffi::Model),
 }
@@ -128,7 +130,7 @@ impl Translator {
             .into_iter()
             .map(|step| {
                 Ok(match step {
-                    Step::Script(config) => Loaded::Script(ffi::OpenCc::open(config)?),
+                    Step::Script(config) => Loaded::Script(OpenCc::open(config)?),
                     Step::Lexicon => Loaded::Lexicon,
                     Step::Model(from, to) => {
                         let dir = models.join(format!("{}_{}", from.code(), to.code()));
@@ -228,6 +230,14 @@ mod tests {
         );
         assert_eq!(route(Yue, ZhHant), [Script("hk2t.json"), Lexicon]);
         assert_eq!(route(En, En), []);
+    }
+
+    #[test]
+    fn opencc_converts_by_phrase() {
+        // 发 is 髮 in "hair" and 發 in "develop".
+        let hk = OpenCc::open("s2hk.json").unwrap();
+        assert_eq!(hk.convert("头发发展 OK").unwrap(), "頭髮發展 OK");
+        assert!(OpenCc::open("no-such.json").is_err());
     }
 
     #[test]

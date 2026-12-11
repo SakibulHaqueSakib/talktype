@@ -20,6 +20,13 @@ unsafe extern "C" {
     fn opencc_close(handle: *mut c_void) -> c_int;
     fn opencc_convert_utf8(handle: *mut c_void, text: *const c_char, length: usize) -> *mut c_char;
     fn opencc_convert_utf8_free(text: *mut c_char);
+    fn opencc_error() -> *const c_char;
+}
+
+fn opencc_failure(what: &str) -> String {
+    // SAFETY: opencc_error returns a C string owned by the library.
+    let why = unsafe { CStr::from_ptr(opencc_error()) };
+    format!("OpenCC {what}: {}", why.to_string_lossy())
 }
 
 /// Copy a string from the shim and free it.
@@ -81,7 +88,8 @@ impl Drop for Model {
     }
 }
 
-/// An OpenCC converter.
+/// Chinese script conversion with the system's OpenCC (Apache-2.0), linked
+/// dynamically.
 pub struct OpenCc(NonNull<c_void>);
 
 // SAFETY: the converter has no thread affinity and is not shared (not Sync).
@@ -97,14 +105,14 @@ impl OpenCc {
         NonNull::new(handle)
             .filter(|handle| handle.as_ptr() as isize != -1)
             .map(Self)
-            .ok_or_else(|| format!("OpenCC cannot load {config}"))
+            .ok_or_else(|| opencc_failure(&format!("cannot load {config}")))
     }
 
     pub fn convert(&self, text: &str) -> Result<String> {
         // SAFETY: a live handle, and `text` with its length.
         let out = unsafe { opencc_convert_utf8(self.0.as_ptr(), text.as_ptr().cast(), text.len()) };
         if out.is_null() {
-            return Err("OpenCC conversion failed".into());
+            return Err(opencc_failure("conversion failed"));
         }
         // SAFETY: a NUL-terminated string from OpenCC, freed once.
         unsafe {

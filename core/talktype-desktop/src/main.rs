@@ -1,8 +1,9 @@
-//! talktype-dictate: press Ctrl+Shift+Space, speak English, and the words are
-//! typed into the focused X11 window, as spoken or translated.
+//! talktype-dictate: press Ctrl+Shift+Space, speak, and the words are typed
+//! into the focused X11 window, as spoken or translated.
 
 mod asr;
 mod audio;
+mod lang;
 mod punct;
 mod punct47;
 mod translate;
@@ -20,37 +21,55 @@ use std::sync::{
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use sherpa_onnx::{OnlineRecognizer, OnlineStream, VoiceActivityDetector, Wave};
+use sherpa_onnx::{VoiceActivityDetector, Wave};
 use talktype_core::agc::Agc;
 use talktype_core::{CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind, Translation};
-use talktype_mt::Lang;
+use talktype_mt::OpenCc;
 
+use asr::{Recognizer, Utterance};
 use audio::{Mic, SAMPLE_RATE};
+use lang::{Lang, Script};
 use vad::Gate;
-use x11::X11;
+use x11::{Hotkey, X11};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const CHUNK: usize = SAMPLE_RATE as usize / 10;
 const MODELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/cache");
-const ASR_MODEL: &str = "sherpa-onnx-streaming-zipformer-en-2023-06-21";
 const VAD_MODEL: &str = "silero_vad.onnx";
-/// What is spoken. Only English until the other recognizers are wired in.
-const SOURCE: Lang = Lang::En;
-const USAGE: &str =
-    "Usage: talktype-dictate [--punct 47|en] [--translate-to <lang>] [--model <dir>]
+const USAGE: &str = "Usage: talktype-dictate [options] [--model <dir>]
        talktype-dictate --type <text>   type text into the focused window and exit
-       talktype-dictate --transcribe [--no-vad] [--realtime] <wav>...
+       talktype-dictate [options] --transcribe [--no-vad] [--realtime] <wav>...
                                         print what dictating each file would type
-       talktype-dictate --punctuate [--whole]
+       talktype-dictate [--punct 47|en] --punctuate [--whole]
                                         punctuate lines of words from stdin as
                                         dictation would (--whole: all at once)
-       talktype-dictate --translate-to <lang> --translate
-                                        translate lines of English from stdin
---punct picks the punctuation model: 47 (47 languages, default) or en (English).
---translate-to types a translation of what you say: es, bn, zh (zh-Hans),
-zh-Hant or yue (written Chinese, Hong Kong characters).
-Ctrl+Shift+Space starts and stops dictation; Ctrl+C quits.";
+       talktype-dictate [options] --translate-to <lang> --translate
+                                        translate lines from stdin
+Options:
+  --lang en|bn|es|zh|yue  language to start in (default en)
+  --script hans|hant      script for Mandarin (default: hans in the zh_CN and
+                          zh_SG locales, else hant)
+  --punct 47|en           punctuation model: 47 languages (default) or English
+                          only. Spanish uses neither: its recognizer punctuates.
+  --translate-to <lang>   type a translation of what you say: en, es, bn,
+                          zh (zh-Hans), zh-Hant or yue (written Chinese, Hong
+                          Kong characters)
+  --allow-unvalidated     also offer Cantonese translation, which has not passed
+                          its quality gate (for testing)
+--model replaces the starting language's model directory.
+Ctrl+Shift+Space starts and stops dictation, Ctrl+Shift+L switches to the next
+language, Ctrl+C quits.";
+
+#[derive(Clone, Copy)]
+struct Options {
+    lang: Lang,
+    script: Script,
+    punct: punct::Backend,
+    /// None types what was said.
+    translate_to: Option<talktype_mt::Lang>,
+    allow_unvalidated: bool,
+}
 
 /// Where committed text goes.
 trait Sink {
@@ -63,61 +82,68 @@ trait Sink {
 }
 
 struct Models {
-    recognizer: OnlineRecognizer,
+    lang: Lang,
+    recognizer: Recognizer,
     /// None runs the recognizer on all audio.
     vad: Option<VoiceActivityDetector>,
-    /// None types what was said.
-    translate_to: Option<Lang>,
+    /// Converts Chinese output to the user's script.
+    opencc: Option<OpenCc>,
+    translation: Option<translate::Running>,
 }
 
 impl Models {
-    fn load(asr_dir: &Path, gated: bool, options: Options) -> Result<Self> {
+    fn load(options: Options, asr_dir: Option<&Path>, gated: bool) -> Result<Self> {
         let cache = Path::new(MODELS);
-        punct::load(options.punct, cache)?;
-        if let Some(target) = options.translate_to {
-            translate::start(cache, SOURCE, target)?;
+        let lang = options.lang;
+        let direction = options.translate_to.map(|to| (lang.mt(options.script), to));
+        // Before anything slow, so that switching skips this language at once.
+        if let Some((from, to)) = direction {
+            translate::check(from, to, options.allow_unvalidated)?;
         }
+        if !lang.punctuates_itself() {
+            punct::load(options.punct, cache)?;
+        }
+        let asr_dir = asr_dir.map_or_else(|| cache.join(lang.model()), Path::to_path_buf);
+        let silence = match lang {
+            Lang::Es => asr::PAUSE_S,
+            _ => vad::SILENCE_S,
+        };
         Ok(Self {
-            translate_to: options.translate_to,
-            recognizer: asr::load(asr_dir)?,
+            lang,
+            recognizer: Recognizer::load(lang, &asr_dir)?,
             vad: gated
-                .then(|| vad::load(&cache.join(VAD_MODEL)))
+                .then(|| vad::load(&cache.join(VAD_MODEL), silence))
+                .transpose()?,
+            opencc: lang.opencc(options.script).map(OpenCc::open).transpose()?,
+            translation: direction
+                .map(|(from, to)| translate::start(cache, from, to))
                 .transpose()?,
         })
     }
 }
 
-/// Command-line choices that apply to every session.
-#[derive(Clone, Copy)]
-struct Options {
-    punct: punct::Backend,
-    translate_to: Option<Lang>,
-}
-
 /// One dictation, from hotkey to hotkey.
 struct Session<'a> {
-    recognizer: &'a OnlineRecognizer,
+    models: &'a Models,
     gate: Option<Gate<'a>>,
     agc: Agc,
-    stream: OnlineStream,
-    /// The policy generation whose audio `stream` holds.
+    utterance: Utterance,
+    /// The policy generation whose audio `utterance` holds.
     generation: u64,
     policy: CommitPolicy,
     editor: u32,
     audio: Vec<f32>,
     samples_fed: u64,
     copies_shown: usize,
-    /// Core types nothing until a segment ends, so the words heard so far
-    /// are shown from here.
-    translating: bool,
 }
 
 impl<'a> Session<'a> {
     fn new(models: &'a Models, editor: u32, sink: &impl Sink) -> Self {
         let config = Config {
-            format: Some(punct::format),
-            translation: models.translate_to.map(|target| Translation {
-                target: translate::language(target),
+            language: models.lang.core(),
+            format: (!models.lang.punctuates_itself()).then_some(punct::format),
+            translation: models.translation.as_ref().map(|running| Translation {
+                target: running.target,
                 translate: translate::hook,
             }),
             ..Config::default()
@@ -125,17 +151,16 @@ impl<'a> Session<'a> {
         let mut policy = CommitPolicy::new(editor.into(), config);
         policy.seed_ledger(sink.typed_before(editor));
         Self {
-            recognizer: &models.recognizer,
+            models,
             gate: models.vad.as_ref().map(Gate::new),
             agc: Agc::default(),
-            stream: models.recognizer.create_stream(),
+            utterance: models.recognizer.start(),
             generation: 0,
             policy,
             editor,
             audio: Vec::new(),
             samples_fed: 0,
             copies_shown: 0,
-            translating: models.translate_to.is_some(),
         }
     }
 
@@ -172,17 +197,19 @@ impl<'a> Session<'a> {
         };
         // Core drops a generation on focus change: its audio must go too.
         if self.policy.capture().generation != self.generation {
-            self.new_stream();
+            self.new_utterance();
         }
-        self.stream.accept_waveform(SAMPLE_RATE as i32, &speech);
-        self.decode(sink);
-        if ended {
+        self.utterance.accept(&speech);
+        self.decode(sink, false);
+        if ended || self.utterance.too_long() {
             self.end_utterance(sink);
-        } else if self.recognizer.is_endpoint(&self.stream)
+        } else if let (Recognizer::Streaming(recognizer), Utterance::Streaming(stream)) =
+            (&self.models.recognizer, &self.utterance)
+            && recognizer.is_endpoint(stream)
             && self.policy.capture().generation == self.generation
         {
+            recognizer.reset(stream);
             let op = self.policy.handle(Event::Endpoint(self.generation));
-            self.recognizer.reset(&self.stream);
             self.generation = self.policy.capture().generation;
             self.reset_level();
             self.deliver(sink, op);
@@ -196,44 +223,53 @@ impl<'a> Session<'a> {
         self.agc = Agc::default();
     }
 
-    fn new_stream(&mut self) {
-        self.stream = self.recognizer.create_stream();
+    fn new_utterance(&mut self) {
+        self.utterance = self.models.recognizer.start();
         self.generation = self.policy.capture().generation;
     }
 
     /// No more audio for this utterance: decode what is left and commit it.
     fn end_utterance(&mut self, sink: &mut impl Sink) {
         if self.policy.capture().generation == self.generation {
-            // Trailing silence lets the model emit the last word.
-            self.stream
-                .accept_waveform(SAMPLE_RATE as i32, &[0.0; SAMPLE_RATE as usize / 2]);
-            self.stream.input_finished();
-            self.decode(sink);
+            self.utterance.finish();
+            self.decode(sink, true);
             let op = self.policy.handle(Event::Endpoint(self.generation));
             self.deliver(sink, op);
         }
-        self.new_stream();
+        self.new_utterance();
         self.reset_level();
     }
 
-    fn decode(&mut self, sink: &mut impl Sink) {
-        while self.recognizer.is_ready(&self.stream) {
-            self.recognizer.decode(&self.stream);
+    /// Feed core every new hypothesis. `last` is the utterance's final decode.
+    fn decode(&mut self, sink: &mut impl Sink, last: bool) {
+        loop {
             let capture = self.policy.capture();
             if capture.generation != self.generation {
                 break;
             }
-            let Some(result) = self.recognizer.get_result(&self.stream) else {
-                continue;
-            };
             let now = self.samples_fed * 1_000 / u64::from(SAMPLE_RATE);
-            let words = asr::suffix(&result, capture, now);
-            if self.translating && !words.is_empty() {
-                let heard: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
-                show_tail(&heard.join(" "));
+            let idle = self.audio.len() < CHUNK;
+            let Some(words) = self.utterance.decode(
+                &self.models.recognizer,
+                self.models.opencc.as_ref(),
+                capture,
+                now,
+                (idle, last),
+            ) else {
+                break;
+            };
+            // Core types nothing until a segment ends when translating, so
+            // the words heard so far are shown from here.
+            if self.models.translation.is_some() && !words.is_empty() {
+                let heard: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
+                show_tail(&punct::join(&heard));
             }
             let op = self.policy.handle(Event::Hypothesis(capture, words));
             self.deliver(sink, op);
+            // Canary has one decode per step; a streaming model may have more.
+            if matches!(self.utterance, Utterance::Canary { .. }) {
+                break;
+            }
         }
     }
 
@@ -336,37 +372,79 @@ fn show_tail(text: &str) {
     let _ = std::io::stderr().flush();
 }
 
-fn dictate(model: PathBuf, options: Options) -> Result<()> {
+fn dictate(mut options: Options, model: Option<PathBuf>) -> Result<()> {
     let quit = Arc::new(AtomicBool::new(false));
     let flag = quit.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
-    let models = Models::load(&model, true, options)?;
+    let mut models = Models::load(options, model.as_deref(), true)?;
     let mut x = X11::connect()?;
-    x.grab_hotkey()?;
-    eprintln!("ready: Ctrl+Shift+Space starts and stops dictation, Ctrl+C quits");
+    x.grab_hotkeys()?;
+    eprintln!("language: {} ({})", models.lang.name(), models.lang.code());
+    eprintln!(
+        "ready: Ctrl+Shift+Space starts and stops dictation, Ctrl+Shift+L switches language, \
+         Ctrl+C quits"
+    );
 
+    while run(&models, &mut x, &quit, options.punct)? {
+        let start = Instant::now();
+        // Unload before loading, so that two recognizers are never in memory
+        // at once (plan §1.5).
+        drop(models);
+        models = loop {
+            options.lang = options.lang.next();
+            match Models::load(options, None, true) {
+                Ok(models) => break models,
+                Err(e) => eprintln!("cannot switch to {}: {e}", options.lang.name()),
+            }
+        };
+        eprintln!(
+            "language: {} ({}), switched in {} ms",
+            models.lang.name(),
+            models.lang.code(),
+            start.elapsed().as_millis()
+        );
+        // Presses made while loading are not further switches.
+        x.hotkey_pressed()?;
+    }
+    Ok(())
+}
+
+/// Dictate in one language until the user quits (false) or asks for the next
+/// language (true).
+fn run(models: &Models, x: &mut X11, quit: &AtomicBool, punct: punct::Backend) -> Result<bool> {
     let mut session: Option<(Session, Mic)> = None;
-    while !quit.load(Ordering::Relaxed) {
-        if x.hotkey_pressed()? {
-            if let Some(active) = session.take() {
-                stop(active, &mut x)?;
-            } else {
-                let window = x.focused();
-                if window == 0 {
-                    eprintln!("can't type here: no focused window");
+    let mut switch = false;
+    while !switch && !quit.load(Ordering::Relaxed) {
+        match x.hotkey_pressed()? {
+            Some(Hotkey::Toggle) => {
+                if let Some(active) = session.take() {
+                    stop(active, x)?;
                 } else {
-                    match Mic::open() {
-                        Ok(mic) => {
-                            session = Some((Session::new(&models, window, &x), mic));
-                            eprintln!("dictation on, typing into window {window:#x}");
+                    let window = x.focused();
+                    if window == 0 {
+                        eprintln!("can't type here: no focused window");
+                    } else {
+                        match Mic::open() {
+                            Ok(mic) => {
+                                session = Some((Session::new(models, window, x), mic));
+                                eprintln!("dictation on, typing into window {window:#x}");
+                            }
+                            Err(e) => eprintln!("cannot open the microphone: {e}"),
                         }
-                        Err(e) => eprintln!("cannot open the microphone: {e}"),
                     }
                 }
             }
+            Some(Hotkey::NextLanguage) => {
+                if matches!(punct, punct::Backend::English) {
+                    eprintln!("can't switch language: --punct en is English only");
+                } else {
+                    switch = true;
+                }
+            }
+            None => {}
         }
         if let Some((active, mic)) = &mut session
-            && !active.push(&mut x, mic.read(false))
+            && !active.push(x, mic.read(false))
         {
             session = None;
             x.restore_keymap()?;
@@ -374,11 +452,11 @@ fn dictate(model: PathBuf, options: Options) -> Result<()> {
         }
         sleep(Duration::from_millis(10));
     }
-    // Ctrl+C mid-dictation: type what was said before quitting.
+    // Ctrl+C or a language switch mid-dictation: type what was said first.
     if let Some(active) = session {
-        stop(active, &mut x)?;
+        stop(active, x)?;
     }
-    Ok(())
+    Ok(switch)
 }
 
 fn stop((session, mut mic): (Session, Mic), x: &mut X11) -> Result<()> {
@@ -411,8 +489,8 @@ impl Sink for Transcript {
 
 /// Run each file through a dictation session and print "name<TAB>typed text",
 /// then the CPU time used, not counting model loading.
-fn transcribe(files: &[PathBuf], gated: bool, realtime: bool, options: Options) -> Result<()> {
-    let models = Models::load(&Path::new(MODELS).join(ASR_MODEL), gated, options)?;
+fn transcribe(options: Options, files: &[PathBuf], gated: bool, realtime: bool) -> Result<()> {
+    let models = Models::load(options, None, gated)?;
     let cpu_before = cpu_seconds()?;
     let mut audio_seconds = 0.0;
     for path in files {
@@ -495,9 +573,11 @@ fn punctuate(backend: punct::Backend, whole: bool) -> Result<()> {
 }
 
 /// Print the translation of each stdin line, for scripts and tests.
-fn translate_lines(target: Lang) -> Result<()> {
+fn translate_lines(options: Options, to: talktype_mt::Lang) -> Result<()> {
+    let from = options.lang.mt(options.script);
+    translate::check(from, to, options.allow_unvalidated)?;
     let models = Path::new(MODELS).join("mt");
-    let translator = talktype_mt::Translator::load(&models, SOURCE, target)?;
+    let translator = talktype_mt::Translator::load(&models, from, to)?;
     for line in std::io::stdin().lock().lines() {
         println!("{}", translator.translate(&line?)?);
     }
@@ -535,48 +615,62 @@ fn type_once(text: &str) -> Result<()> {
         .map_err(|(typed, reason)| format!("typed {typed} bytes, then: {reason}").into())
 }
 
-fn main() -> ExitCode {
-    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+/// Take the leading "--name value" options off `args`.
+fn parse_options(args: &mut Vec<std::ffi::OsString>) -> Option<Options> {
     let mut options = Options {
+        lang: Lang::En,
+        script: Script::from_locale(),
         punct: punct::Backend::Multi,
         translate_to: None,
+        allow_unvalidated: false,
     };
-    while args.len() >= 2 {
-        if args[0] == "--punct" {
-            options.punct = match args[1].to_str() {
-                Some("47") => punct::Backend::Multi,
-                Some("en") => punct::Backend::English,
-                _ => {
-                    eprintln!("{USAGE}");
-                    return ExitCode::from(2);
-                }
-            };
-        } else if args[0] == "--translate-to" {
-            match args[1].to_str().unwrap_or_default().parse() {
-                Ok(SOURCE) => {
-                    eprintln!("--translate-to: that is the language being spoken");
-                    return ExitCode::from(2);
-                }
-                Ok(target) => options.translate_to = Some(target),
-                Err(e) => {
-                    eprintln!("--translate-to: {e}");
-                    return ExitCode::from(2);
+    while let Some(
+        flag @ ("--lang" | "--script" | "--punct" | "--translate-to" | "--allow-unvalidated"),
+    ) = args.first().and_then(|arg| arg.to_str())
+    {
+        if flag == "--allow-unvalidated" {
+            options.allow_unvalidated = true;
+            args.remove(0);
+            continue;
+        }
+        let value = args.get(1)?.to_str()?;
+        match flag {
+            "--lang" => options.lang = Lang::parse(value)?,
+            "--script" => options.script = Script::parse(value)?,
+            "--translate-to" => {
+                let target = value.parse();
+                options.translate_to =
+                    Some(target.map_err(|e| eprintln!("--translate-to: {e}")).ok()?);
+            }
+            _ => {
+                options.punct = match value {
+                    "47" => punct::Backend::Multi,
+                    "en" => punct::Backend::English,
+                    _ => return None,
                 }
             }
-        } else {
-            break;
         }
         args.drain(..2);
     }
+    let english_only = matches!(options.punct, punct::Backend::English);
+    (!english_only || options.lang == Lang::En).then_some(options)
+}
+
+fn main() -> ExitCode {
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let Some(options) = parse_options(&mut args) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
     let punct = options.punct;
     let result = match args.as_slice() {
-        [] => dictate(Path::new(MODELS).join(ASR_MODEL), options),
-        [flag, dir] if flag == "--model" => dictate(dir.into(), options),
+        [] => dictate(options, None),
+        [flag, dir] if flag == "--model" => dictate(options, Some(dir.into())),
         [flag] if flag == "--punctuate" => punctuate(punct, false),
-        [flag, whole] if flag == "--punctuate" && whole == "--whole" => punctuate(punct, true),
         [flag] if flag == "--translate" && options.translate_to.is_some() => {
-            translate_lines(options.translate_to.unwrap_or(SOURCE))
+            translate_lines(options, options.translate_to.unwrap())
         }
+        [flag, whole] if flag == "--punctuate" && whole == "--whole" => punctuate(punct, true),
         [flag, rest @ ..] if flag == "--transcribe" => {
             let flags = rest
                 .iter()
@@ -585,10 +679,10 @@ fn main() -> ExitCode {
             let (flags, files) = rest.split_at(flags);
             let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
             transcribe(
+                options,
                 &files,
                 !flags.iter().any(|arg| arg == "--no-vad"),
                 flags.iter().any(|arg| arg == "--realtime"),
-                options,
             )
         }
         [flag, text] if flag == "--type" => match text.to_str() {

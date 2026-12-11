@@ -16,6 +16,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::Result;
 
 const SPACE: u32 = 0x20;
+const L: u32 = 0x6c;
 const SHIFT_L: u32 = 0xffe1;
 const CORE_KEYBOARD: u16 = 0x100;
 /// Time for clients to reload the keymap before the remapped key arrives.
@@ -33,6 +34,14 @@ fn keysym(c: char) -> Option<u32> {
         ' '..='~' | '\u{a0}'..='\u{ff}' => Some(c.into()),
         c => Some(0x0100_0000 | u32::from(c)),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hotkey {
+    /// Ctrl+Shift+Space: start or stop dictation.
+    Toggle,
+    /// Ctrl+Shift+L: switch to the next language.
+    NextLanguage,
 }
 
 /// The server's core keyboard mapping.
@@ -122,6 +131,7 @@ pub struct X11 {
     root: Window,
     active_window: u32,
     space: u8,
+    l: u8,
     remap: Remap,
     /// When the last key was sent.
     last_key: Instant,
@@ -149,6 +159,7 @@ impl X11 {
             root,
             active_window,
             space: 0,
+            l: 0,
             last_key: Instant::now(),
             typed: HashMap::new(),
             remap: Remap {
@@ -161,6 +172,7 @@ impl X11 {
         (this.space, _) = keymap
             .find(SPACE, &[])
             .ok_or("no space key on this keyboard")?;
+        (this.l, _) = keymap.find(L, &[]).ok_or("no L key on this keyboard")?;
         Ok(this)
     }
 
@@ -176,38 +188,47 @@ impl X11 {
         read().ok().flatten().unwrap_or(0)
     }
 
-    /// Grab Ctrl+Shift+Space everywhere, with or without Caps and Num Lock.
-    pub fn grab_hotkey(&self) -> Result<()> {
+    /// Grab Ctrl+Shift+Space and Ctrl+Shift+L everywhere, with or without Caps
+    /// and Num Lock.
+    pub fn grab_hotkeys(&self) -> Result<()> {
         let base = ModMask::CONTROL | ModMask::SHIFT;
-        for locks in [
-            ModMask::default(),
-            ModMask::LOCK,
-            ModMask::M2,
-            ModMask::LOCK | ModMask::M2,
-        ] {
-            self.conn
-                .grab_key(
-                    false,
-                    self.root,
-                    base | locks,
-                    self.space,
-                    GrabMode::ASYNC,
-                    GrabMode::ASYNC,
-                )?
-                .check()
-                .map_err(|e| format!("cannot grab Ctrl+Shift+Space (already taken?): {e}"))?;
+        for (code, name) in [(self.space, "Space"), (self.l, "L")] {
+            for locks in [
+                ModMask::default(),
+                ModMask::LOCK,
+                ModMask::M2,
+                ModMask::LOCK | ModMask::M2,
+            ] {
+                self.conn
+                    .grab_key(
+                        false,
+                        self.root,
+                        base | locks,
+                        code,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    )?
+                    .check()
+                    .map_err(|e| format!("cannot grab Ctrl+Shift+{name} (already taken?): {e}"))?;
+            }
         }
         Ok(())
     }
 
-    /// Whether the hotkey was pressed since the last call. Waits for its
-    /// release, so that key repeat does not toggle again.
-    pub fn hotkey_pressed(&self) -> Result<bool> {
-        let mut pressed = false;
+    /// The hotkey pressed since the last call, if any. Waits for its release,
+    /// so that key repeat does not trigger it again.
+    pub fn hotkey_pressed(&self) -> Result<Option<Hotkey>> {
+        let mut pressed = None;
         while let Some(event) = self.conn.poll_for_event()? {
-            pressed |= matches!(event, Event::KeyPress(_));
+            if let Event::KeyPress(key) = event {
+                pressed = Some(if key.detail == self.l {
+                    Hotkey::NextLanguage
+                } else {
+                    Hotkey::Toggle
+                });
+            }
         }
-        if pressed {
+        if pressed.is_some() {
             // Still held after the timeout is not fatal: typing waits again.
             let _ = self.wait_released();
             while self.conn.poll_for_event()?.is_some() {}
@@ -421,7 +442,7 @@ impl X11 {
         Ok(())
     }
 
-    /// Wait until no modifier and no space key is held (the hotkey included).
+    /// Wait until no modifier and no space key is held (the hotkeys included).
     fn wait_released(&self) -> Result<()> {
         let held = ModMask::SHIFT | ModMask::CONTROL | ModMask::M1 | ModMask::M4 | ModMask::M5;
         let space = self.space;
