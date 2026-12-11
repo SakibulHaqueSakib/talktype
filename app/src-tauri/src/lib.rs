@@ -2,6 +2,8 @@
 //! the JSON data files and the dictation event channel. The real pipeline (core) plugs in later.
 
 mod demo;
+#[cfg(target_os = "linux")]
+mod dictation;
 mod events;
 mod overlay;
 mod store;
@@ -15,6 +17,7 @@ use store::{HistoryEntry, LocalModel, Paths, Settings, StorageInfo, Word};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Command-line flags (screenshots and demos).
+/// `--test-feed=<file>` feeds what the command key hears (end-to-end tests).
 /// `--demo` plays the scripted tour; `--demo-state=<name>` holds one overlay state;
 /// `--page=<route>` opens the companion window on a route; `--hide-main` keeps it hidden.
 #[derive(Serialize, Clone, Default)]
@@ -24,6 +27,9 @@ pub struct LaunchArgs {
     demo_state: Option<String>,
     page: Option<String>,
     hide_main: bool,
+    /// Testing (end-to-end): a file whose `cmd <words>` lines are what the command key hears.
+    #[serde(skip)]
+    test_feed: Option<String>,
 }
 
 impl LaunchArgs {
@@ -35,6 +41,7 @@ impl LaunchArgs {
                 _ if arg == "--hide-main" => a.hide_main = true,
                 Some(("--demo-state", v)) => a.demo_state = Some(v.into()),
                 Some(("--page", v)) => a.page = Some(v.into()),
+                Some(("--test-feed", v)) => a.test_feed = Some(v.into()),
                 _ => {}
             }
         }
@@ -47,11 +54,26 @@ struct Session {
     listening: bool,
 }
 
+/// No dictation engine off Linux yet: the window, tray and overlay run on the placeholders.
+#[cfg(not(target_os = "linux"))]
+mod dictation {
+    pub struct Dictation;
+    impl Dictation {
+        pub fn toggle(&self) {}
+        pub fn command_key(&self, _: bool) {}
+        pub fn undo(&self) {}
+        pub fn quit(&self) {}
+        pub fn settings_changed(&self, _: &crate::store::Settings) {}
+    }
+}
+
 struct Ctx {
     paths: Paths,
     args: LaunchArgs,
     session: Mutex<Session>,
     demo_started: Mutex<bool>,
+    /// The real engine; `None` in `--demo` and where there is none.
+    dictation: Mutex<Option<dictation::Dictation>>,
 }
 
 /// The one way events reach the UI. Also keeps the session flag and the tray in step.
@@ -63,6 +85,13 @@ pub fn emit(app: &AppHandle, ev: DictationEvent) {
         }
         DictationEvent::Error { kind, .. } => tray::on_error(app, *kind),
         _ => {}
+    }
+    // Testing (end-to-end): every event as a JSON line in this file.
+    if let Some(path) = std::env::var_os("TALKTYPE_EVENT_LOG") {
+        use std::io::Write as _;
+        if let (Ok(line), Ok(mut f)) = (serde_json::to_string(&ev), std::fs::OpenOptions::new().create(true).append(true).open(path)) {
+            let _ = writeln!(f, "{line}");
+        }
     }
     let _ = app.emit(EVENT_NAME, &ev);
 }
@@ -83,14 +112,21 @@ pub fn set_mode(app: &AppHandle, mode: &str) {
     let mut s = store::settings_get(&ctx.paths);
     s.mode = mode.into();
     if let Ok(s) = store::settings_set(&ctx.paths, s) {
+        if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
+            d.settings_changed(&s);
+        }
         tray::on_mode(app, &s.mode);
         let _ = app.emit("settings-changed", &s);
     }
 }
 
-/// Placeholder until the pipeline exists: flips the session and emits the matching events.
+/// Start or stop dictation: the engine's, or in `--demo` a placeholder that only flips the events.
 pub fn toggle_dictation(app: &AppHandle) {
     let ctx = app.state::<Ctx>();
+    if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
+        d.toggle();
+        return;
+    }
     let listening = ctx.session.lock().unwrap().listening;
     if listening {
         emit(app, DictationEvent::State { state: SessionState::Finishing });
@@ -154,6 +190,9 @@ fn settings_get(ctx: State<Ctx>) -> Settings {
 #[tauri::command]
 fn settings_set(app: AppHandle, ctx: State<Ctx>, settings: Settings) -> Result<Settings, String> {
     let s = store::settings_set(&ctx.paths, settings)?;
+    if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
+        d.settings_changed(&s);
+    }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.set_zoom(s.ui_zoom);
     }
@@ -226,9 +265,13 @@ fn storage_info(ctx: State<Ctx>) -> StorageInfo {
 fn dictation_toggle(app: AppHandle) {
     toggle_dictation(&app);
 }
-/// The CMD key or the overlay's HOLD CMD button. Placeholder until core owns the command state.
+/// The overlay's HOLD CMD button (Right Ctrl is read by the engine itself).
 #[tauri::command]
 fn dictation_command_key(app: AppHandle, ctx: State<Ctx>, down: bool) {
+    if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
+        d.command_key(down);
+        return;
+    }
     if !ctx.session.lock().unwrap().listening {
         return;
     }
@@ -251,9 +294,13 @@ fn dictation_command_key(app: AppHandle, ctx: State<Ctx>, down: bool) {
     }
 }
 
-/// Undo after a verified erase. Placeholder until core owns the ledger.
+/// The overlay's Undo button after a verified erase.
 #[tauri::command]
-fn dictation_undo(app: AppHandle, text: String) {
+fn dictation_undo(app: AppHandle, ctx: State<Ctx>, text: String) {
+    if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
+        d.undo();
+        return;
+    }
     emit(&app, DictationEvent::CommandResult { result: events::CommandOutcome::Undone { text } });
 }
 
@@ -277,6 +324,9 @@ fn open_main_window(app: AppHandle, page: Option<String>) {
 }
 #[tauri::command]
 fn quit_app(app: AppHandle) {
+    if let Some(d) = app.state::<Ctx>().dictation.lock().unwrap().as_ref() {
+        d.quit();
+    }
     app.exit(0);
 }
 
@@ -285,7 +335,11 @@ fn data_paths(app: &tauri::App) -> Paths {
         .map(PathBuf::from)
         .or_else(|| app.path().app_data_dir().ok())
         .unwrap_or_else(|| PathBuf::from("talktype-data"));
-    let models = std::env::var_os("TALKTYPE_MODELS_DIR").map(PathBuf::from).unwrap_or_else(|| data.join("models"));
+    // The app's own models, else (Linux) the folder `talktype-dictate` uses.
+    let own = data.join("models");
+    #[cfg(target_os = "linux")]
+    let own = dictation::models_dir(own);
+    let models = std::env::var_os("TALKTYPE_MODELS_DIR").map(PathBuf::from).unwrap_or(own);
     let _ = std::fs::create_dir_all(&data);
     Paths { data, models }
 }
@@ -322,8 +376,24 @@ pub fn run() {
             let paths = data_paths(app);
             let settings = store::settings_get(&paths);
             let hide_main = args.hide_main;
-            app.manage(Ctx { paths, args, session: Mutex::new(Session::default()), demo_started: Mutex::new(false) });
+            let test_feed = args.test_feed.clone();
+            let engine_wanted = !args.demo && args.demo_state.is_none();
+            let engine_paths = paths.clone();
+            app.manage(Ctx {
+                paths,
+                args,
+                session: Mutex::new(Session::default()),
+                demo_started: Mutex::new(false),
+                dictation: Mutex::new(None),
+            });
             let handle = app.handle().clone();
+            // After `manage`: the engine's thread emits events (and so reads `Ctx`) at once.
+            #[cfg(target_os = "linux")]
+            if engine_wanted {
+                *app.state::<Ctx>().dictation.lock().unwrap() = Some(dictation::start(&handle, &engine_paths, &settings, test_feed));
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (engine_wanted, engine_paths, test_feed);
             overlay::init(&handle);
             let tray_ok = tray::init(&handle, &settings.mode);
             if let Some(main) = app.get_webview_window("main") {

@@ -9,7 +9,7 @@
   const s = $derived(app.settings);
   const running = $derived(app.session.kind !== "idle");
   const translating = $derived(s.mode === "translation");
-  const installed = $derived(new Set(app.models.map((m) => m.id)));
+  const installed = $derived(new Set(app.models.flatMap((m) => [m.id, ...m.packs])));
   const need = $derived(missingPacks(requiredPacks(s.mode, s.sourceLang, translating ? s.targetLang : null), installed));
   const stateLabel = $derived(
     {

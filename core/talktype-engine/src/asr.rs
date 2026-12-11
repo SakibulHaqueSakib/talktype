@@ -11,7 +11,7 @@ use talktype_core::{AudioTime, Capture, Word};
 use talktype_mt::OpenCc;
 
 use crate::Result;
-use crate::audio::SAMPLE_RATE;
+use crate::SAMPLE_RATE;
 use crate::lang::Lang;
 use crate::punct::is_han;
 
@@ -44,7 +44,7 @@ pub enum Utterance {
 }
 
 impl Recognizer {
-    pub fn load(lang: Lang, dir: &Path) -> Result<Self> {
+    pub fn load(lang: Lang, dir: &Path, pause_s: f32) -> Result<Self> {
         let file = |name: &str| -> Result<Option<String>> {
             let path = dir.join(name);
             if !path.is_file() {
@@ -71,7 +71,7 @@ impl Recognizer {
             decoding_method: Some("greedy_search".into()),
             enable_endpoint: true,
             rule1_min_trailing_silence: 2.4,
-            rule2_min_trailing_silence: PAUSE_S,
+            rule2_min_trailing_silence: pause_s,
             rule3_min_utterance_length: 20.0,
             ..Default::default()
         };

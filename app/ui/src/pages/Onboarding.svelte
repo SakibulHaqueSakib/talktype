@@ -12,7 +12,7 @@
   let reverse = $state(false);
   let mic = $state<"idle" | "ok" | "denied">("idle");
 
-  const installed = $derived(new Set(app.models.map((m) => m.id)));
+  const installed = $derived(new Set(app.models.flatMap((m) => [m.id, ...m.packs])));
   const wanted = $derived.by(() => {
     const packs = requiredPacks(target ? "translation" : "dictation", s.sourceLang, target || null);
     if (target && reverse) packs.push(...requiredPacks("translation", target, s.sourceLang));

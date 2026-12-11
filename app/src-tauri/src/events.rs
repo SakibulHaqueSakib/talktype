@@ -1,5 +1,5 @@
-//! Events the UI consumes (docs/plan-ui.md §5, §6). The real pipeline (core, a later task) emits
-//! these on the `dictation` event; for now `demo.rs` and the start/stop commands do.
+//! Events the UI consumes (docs/plan-ui.md §5, §6). `dictation.rs` maps the engine's status onto
+//! these on the `dictation` event (`demo.rs` plays them from a script).
 //! The wire format is JSON with camelCase fields and a `type` tag; `ui/src/lib/types.ts` mirrors it.
 
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,8 @@ pub enum ErrorKind {
     ModelMissing,
     /// The target window rejected input; the text is saved for Copy (rescue, amber).
     DeliveryFailed,
+    /// Anything else the engine reports (no focused window, no input route…).
+    Other,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

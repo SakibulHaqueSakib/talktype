@@ -100,7 +100,8 @@
           tentative = { text: "", lang: "en" };
           tr = null;
         }
-        if (e.state.kind !== "idle") toast = null;
+        // A command's result (toast) arrives before the state goes back to listening: keep it up.
+        if (e.state.kind !== "idle" && was !== "command") toast = null;
         break;
       }
       case "level": level = e.level; break;

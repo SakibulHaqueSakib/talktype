@@ -31,7 +31,7 @@ use talktype_core::commands::is_grapheme_boundary_in_window;
 
 /// The messages of plan §4.5.
 pub const CHANGED: &str = "Can't erase here: the text changed";
-pub const UNSUPPORTED: &str = "Can't erase in this app; use the app's Undo";
+pub const UNSUPPORTED: &str = talktype_engine::UNSUPPORTED;
 /// An edit was sent and what happened to it is not known.
 pub const UNCERTAIN: &str = "Can't tell whether it was erased: check the text";
 

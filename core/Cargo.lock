@@ -1819,12 +1819,22 @@ dependencies = [
  "cpal",
  "ctrlc",
  "futures-lite",
- "ort",
  "rtrb",
  "sherpa-onnx",
  "talktype-core",
+ "talktype-engine",
  "talktype-mt",
  "x11rb",
+]
+
+[[package]]
+name = "talktype-engine"
+version = "0.1.0"
+dependencies = [
+ "ort",
+ "sherpa-onnx",
+ "talktype-core",
+ "talktype-mt",
 ]
 
 [[package]]

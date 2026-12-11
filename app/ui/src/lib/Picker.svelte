@@ -8,7 +8,7 @@
   let dlg: HTMLDialogElement;
   const s = $derived(app.settings);
   const translating = $derived(s.mode === "translation");
-  const installed = $derived(new Set(app.models.map((m) => m.id)));
+  const installed = $derived(new Set(app.models.flatMap((m) => [m.id, ...m.packs])));
 
   $effect(() => {
     if (app.pickerOpen && !dlg.open) {

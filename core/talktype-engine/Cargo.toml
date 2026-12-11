@@ -1,0 +1,13 @@
+[package]
+name = "talktype-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# No ONNX Runtime of its own ("alternative-backend"): punct47.rs hands it the
+# one that sherpa-onnx links.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "alternative-backend", "api-24"] }
+sherpa-onnx = "2.0.4"
+talktype-core = { path = "../talktype-core" }
+talktype-mt = { path = "../talktype-mt" }

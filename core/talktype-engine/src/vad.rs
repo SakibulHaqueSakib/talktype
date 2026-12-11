@@ -6,8 +6,7 @@ use std::path::Path;
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 
 use crate::Result;
-use crate::asr::PAUSE_S;
-use crate::audio::SAMPLE_RATE;
+use crate::SAMPLE_RATE;
 
 /// Silero misses quiet speech at its usual 0.5 and unamplified input. These
 /// two keep gated English FLEURS WER at 10.8% against 10.6% ungated (12.0%
@@ -42,8 +41,8 @@ pub struct Vad {
     lull: Option<VoiceActivityDetector>,
 }
 
-pub fn load(model: &Path, canary: bool) -> Result<Vad> {
-    let pause = if canary { PAUSE_S } else { PAUSE_S - LAG_S };
+pub fn load(model: &Path, canary: bool, pause_s: f32) -> Result<Vad> {
+    let pause = if canary { pause_s } else { pause_s - LAG_S };
     Ok(Vad {
         pause: detector(model, pause)?,
         lull: canary.then(|| detector(model, LULL_S)).transpose()?,

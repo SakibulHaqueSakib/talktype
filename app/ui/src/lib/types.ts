@@ -17,7 +17,7 @@ export type CommandOutcome =
   | { kind: "noCommandRecognized" }
   | { kind: "executed"; name: string };
 
-export type ErrorKind = "micPermission" | "storageFull" | "lowMemory" | "modelMissing" | "deliveryFailed";
+export type ErrorKind = "micPermission" | "storageFull" | "lowMemory" | "modelMissing" | "deliveryFailed" | "other";
 
 export type DictationEvent =
   | { type: "state"; state: SessionState }
@@ -88,6 +88,8 @@ export interface LocalModel {
   id: string;
   versions: string[];
   sizeBytes: number;
+  /** Pack ids (`core`, `asr-en`, `mt-es-en`…) this folder provides. */
+  packs: string[];
 }
 
 export interface StorageInfo {

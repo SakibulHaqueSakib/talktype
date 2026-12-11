@@ -12,7 +12,7 @@ use sherpa_onnx::LinearResampler;
 
 use crate::Result;
 
-pub const SAMPLE_RATE: u32 = 16_000;
+pub use talktype_engine::SAMPLE_RATE;
 /// Capacity of the ring: how long the decoder or the typing may stall.
 const RING_SECONDS: usize = 30;
 

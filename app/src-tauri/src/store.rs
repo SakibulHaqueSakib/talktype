@@ -308,6 +308,34 @@ pub struct LocalModel {
     pub id: String,
     pub versions: Vec<String>,
     pub size_bytes: u64,
+    /// The packs the picker counts as installed because of this folder.
+    pub packs: Vec<String>,
+}
+
+/// The engine's folder names (`talktype-engine/src/lang.rs`) as the picker's pack ids.
+fn packs_of(dir: &Path, id: &str) -> Vec<String> {
+    let one = |p: &str| vec![p.to_owned()];
+    match id {
+        "sherpa-onnx-streaming-zipformer-en-2023-06-21" => one("asr-en"),
+        "sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09" => one("asr-bn"),
+        "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8" => one("asr-es"),
+        "sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12" => one("asr-zh"),
+        "sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en" => one("asr-yue"),
+        "punct47" => one("core"),
+        // `mt/<from>_<to>`, with the two Chinese scripts as one pack.
+        "mt" => fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|d| {
+                        let name = d.file_name().to_string_lossy().replace("-Hans", "").replace("-Hant", "");
+                        let (a, b) = name.split_once('_')?;
+                        Some(format!("mt-{a}-{b}"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 fn dir_size(p: &Path) -> u64 {
@@ -329,13 +357,18 @@ pub fn models_list(p: &Paths) -> Vec<LocalModel> {
     let mut out: Vec<LocalModel> = fs::read_dir(&p.models)
         .map(|rd| {
             rd.flatten()
-                .filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.'))
+                // `fleurs*` are the test recordings of a checkout's cache, not models.
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    e.path().is_dir() && !name.starts_with('.') && !name.starts_with("fleurs")
+                })
                 .map(|e| {
                     let mut versions: Vec<String> = fs::read_dir(e.path())
                         .map(|v| v.flatten().filter(|x| x.path().is_dir()).map(|x| x.file_name().to_string_lossy().into_owned()).collect())
                         .unwrap_or_default();
                     versions.sort();
-                    LocalModel { id: e.file_name().to_string_lossy().into_owned(), versions, size_bytes: dir_size(&e.path()) }
+                    let id = e.file_name().to_string_lossy().into_owned();
+                    LocalModel { packs: packs_of(&e.path(), &id), id, versions, size_bytes: dir_size(&e.path()) }
                 })
                 .collect()
         })

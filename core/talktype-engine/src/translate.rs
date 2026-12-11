@@ -12,7 +12,7 @@ use std::time::Instant;
 use talktype_core::Language;
 use talktype_mt::{Lang, Translator};
 
-use crate::Result;
+use crate::{Listener, Result, Status};
 
 /// A source segment and its translation.
 type Done = (String, String);
@@ -54,7 +54,7 @@ pub struct Running {
 
 /// Load the models for one direction and start the thread. Drop any earlier
 /// `Running` first.
-pub fn start(cache: &Path, from: Lang, to: Lang) -> Result<Running> {
+pub fn start(cache: &Path, from: Lang, to: Lang, listener: Listener) -> Result<Running> {
     let translator = Translator::load(&cache.join("mt"), from, to)?;
     // The first translation sets up the model's backend: do it now, not on
     // the first thing the user says.
@@ -67,11 +67,16 @@ pub fn start(cache: &Path, from: Lang, to: Lang) -> Result<Running> {
             for source in inbox {
                 let start = Instant::now();
                 let translated = translator.translate(&source).unwrap_or_else(|e| {
-                    eprintln!("\r\x1b[K{e}\nnot translated (copy it from here): {source}");
+                    listener(Status::TranslationFailed {
+                        error: e.to_string(),
+                        source: source.clone(),
+                    });
                     String::new()
                 });
-                let ms = start.elapsed().as_secs_f64() * 1_000.0;
-                eprintln!("\r\x1b[Koriginal: {source:?} (translated in {ms:.0} ms)");
+                listener(Status::Original {
+                    source: source.clone(),
+                    ms: start.elapsed().as_millis() as u64,
+                });
                 if outbox.send((source, translated)).is_err() {
                     break;
                 }

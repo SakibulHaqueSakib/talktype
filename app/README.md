@@ -1,8 +1,13 @@
 # TalkType desktop app shell
 
 Tauri 2 + Svelte 5 + Vite (TypeScript, pnpm). It holds the companion window, the dictation overlay,
-the tray, and the JSON data files. The dictation pipeline (core) is not wired in yet: events come from
-`--demo` and from placeholder start/stop commands. Design: `docs/plan-ui.md` (Option A, "Tactile Studio");
+the tray, and the JSON data files. On Linux/X11 it runs the real dictation engine (`core/talktype-desktop`
+on `core/talktype-engine`): Ctrl+Shift+Space, Right Ctrl and typing into the focused window work as in
+`talktype-dictate`. `--demo` and the other `--demo-state` flags do not start the engine and play scripted events.
+Models: the app's own `<data>/models` if it holds `silero_vad.onnx`, else the folder `talktype-dictate` uses
+(`models/cache` of a checkout); `TALKTYPE_MODELS_DIR` overrides both. Building needs `BERGAMOT_BUILD` as for core.
+`tools/e2e.py` drives the whole thing on private Xvfb/PipeWire/AT-SPI (see its docstring); `--test-feed=<file>` and
+`TALKTYPE_EVENT_LOG=<file>` are its test hooks. Design: `docs/plan-ui.md` (Option A, "Tactile Studio");
 tokens: `design-tokens/tokens.css`, imported as is.
 
 ## Run and check

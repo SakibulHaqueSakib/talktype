@@ -502,9 +502,10 @@ impl X11 {
 
     /// Grab Ctrl+Shift+Space and Ctrl+Shift+L everywhere, with or without Caps
     /// and Num Lock.
-    pub fn grab_hotkeys(&self) -> Result<()> {
+    pub fn grab_hotkeys(&self, language: bool) -> Result<()> {
         let base = ModMask::CONTROL | ModMask::SHIFT;
-        for (code, name) in [(self.space, "Space"), (self.watch.l, "L")] {
+        let keys = [(self.space, "Space"), (self.watch.l, "L")];
+        for (code, name) in &keys[..if language { 2 } else { 1 }] {
             for locks in [
                 ModMask::default(),
                 ModMask::LOCK,
@@ -516,7 +517,7 @@ impl X11 {
                         false,
                         self.root,
                         base | locks,
-                        code,
+                        *code,
                         GrabMode::ASYNC,
                         GrabMode::ASYNC,
                     )?
@@ -866,7 +867,7 @@ impl X11 {
     }
 }
 
-impl crate::Sink for X11 {
+impl talktype_engine::Sink for X11 {
     fn focused(&self) -> u64 {
         self.editor()
     }
