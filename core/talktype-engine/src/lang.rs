@@ -61,6 +61,7 @@ impl Lang {
     }
 
     /// What the translator reads: the recognizer's words, after OpenCC.
+    #[cfg(feature = "native")]
     pub fn mt(self, script: Script) -> talktype_mt::Lang {
         use talktype_mt::Lang as Mt;
         match self {

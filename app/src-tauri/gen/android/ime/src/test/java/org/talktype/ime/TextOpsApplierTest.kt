@@ -150,6 +150,12 @@ class TextOpsApplierTest {
         assertEquals(Ack.Fail(1, "", "unconfirmed"), erase(" world."))
     }
 
+    @Test fun deletingTheWholeFieldStillRequiresAChangedReadBack() {
+        setUp(FakeEditor("Hello.", deleteWorks = false))
+        assertEquals(Ack.Fail(1, "", "unconfirmed"), erase("Hello."))
+        assertEquals("Hello.", field.text)
+    }
+
     @Test fun eraseCountsUtf16UnitsSoEmojiAreWholeDeleted() {
         setUp(FakeEditor("ok 😀")) // 😀 is two UTF-16 units
         assertEquals(Ack.Ok(1, " 😀"), erase(" 😀"))
@@ -211,5 +217,29 @@ class TextOpsApplierTest {
     @Test fun noConnectionFailsInsteadOfThrowing() {
         applier.attach(null, ed)
         assertEquals(Ack.Fail(1, "", "no-connection"), tentative("x"))
+    }
+
+    @Test fun readBackReturnsTheTailOfTheLedgerTheEditorShows() {
+        commit("Hello world. ")
+        assertEquals("Hello world. ", applier.readBack("Hello world. ", "Hello world. "))
+        commit("Next one.")
+        assertEquals("Hello world. Next one.", applier.readBack("Hello world. Next one.", "Next one."))
+        // Text the user typed before ours is not ours: only the common tail counts.
+        setUp(FakeEditor("abc"))
+        commit(" Hi")
+        assertEquals(" Hi", applier.readBack("xx Hi", " Hi"))
+    }
+
+    @Test fun readBackLooksPastTheOwnedSpan() {
+        commit("Hello ", "wor")
+        assertEquals("Hello ", applier.readBack("Hello ", "Hello "))
+    }
+
+    @Test fun readBackIsEmptyWhenTheTextIsNotThere() {
+        commit("Hello ")
+        field.text = "Hellp "; field.cursor = 6; field.selEnd = 6 // the app changed it
+        assertEquals("", applier.readBack("Hello ", "Hello "))
+        applier.attach(null, ed)
+        assertEquals("", applier.readBack("Hello ", "Hello "))
     }
 }

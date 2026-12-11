@@ -11,6 +11,7 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
@@ -18,10 +19,19 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import java.io.File
+import java.util.concurrent.Executors
+import uniffi.talktype_ffi.Engine
+import uniffi.talktype_ffi.EngineException
+import uniffi.talktype_ffi.EngineFault
+import uniffi.talktype_ffi.EngineState
+import uniffi.talktype_ffi.StatusEvent
+import uniffi.talktype_ffi.StatusListener
 
 /**
  * The TalkType keyboard service. Owns the keyboard view, the [TextOpsApplier] for the focused editor and the
- * mic/dictation session. Voice runs on the DEBUG path ([DebugDictation]) until the engine is wired in.
+ * mic/dictation session. Dictation is the Rust engine (core/talktype-ffi, through UniFFI): audio goes in with
+ * [Engine.push], text comes back as ops through [EngineSink] into the [TextOpsApplier], everything else
+ * (level, tentative text, command results) as [StatusEvent]s.
  */
 class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     private lateinit var kb: KeyboardView
@@ -33,22 +43,42 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     private var secure = false
     private var themeOverride: String? = null
     private var committedPreview = ""
-    private var dictation: DebugDictation? = null
+    private lateinit var engine: Engine
+    private lateinit var sink: EngineSink
     private var mic: MicCapture? = null
-    private var injecting = false
-    private var t0 = 0L
+    private var dictating = false
+    private var sessionPending = false
+    private var sessionListening = false
+    private var sessionEditor = 0L
+    private var destroyed = false
+    @Volatile private var feedThread: Thread? = null
+    private var idleUnloadMs = IDLE_UNLOAD_MS
+    /** One thread for everything that waits on the engine (load, start): never the main thread. */
+    private val bg = Executors.newSingleThreadExecutor { Thread(it, "tt-engine-call") }
+    private val unload = Runnable { if (!sessionPending) bg.execute { engine.unload(); Log.i(TAG, "models unloaded (idle)") } }
 
     // ------------------------------------------------------------------ lifecycle
 
     override fun onCreate() {
         super.onCreate()
         if (debuggable()) registerDebugReceiver()
+        sink = EngineSink(applier, main) { op, ack ->
+            if (debuggable()) Log.i(TAG, "$op -> $ack field=\"${currentInputConnection?.getTextBeforeCursor(160, 0)}\"")
+        }
+        engine = Engine(modelsDir().path, "en", sink, object : StatusListener {
+            override fun onStatus(status: StatusEvent) { main.post { onEngineStatus(status) } }
+        })
     }
 
     override fun onDestroy() {
-        runCatching { unregisterReceiver(debugReceiver) }
+        destroyed = true
+        if (debuggable()) unregisterReceiver(debugReceiver)
         stopDictation()
-        dictation?.release()
+        sink.editor = 0
+        main.removeCallbacks(unload)
+        main.removeCallbacks(clearFlash)
+        bg.execute { engine.close() }
+        bg.shutdown()
         super.onDestroy()
     }
 
@@ -82,6 +112,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         val cls = type and android.text.InputType.TYPE_MASK_CLASS
         val variation = type and android.text.InputType.TYPE_MASK_VARIATION
         secure = isPassword(cls, variation)
+        sink.editor = if (secure) 0 else editorId
         applier.attach(currentInputConnection?.let { IcLink(it) }, editorId, forceCommitOnly = type == android.text.InputType.TYPE_NULL)
         pendingLayer = when {
             secure -> Layer.QWERTY
@@ -104,11 +135,19 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         }
         kb.setMicState(if (hasMic()) MicState.IDLE else MicState.NEEDS_PERMISSION)
         kb.setLayer(pendingLayer)
-        // ponytail: warm-up of the model on onStartInputView (plan-app §1.5) belongs to the engine.
+        // Warm-up (plan §1.5): the models load now, so the mic pad answers at once; 5 minutes idle unloads them.
+        if (!secure) warmUp()
+        scheduleUnload()
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        stopDictation()
+        super.onFinishInputView(finishingInput)
     }
 
     override fun onFinishInput() {
         stopDictation()
+        sink.editor = 0
         applier.attach(null, editorId)
         super.onFinishInput()
     }
@@ -156,78 +195,151 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         kb.setLook(Look(name, Tokens.byName(name)))
     }
 
-    // ------------------------------------------------------------------ TextOps
-
-    private fun apply(op: TextOp) {
-        val ack = applier.apply(op)
-        Log.i(TAG, "+${System.currentTimeMillis() - t0}ms $op -> $ack field=\"${currentInputConnection?.getTextBeforeCursor(60, 0)}\"")
-        when (op) {
-            is TextOp.Tentative -> kb.setPreview(committedPreview, op.text)
-            is TextOp.Commit -> { committedPreview += op.stable; kb.setPreview(committedPreview, op.rest) }
-            is TextOp.Clear -> kb.setPreview(committedPreview, "")
-            else -> {}
-        }
-        if (ack is Ack.Fail) stopDictation() // §3.2: a failed delivery stops typing in this session
-    }
-
-    // ------------------------------------------------------------------ dictation (debug path)
+    // ------------------------------------------------------------------ engine
 
     private fun modelsDir() = File(filesDir, "models")
 
-    private fun session(): DebugDictation {
-        dictation?.let { return it }
-        return DebugDictation(
-            models = modelsDir(),
-            editorId = { editorId },
-            onOp = { apply(it) },
-            onLevel = { l -> main.post { if (::kb.isInitialized) kb.setLevel((l * 10f).coerceAtMost(1f)) } },
-            onState = { s ->
-                when {
-                    s == "loading" -> kb.setMicState(MicState.LOADING, "Loading English model")
-                    s == "listening" -> kb.setMicState(MicState.LISTENING)
-                    s == "idle" -> { kb.setMicState(MicState.IDLE); kb.setLevel(0f) }
-                    s.startsWith("error:") -> kb.setMicState(MicState.ERROR, "Model not installed")
-                }
-            },
-        ).also { dictation = it }
+    private fun scheduleUnload() {
+        main.removeCallbacks(unload)
+        main.postDelayed(unload, idleUnloadMs)
     }
 
-    private fun startDictation(fromMic: Boolean): Boolean {
-        if (secure) return false
-        t0 = System.currentTimeMillis()
-        val d = session()
-        if (fromMic) {
-            val m = MicCapture { d.feed(it) }
-            if (!m.start(this)) { kb.setMicState(MicState.NEEDS_PERMISSION); return false }
-            mic = m
+    private fun warmUp() {
+        if (engine.isLoaded()) return
+        bg.execute {
+            val t = System.currentTimeMillis()
+            try { engine.load(); Log.i(TAG, "models loaded in ${System.currentTimeMillis() - t} ms") }
+            catch (e: EngineException) { Log.w(TAG, "warm-up failed: ${e.message}") }
         }
-        d.begin()
+    }
+
+    private fun flash(text: String) {
+        kb.setPreview(committedPreview, text)
+        main.removeCallbacks(clearFlash)
+        main.postDelayed(clearFlash, 2500)
+    }
+
+    private val clearFlash = Runnable { if (::kb.isInitialized) kb.setPreview(committedPreview, "") }
+
+    private fun onEngineStatus(e: StatusEvent) {
+        if (destroyed || !::kb.isInitialized) return
+        if (e !is StatusEvent.State && sessionPending && sessionEditor != sink.editor) return
+        when (e) {
+            is StatusEvent.Level -> kb.setLevel(e.level)
+            is StatusEvent.State -> when (val st = e.state) {
+                is EngineState.Loading -> kb.setMicState(MicState.LOADING, "Loading ${st.language} model")
+                is EngineState.Idle -> {
+                    if (sessionListening) {
+                        sessionListening = false
+                        sessionPending = false
+                        stopDictation()
+                    }
+                    if (!sessionPending) {
+                        kb.setMicState(if (hasMic()) MicState.IDLE else MicState.NEEDS_PERMISSION)
+                        kb.setLevel(0f)
+                    }
+                }
+                is EngineState.Listening -> {
+                    sessionListening = true
+                    if (dictating) kb.setMicState(MicState.LISTENING)
+                }
+                is EngineState.Command -> if (dictating) kb.setMicState(MicState.COMMAND)
+                is EngineState.Finishing -> {}
+            }
+            is StatusEvent.Tentative -> kb.setPreview(committedPreview, e.text)
+            is StatusEvent.Commit -> { committedPreview += e.text; kb.setPreview(committedPreview, "") }
+            is StatusEvent.Erased -> { committedPreview = committedPreview.removeSuffix(e.text); flash("Erased") }
+            is StatusEvent.PutBack -> { committedPreview += e.text; flash("Put back") }
+            is StatusEvent.Refused -> flash(e.reason)
+            is StatusEvent.CommandCancelled -> flash("Command cancelled: ${e.reason}")
+            is StatusEvent.NotACommand -> flash("Not a command")
+            is StatusEvent.NotTyped -> flash("Not typed: ${e.text}")
+            is StatusEvent.Stopped -> stopDictation()
+            is StatusEvent.Error -> {
+                Log.w(TAG, "engine error ${e.fault}: ${e.message}")
+                when (e.fault) {
+                    EngineFault.MODEL_MISSING -> kb.setMicState(MicState.ERROR, "Model not installed")
+                    EngineFault.DELIVERY -> { flash("Typing stopped"); stopDictation() }
+                    else -> flash(e.message)
+                }
+            }
+            else -> Unit
+        }
+        if (debuggable() && e !is StatusEvent.Level) Log.d(TAG, "status $e")
+    }
+
+    /** Loads (if needed) and starts a session on the engine thread, then `onReady` runs on the main thread. */
+    private fun startDictation(onReady: () -> Unit): Boolean {
+        if (secure || sessionPending || sink.editor == 0L) return false
+        val editor = sink.editor
+        sessionEditor = editor
+        sessionPending = true
+        dictating = true
+        main.removeCallbacks(unload)
+        bg.execute {
+            try {
+                engine.load()
+                engine.start(editor)
+                main.post { if (!destroyed && dictating && sink.editor == editor) onReady() }
+            } catch (e: EngineException) {
+                Log.w(TAG, "start failed: ${e.message}")
+                main.post {
+                    if (!destroyed) {
+                        dictating = false
+                        sessionPending = false
+                        if (sink.editor == editor) kb.setMicState(MicState.ERROR, "Could not start dictation")
+                        scheduleUnload()
+                    }
+                }
+            }
+        }
         return true
     }
 
+    private fun startMic() {
+        val capture = MicCapture { engine.push(it.asList()) }
+        if (runCatching { capture.start(this) }.getOrDefault(false)) {
+            mic = capture
+        } else {
+            stopDictation()
+            kb.setMicState(MicState.ERROR, "Microphone unavailable")
+        }
+    }
+
     private fun stopDictation() {
-        injecting = false
-        mic?.stop(); mic = null
-        dictation?.end()
+        feedThread?.interrupt()
+        feedThread = null
+        mic?.stop()
+        mic = null
+        if (dictating) {
+            dictating = false
+            // Order stop after load/start even when the pad is tapped while loading.
+            bg.execute { engine.stop() }
+        }
+        if (::kb.isInitialized) scheduleUnload()
     }
 
     // ------------------------------------------------------------------ KeyboardView.Listener
 
     override fun onMicTap() {
-        if (secure) return
-        if (kb.micState == MicState.LISTENING || kb.micState == MicState.LOADING) { stopDictation(); return }
+        if (secure) {
+            if (debuggable()) Log.i(TAG, "mic refused in password field")
+            return
+        }
+        if (dictating) { stopDictation(); return }
         if (!hasMic()) {
             kb.setMicState(MicState.NEEDS_PERMISSION)
             startActivity(Intent(this, MicPermissionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return
         }
-        startDictation(fromMic = true)
+        if (startDictation { startMic() } && !engine.isLoaded()) {
+            kb.setMicState(MicState.LOADING, "Loading English model")
+        }
     }
 
     override fun onCommand(down: Boolean) {
-        // ponytail: visual state only; the command capture window belongs to the engine (plan-app §4.3).
-        if (down && kb.micState == MicState.LISTENING) kb.setMicState(MicState.COMMAND)
-        else if (!down && kb.micState == MicState.COMMAND) kb.setMicState(MicState.LISTENING)
+        // The engine places the edge among the audio and shows the state (plan-app §4.3).
+        if (dictating && sessionListening) engine.commandKey(down)
     }
 
     override fun onChar(s: String) {
@@ -290,7 +402,18 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                 }
             }
             if (i.hasExtra("level")) kb.setLevel(i.getFloatExtra("level", 0f))
-            i.getStringExtra("feed")?.let { feed(File(it), i.getFloatExtra("rt", 4f)) }
+            i.getStringExtra("feed")?.let {
+                feed(File(it), i.getFloatExtra("rt", 4f), i.getBooleanExtra("keep", false))
+            }
+            if (i.hasExtra("tap_mic")) onMicTap()
+            if (dictating && sessionListening && !secure) {
+                i.getStringExtra("cmd")?.let { engine.testCommand(it) }
+                if (i.hasExtra("undo")) engine.undo()
+            }
+            if (i.hasExtra("stop")) stopDictation()
+            if (i.hasExtra("idle_ms")) { idleUnloadMs = i.getLongExtra("idle_ms", IDLE_UNLOAD_MS); scheduleUnload() }
+            if (i.hasExtra("unload")) bg.execute { engine.unload() }
+            if (i.hasExtra("load")) warmUp()
         }
     }
 
@@ -300,26 +423,61 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(debugReceiver, f)
     }
 
-    /** Debug: plays a WAV into the recognizer as if it came from the mic (`-no-audio` emulator has no host mic). */
-    private fun feed(wav: File, speed: Float) {
-        if (!startDictation(fromMic = false)) return
-        injecting = true
-        Thread({
-            val d = dictation ?: return@Thread
-            val x = Sherpa.normalised(Sherpa.readWav(wav)) + FloatArray(Sherpa.RATE) // a second of silence closes the utterance
-            val step = Sherpa.RATE / 20
-            var i = 0
-            while (i < x.size && injecting) {
-                d.feed(x.copyOfRange(i, minOf(x.size, i + step)))
-                i += step
-                Thread.sleep((50 / speed).toLong())
+    /**
+     * Debug: plays a WAV into the engine as if it came from the mic (the `-no-audio` emulator has no host mic).
+     * `speed` is the multiple of real time; 0 pushes it all at once (to measure the engine's own speed).
+     */
+    private fun feed(wav: File, speed: Float, keep: Boolean) {
+        if (secure) {
+            Log.i(TAG, "clip refused in password field")
+            return
+        }
+        if (feedThread != null || mic != null) return
+        if (dictating && sessionListening) {
+            playClip(wav, speed, keep)
+        } else if (startDictation { playClip(wav, speed, keep) } && !engine.isLoaded()) {
+            kb.setMicState(MicState.LOADING, "Loading English model")
+        }
+    }
+
+    private fun playClip(wav: File, speed: Float, keep: Boolean) {
+        val thread = Thread({
+            val current = Thread.currentThread()
+            try {
+                val samples = Wav.readWav(wav) + FloatArray(Wav.RATE) // silence closes the utterance
+                val started = SystemClock.elapsedRealtime()
+                val step = Wav.RATE / 20
+                for (i in samples.indices step step) {
+                    if (feedThread !== current) break
+                    engine.push(samples.copyOfRange(i, minOf(samples.size, i + step)).asList())
+                    if (speed > 0) Thread.sleep((50 / speed).toLong())
+                }
+                if (feedThread === current) {
+                    engine.awaitAudio()
+                    val ms = SystemClock.elapsedRealtime() - started
+                    val seconds = samples.size.toDouble() / Wav.RATE
+                    Log.i(TAG, "clip done: ${ms} ms for %.2f s of audio, RTF %.3f".format(seconds, ms / 1000.0 / seconds))
+                }
+            } catch (_: InterruptedException) {
+                // Stop or focus change.
+            } catch (e: Exception) {
+                Log.w(TAG, "clip failed", e)
+            } finally {
+                main.post {
+                    if (feedThread === current) {
+                        feedThread = null
+                        if (!keep) stopDictation()
+                    }
+                }
             }
-            if (injecting) main.post { stopDictation() }
-        }, "tt-feed").start()
+        }, "tt-feed")
+        feedThread = thread
+        thread.start()
     }
 
     companion object {
         const val TAG = "TTIme"
         const val DEBUG_ACTION = "org.talktype.ime.DEBUG"
+        const val IDLE_UNLOAD_MS = 5 * 60 * 1000L // plan-app §1.5
     }
 }

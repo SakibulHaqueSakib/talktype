@@ -10,4 +10,9 @@ license.workspace = true
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "alternative-backend", "api-24"] }
 sherpa-onnx = "2.0.4"
 talktype-core = { path = "../talktype-core" }
-talktype-mt = { path = "../talktype-mt" }
+talktype-mt = { path = "../talktype-mt", optional = true }
+
+[features]
+# Bergamot translation and OpenCC: on for desktop, off for Android.
+default = ["native"]
+native = ["dep:talktype-mt"]
