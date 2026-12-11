@@ -1,0 +1,31 @@
+{
+  "name": "talktype-app",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "fonts": "node scripts/fonts.mjs",
+    "dev": "node scripts/fonts.mjs && vite",
+    "build": "node scripts/fonts.mjs && vite build",
+    "check": "node scripts/fonts.mjs && svelte-check --tsconfig ./tsconfig.json",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@fontsource-variable/noto-sans-bengali": "^5.3.1",
+    "@fontsource-variable/noto-sans-hk": "^5.3.2",
+    "@fontsource-variable/noto-sans-sc": "^5.3.2",
+    "@fontsource-variable/noto-sans-tc": "^5.3.2",
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "@fontsource/ibm-plex-sans": "^5.3.1",
+    "@phosphor-icons/core": "^2.1.1",
+    "@tauri-apps/api": "~2.11.1"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tauri-apps/cli": "^2.13.0",
+    "svelte": "^5.60.2",
+    "svelte-check": "^4.7.9",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.2"
+  }
+}

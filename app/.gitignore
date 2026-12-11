@@ -1,0 +1,6 @@
+node_modules/
+ui/dist/
+ui/src/fonts/
+src-tauri/target/
+src-tauri/gen/
+__pycache__/

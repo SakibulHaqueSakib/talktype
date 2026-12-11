@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Event access for the companion window and the overlay. All data goes through app commands.",
+  "windows": ["main", "overlay"],
+  "permissions": ["core:default"]
+}

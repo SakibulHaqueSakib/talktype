@@ -1,0 +1,26 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { HistoryEntry, LaunchArgs, LocalModel, PlatformInfo, Settings, StorageInfo, Word } from "./types";
+
+export const api = {
+  launchArgs: () => invoke<LaunchArgs>("launch_args"),
+  platformInfo: () => invoke<PlatformInfo>("platform_info"),
+  settingsGet: () => invoke<Settings>("settings_get"),
+  settingsSet: (settings: Settings) => invoke<Settings>("settings_set", { settings }),
+  wordsList: () => invoke<Word[]>("words_list"),
+  wordsSave: (word: Word) => invoke<Word[]>("words_save", { word }),
+  wordsDelete: (id: number) => invoke<Word[]>("words_delete", { id }),
+  wordsExport: () => invoke<string>("words_export"),
+  wordsImport: (text: string) => invoke<{ words: Word[]; added: number }>("words_import", { text }),
+  historyList: () => invoke<HistoryEntry[]>("history_list"),
+  historyDelete: (id: number) => invoke<void>("history_delete", { id }),
+  historyClear: () => invoke<void>("history_clear"),
+  modelsList: () => invoke<LocalModel[]>("models_list"),
+  storageInfo: () => invoke<StorageInfo>("storage_info"),
+  dictationToggle: () => invoke<void>("dictation_toggle"),
+  commandKey: (down: boolean) => invoke<void>("dictation_command_key", { down }),
+  dictationUndo: (text: string) => invoke<void>("dictation_undo", { text }),
+  overlayReady: () => invoke<void>("overlay_ready"),
+  overlaySet: (variant: string | null) => invoke<void>("overlay_set", { variant }),
+  openMain: (page: string | null) => invoke<void>("open_main_window", { page }),
+  quit: () => invoke<void>("quit_app"),
+};

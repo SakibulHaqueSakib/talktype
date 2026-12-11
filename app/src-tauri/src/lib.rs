@@ -1,0 +1,348 @@
+//! TalkType desktop app shell. The UI lives in `../ui`; this crate owns the windows, the tray,
+//! the JSON data files and the dictation event channel. The real pipeline (core) plugs in later.
+
+mod demo;
+mod events;
+mod overlay;
+mod store;
+mod tray;
+
+use events::{DictationEvent, Mode, SessionState, EVENT_NAME};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use store::{HistoryEntry, LocalModel, Paths, Settings, StorageInfo, Word};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+/// Command-line flags (screenshots and demos).
+/// `--demo` plays the scripted tour; `--demo-state=<name>` holds one overlay state;
+/// `--page=<route>` opens the companion window on a route; `--hide-main` keeps it hidden.
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchArgs {
+    demo: bool,
+    demo_state: Option<String>,
+    page: Option<String>,
+    hide_main: bool,
+}
+
+impl LaunchArgs {
+    fn parse() -> Self {
+        let mut a = Self::default();
+        for arg in std::env::args().skip(1) {
+            match arg.split_once('=') {
+                _ if arg == "--demo" => a.demo = true,
+                _ if arg == "--hide-main" => a.hide_main = true,
+                Some(("--demo-state", v)) => a.demo_state = Some(v.into()),
+                Some(("--page", v)) => a.page = Some(v.into()),
+                _ => {}
+            }
+        }
+        a
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    listening: bool,
+}
+
+struct Ctx {
+    paths: Paths,
+    args: LaunchArgs,
+    session: Mutex<Session>,
+    demo_started: Mutex<bool>,
+}
+
+/// The one way events reach the UI. Also keeps the session flag and the tray in step.
+pub fn emit(app: &AppHandle, ev: DictationEvent) {
+    match &ev {
+        DictationEvent::State { state } => {
+            app.state::<Ctx>().session.lock().unwrap().listening = !matches!(state, SessionState::Idle);
+            tray::on_session(app, state);
+        }
+        DictationEvent::Error { kind, .. } => tray::on_error(app, *kind),
+        _ => {}
+    }
+    let _ = app.emit(EVENT_NAME, &ev);
+}
+
+pub fn open_main(app: &AppHandle, page: Option<&str>) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+    if let Some(p) = page {
+        let _ = app.emit_to("main", "navigate", p);
+    }
+}
+
+pub fn set_mode(app: &AppHandle, mode: &str) {
+    let ctx = app.state::<Ctx>();
+    let mut s = store::settings_get(&ctx.paths);
+    s.mode = mode.into();
+    if let Ok(s) = store::settings_set(&ctx.paths, s) {
+        tray::on_mode(app, &s.mode);
+        let _ = app.emit("settings-changed", &s);
+    }
+}
+
+/// Placeholder until the pipeline exists: flips the session and emits the matching events.
+pub fn toggle_dictation(app: &AppHandle) {
+    let ctx = app.state::<Ctx>();
+    let listening = ctx.session.lock().unwrap().listening;
+    if listening {
+        emit(app, DictationEvent::State { state: SessionState::Finishing });
+        emit(app, DictationEvent::State { state: SessionState::Idle });
+    } else {
+        let s = store::settings_get(&ctx.paths);
+        let translating = s.mode == "translation";
+        emit(
+            app,
+            DictationEvent::State {
+                state: SessionState::Listening {
+                    mode: if translating { Mode::Translation } else { Mode::Dictation },
+                    source_lang: s.source_lang,
+                    target_lang: translating.then_some(s.target_lang),
+                },
+            },
+        );
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlatformInfo {
+    os: &'static str,
+    /// "x11" | "wayland" | "other"
+    session: String,
+    desktop: String,
+    data_dir: String,
+    models_dir: String,
+}
+
+#[tauri::command]
+fn launch_args(ctx: State<Ctx>) -> LaunchArgs {
+    ctx.args.clone()
+}
+
+#[tauri::command]
+fn platform_info(ctx: State<Ctx>) -> PlatformInfo {
+    let session = match std::env::var("XDG_SESSION_TYPE").unwrap_or_default().as_str() {
+        "x11" => "x11",
+        "wayland" if std::env::var("GDK_BACKEND").is_ok_and(|b| b.starts_with("x11")) => "x11",
+        "wayland" => "wayland",
+        _ if std::env::var("WAYLAND_DISPLAY").is_ok() => "wayland",
+        _ if std::env::var("DISPLAY").is_ok() => "x11",
+        _ => "other",
+    };
+    PlatformInfo {
+        os: std::env::consts::OS,
+        session: session.into(),
+        desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        data_dir: ctx.paths.data.to_string_lossy().into_owned(),
+        models_dir: ctx.paths.models.to_string_lossy().into_owned(),
+    }
+}
+
+#[tauri::command]
+fn settings_get(ctx: State<Ctx>) -> Settings {
+    store::settings_get(&ctx.paths)
+}
+
+#[tauri::command]
+fn settings_set(app: AppHandle, ctx: State<Ctx>, settings: Settings) -> Result<Settings, String> {
+    let s = store::settings_set(&ctx.paths, settings)?;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_zoom(s.ui_zoom);
+    }
+    tray::on_mode(&app, &s.mode);
+    let _ = app.emit("settings-changed", &s);
+    Ok(s)
+}
+
+#[tauri::command]
+fn words_list(ctx: State<Ctx>) -> Vec<Word> {
+    store::words_list(&ctx.paths)
+}
+#[tauri::command]
+fn words_save(ctx: State<Ctx>, word: Word) -> Result<Vec<Word>, String> {
+    store::words_save(&ctx.paths, word)
+}
+#[tauri::command]
+fn words_delete(ctx: State<Ctx>, id: u64) -> Result<Vec<Word>, String> {
+    store::words_delete(&ctx.paths, id)
+}
+/// Writes `words-export.txt` next to the data files and returns its path.
+#[tauri::command]
+fn words_export(ctx: State<Ctx>) -> Result<String, String> {
+    let path = ctx.paths.data.join("words-export.txt");
+    std::fs::write(&path, store::words_to_text(&store::words_list(&ctx.paths))).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+#[derive(Serialize)]
+struct Imported {
+    words: Vec<Word>,
+    added: usize,
+}
+#[tauri::command]
+fn words_import(ctx: State<Ctx>, text: String) -> Result<Imported, String> {
+    let (words, added) = store::words_import(&ctx.paths, &text)?;
+    Ok(Imported { words, added })
+}
+
+#[tauri::command]
+fn history_list(ctx: State<Ctx>) -> Vec<HistoryEntry> {
+    let s = store::settings_get(&ctx.paths);
+    store::history_list(&ctx.paths, s.history_retention_days)
+}
+#[tauri::command]
+fn history_add(ctx: State<Ctx>, entry: HistoryEntry) -> Result<(), String> {
+    if !store::settings_get(&ctx.paths).history_enabled {
+        return Ok(());
+    }
+    store::history_add(&ctx.paths, entry)
+}
+#[tauri::command]
+fn history_delete(ctx: State<Ctx>, id: u64) -> Result<(), String> {
+    store::history_delete(&ctx.paths, id)
+}
+#[tauri::command]
+fn history_clear(ctx: State<Ctx>) -> Result<(), String> {
+    store::history_clear(&ctx.paths)
+}
+
+#[tauri::command]
+fn models_list(ctx: State<Ctx>) -> Vec<LocalModel> {
+    store::models_list(&ctx.paths)
+}
+#[tauri::command]
+fn storage_info(ctx: State<Ctx>) -> StorageInfo {
+    store::storage_info(&ctx.paths)
+}
+
+#[tauri::command]
+fn dictation_toggle(app: AppHandle) {
+    toggle_dictation(&app);
+}
+/// The CMD key or the overlay's HOLD CMD button. Placeholder until core owns the command state.
+#[tauri::command]
+fn dictation_command_key(app: AppHandle, ctx: State<Ctx>, down: bool) {
+    if !ctx.session.lock().unwrap().listening {
+        return;
+    }
+    if down {
+        emit(&app, DictationEvent::State { state: SessionState::Command { text: String::new() } });
+    } else {
+        emit(&app, DictationEvent::CommandResult { result: events::CommandOutcome::NotACommand });
+        let s = store::settings_get(&ctx.paths);
+        let translating = s.mode == "translation";
+        emit(
+            &app,
+            DictationEvent::State {
+                state: SessionState::Listening {
+                    mode: if translating { Mode::Translation } else { Mode::Dictation },
+                    source_lang: s.source_lang,
+                    target_lang: translating.then_some(s.target_lang),
+                },
+            },
+        );
+    }
+}
+
+/// Undo after a verified erase. Placeholder until core owns the ledger.
+#[tauri::command]
+fn dictation_undo(app: AppHandle, text: String) {
+    emit(&app, DictationEvent::CommandResult { result: events::CommandOutcome::Undone { text } });
+}
+
+/// The overlay UI calls this once it is listening; the demo starts then.
+#[tauri::command]
+fn overlay_ready(app: AppHandle, ctx: State<Ctx>) {
+    let mut started = ctx.demo_started.lock().unwrap();
+    if !*started && (ctx.args.demo || ctx.args.demo_state.is_some()) {
+        *started = true;
+        demo::start(app.clone(), ctx.args.demo, ctx.args.demo_state.clone());
+    }
+}
+/// `variant`: "compact" | "dual" | "mini" to show, null to hide.
+#[tauri::command]
+fn overlay_set(app: AppHandle, variant: Option<String>) -> Result<(), String> {
+    overlay::set(&app, variant.as_deref())
+}
+#[tauri::command]
+fn open_main_window(app: AppHandle, page: Option<String>) {
+    open_main(&app, page.as_deref());
+}
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+fn data_paths(app: &tauri::App) -> Paths {
+    let data: PathBuf = std::env::var_os("TALKTYPE_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| app.path().app_data_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("talktype-data"));
+    let models = std::env::var_os("TALKTYPE_MODELS_DIR").map(PathBuf::from).unwrap_or_else(|| data.join("models"));
+    let _ = std::fs::create_dir_all(&data);
+    Paths { data, models }
+}
+
+pub fn run() {
+    let args = LaunchArgs::parse();
+    tauri::Builder::default()
+        .manage(tray::TrayState(Mutex::new(None)))
+        .invoke_handler(tauri::generate_handler![
+            launch_args,
+            platform_info,
+            settings_get,
+            settings_set,
+            words_list,
+            words_save,
+            words_delete,
+            words_export,
+            words_import,
+            history_list,
+            history_add,
+            history_delete,
+            history_clear,
+            models_list,
+            storage_info,
+            dictation_toggle,
+            dictation_command_key,
+            dictation_undo,
+            overlay_ready,
+            overlay_set,
+            open_main_window,
+            quit_app,
+        ])
+        .setup(move |app| {
+            let paths = data_paths(app);
+            let settings = store::settings_get(&paths);
+            let hide_main = args.hide_main;
+            app.manage(Ctx { paths, args, session: Mutex::new(Session::default()), demo_started: Mutex::new(false) });
+            let handle = app.handle().clone();
+            overlay::init(&handle);
+            let tray_ok = tray::init(&handle, &settings.mode);
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.set_zoom(settings.ui_zoom);
+                if hide_main {
+                    let _ = main.hide();
+                } else if tray_ok {
+                    // Closing the window keeps TalkType in the tray; Quit in the tray menu exits.
+                    let w = main.clone();
+                    main.on_window_event(move |e| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                            api.prevent_close();
+                            let _ = w.hide();
+                        }
+                    });
+                }
+            }
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running TalkType");
+}
