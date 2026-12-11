@@ -1,0 +1,13 @@
+# Exact voice-command phrases, Mandarin (plan §4.4). Draft by the build agent:
+# a native speaker has not checked it yet. Write phrases in Simplified
+# characters: what is heard is converted to Simplified (OpenCC) before it is
+# matched. Chinese numerals become digits, and spaces are ignored.
+reviewed = false
+
+delete_word = ["删除一个词", "删除上一个词", "删除最后一个词", "删掉一个词", "删除词"]
+delete_words = ["删除{n}个词", "删除最后{n}个词", "删掉{n}个词", "删除上{n}个词"]
+delete_segment = ["删除那个", "删除这句", "删除这句话", "删掉那个", "删掉这句"]
+undo = ["撤销", "撤销那个", "撤销刚才的", "撤回"]
+new_line = ["换行", "新的一行", "新行"]
+new_paragraph = ["新段落", "换段", "另起一段"]
+stop = ["停止听写", "停止聆听", "停止录音"]

@@ -9,8 +9,11 @@ name = "talktype-dictate"
 path = "src/main.rs"
 
 [dependencies]
+async-io = "2"
+atspi = { version = "0.30", default-features = false, features = ["connection", "proxies", "zbus"] }
 cpal = "0.18"
 ctrlc = { version = "3.5", features = ["termination"] }
+futures-lite = "2"
 # No ONNX Runtime of its own ("alternative-backend"): punct47.rs hands it the
 # one that sherpa-onnx links.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "alternative-backend", "api-24"] }
@@ -18,4 +21,4 @@ rtrb = "0.4"
 sherpa-onnx = "2.0.4"
 talktype-core = { path = "../talktype-core" }
 talktype-mt = { path = "../talktype-mt" }
-x11rb = { version = "0.14", features = ["xkb", "xtest"] }
+x11rb = { version = "0.14", features = ["xinput", "xkb", "xtest"] }

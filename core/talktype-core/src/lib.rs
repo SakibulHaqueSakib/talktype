@@ -1,11 +1,15 @@
 //! Model-independent dictation policy and editor sink contract.
 
 pub mod agc;
+pub mod commands;
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    fmt,
     ops::Range,
 };
+
+pub use commands::{Command, Commands, Intent, Simplify};
 
 /// Identifies an editor input session, including its focus lifetime.
 pub type EditorId = u64;
@@ -117,6 +121,93 @@ pub enum Event {
         before: String,
         after: String,
     },
+    /// After acknowledging a Commit or Key, report the longest tail of the
+    /// ledger that the sink read back from the editor, right before the caret,
+    /// and found at the place it recorded for text of ours. `seq` is the op it
+    /// confirms: only the latest op can be confirmed, and the tail reaches no
+    /// further back than text that was confirmed before it, so a later
+    /// read-back never promotes an earlier unconfirmed commit. Without it the
+    /// text stays unverified, and is never erased.
+    Verified {
+        editor: EditorId,
+        seq: Seq,
+        tail: String,
+    },
+}
+
+/// Why an edit command was not turned into an op.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Text is still being typed or translated.
+    Busy,
+    /// Typing has stopped in this session.
+    Stopped,
+    /// Nothing typed here could be erased.
+    Nothing,
+    /// The text is not confirmed as typed here (no read-back, or a refused
+    /// or failed edit since).
+    Unverified,
+    /// Fewer confirmed words than asked for.
+    TooShort {
+        have: usize,
+        asked: usize,
+    },
+    NothingToUndo,
+    /// An earlier edit was never confirmed, so the ledger is not trusted.
+    Unconfirmed,
+    /// The erase would also remove a line break that was typed on its own
+    /// (undo removes it).
+    LineBreak,
+    /// "Delete N words" outside 1 to 20.
+    BadCount,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy => f.write_str("Wait: text is still being typed"),
+            Self::Stopped => f.write_str("Can't edit: typing has stopped"),
+            Self::Nothing => f.write_str("Nothing to erase"),
+            Self::Unverified => f.write_str("Can't erase here: that text can't be confirmed"),
+            Self::TooShort { have, asked } => {
+                write!(f, "Can't erase {asked} words: only {have} confirmed")
+            }
+            Self::NothingToUndo => f.write_str("Nothing to undo"),
+            Self::Unconfirmed => f.write_str("Can't erase here: the text changed"),
+            Self::LineBreak => f.write_str("Can't erase past a line break; say undo to remove it"),
+            Self::BadCount => write!(
+                f,
+                "Can't erase that many words: 1 to {}",
+                commands::MAX_WORDS
+            ),
+        }
+    }
+}
+
+enum Undo {
+    /// An erase: put `text` back and the segment starts it removed.
+    Reinsert { text: String, starts: Vec<usize> },
+    /// Line breaks that were typed at the end.
+    RemoveBreaks(usize),
+}
+
+/// What the confirmation of an edit must show, and what it changes.
+enum Plan {
+    Erase { start: usize, undoes_break: bool },
+    Reinsert { starts: Vec<usize> },
+}
+
+/// The op whose read-back may still raise `erasable_from`, and how far back
+/// it may reach: what was confirmed before the op.
+struct Verify {
+    seq: Seq,
+    limit: usize,
+}
+
+struct PendingEdit {
+    plan: Plan,
+    /// How much of the ledger was erasable before the edit.
+    erasable_from: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +344,26 @@ pub struct CommitPolicy {
     clear_after_cancel: bool,
     retired: BTreeMap<Seq, RetiredCommit>,
     ledger: String,
+    /// Ledger text before this offset is not erasable: it was not confirmed
+    /// by a read-back, or it was never ours.
+    erasable_from: usize,
+    /// Ledger text before this offset is never erasable, whatever a read-back
+    /// says: it predates the session, or an edit of it failed.
+    floor: usize,
+    /// Where each segment starts in the ledger (a leading separator included).
+    segment_starts: Vec<usize>,
+    /// Where each line break that was typed on its own is in the ledger.
+    breaks: Vec<usize>,
+    verify: Option<Verify>,
+    /// Whether the pending commit is the first of its segment.
+    pending_starts_segment: bool,
+    undo: Vec<Undo>,
+    edit: Option<PendingEdit>,
+    /// Line breaks still to emit after the one in flight.
+    breaks_left: usize,
+    /// The next line break joins the undo entry of the one before it.
+    merge_break: bool,
+    refusal: Option<String>,
     translated_source: String,
     undelivered: Vec<String>,
     typing_stopped: bool,
@@ -276,6 +387,17 @@ impl CommitPolicy {
             clear_after_cancel: false,
             retired: BTreeMap::new(),
             ledger: String::new(),
+            erasable_from: 0,
+            floor: 0,
+            segment_starts: Vec::new(),
+            breaks: Vec::new(),
+            verify: None,
+            pending_starts_segment: false,
+            undo: Vec::new(),
+            edit: None,
+            breaks_left: 0,
+            merge_break: false,
+            refusal: None,
             translated_source: String::new(),
             undelivered: Vec::new(),
             typing_stopped: false,
@@ -296,7 +418,15 @@ impl CommitPolicy {
     pub fn seed_ledger(&mut self, before: &str) {
         if self.ledger.is_empty() {
             self.ledger = before.to_owned();
+            // Not typed in this session, and perhaps edited since: never erased.
+            self.erasable_from = self.ledger.len();
+            self.floor = self.ledger.len();
         }
+    }
+
+    /// The reason the sink gave for refusing the last edit, if it did.
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
     }
 
     /// Text retained for Copy after editor changes or sink failures.
@@ -401,8 +531,14 @@ impl CommitPolicy {
                 editor,
                 before,
                 after,
-            } if editor == self.editor && before == self.ledger => {
-                self.ledger = after;
+            } if editor == self.editor && before == self.ledger => self.confirm_edit(after),
+            Event::Verified { editor, seq, tail }
+                if editor == self.editor
+                    && self.verify.as_ref().is_some_and(|verify| verify.seq == seq)
+                    && self.ledger.ends_with(&tail) =>
+            {
+                let Verify { limit, .. } = self.verify.take().unwrap();
+                self.erasable_from = (self.ledger.len() - tail.len()).max(limit).max(self.floor);
             }
             _ => {}
         }
@@ -488,7 +624,21 @@ impl CommitPolicy {
         self.owned.clear();
         self.clear_after_cancel = false;
         self.ledger.clear();
+        self.forget_edits();
         self.translated_source.clear();
+    }
+
+    /// The ledger no longer says what the editor holds.
+    fn forget_edits(&mut self) {
+        self.erasable_from = 0;
+        self.floor = 0;
+        self.segment_starts.clear();
+        self.breaks.clear();
+        self.verify = None;
+        self.undo.clear();
+        self.edit = None;
+        self.breaks_left = 0;
+        self.merge_break = false;
     }
 
     fn acknowledge(&mut self, ack: SinkAck) {
@@ -508,13 +658,34 @@ impl CommitPolicy {
             return;
         }
         let op = self.pending.take().unwrap();
+        if matches!(
+            op.kind,
+            TextOpKind::Erase { .. } | TextOpKind::Reinsert { .. } | TextOpKind::Key(_)
+        ) {
+            self.acknowledge_edit(&op, failure);
+            return;
+        }
         let mut stable_text = "";
         let mut prefix = "";
         if let TextOpKind::Commit { stable, .. } = &op.kind {
             stable_text = stable;
             if stable.starts_with(&delivered) {
                 prefix = &delivered;
-                self.ledger.push_str(prefix);
+                if !prefix.is_empty() {
+                    if std::mem::take(&mut self.pending_starts_segment) {
+                        self.segment_starts.push(self.ledger.len());
+                    }
+                    self.ledger.push_str(prefix);
+                    // Typed after whatever was erased: undo has nothing to go back to.
+                    self.undo.clear();
+                    // Unverified until the sink reads it back (`Verified`), and
+                    // then only back to what was confirmed before.
+                    self.verify = Some(Verify {
+                        seq,
+                        limit: self.erasable_from,
+                    });
+                    self.erasable_from = self.ledger.len();
+                }
             }
             if prefix != stable && failure.is_none() {
                 failure = Some("sink acknowledged incomplete or unexpected commit text".into());
@@ -531,9 +702,232 @@ impl CommitPolicy {
         }
     }
 
+    /// Turn a spoken edit into the op that carries it out, or say why it
+    /// can't be done. Call it once the command audio has ended and the ops
+    /// from the text before the command have been acknowledged. Only text
+    /// that was acknowledged and confirmed by a read-back is erased, in whole
+    /// words or segments; the sink checks the editor again before it edits
+    /// (plan §4.5). Deliver the op like any other; then, for an erase or
+    /// reinsert, send `EditConfirmed` and, for a line break, `Verified`.
+    pub fn edit(&mut self, intent: Intent) -> Result<TextOp, Refusal> {
+        if self.typing_stopped {
+            return Err(Refusal::Stopped);
+        }
+        if self.pending.is_some() || self.breaks_left > 0 || !self.queued_text().is_empty() {
+            return Err(Refusal::Busy);
+        }
+        if self.edit.take().is_some() {
+            // The last erase was acknowledged but never confirmed.
+            self.erasable_from = self.ledger.len();
+            self.floor = self.ledger.len();
+            self.undo.clear();
+            return Err(Refusal::Unconfirmed);
+        }
+        self.refusal = None;
+        let len = self.ledger.len();
+        let kind = match intent {
+            Intent::NewLine | Intent::NewParagraph => {
+                self.breaks_left = usize::from(intent == Intent::NewParagraph);
+                TextOpKind::Key(Key::ShiftEnter)
+            }
+            Intent::DeleteWords(n) => {
+                if !(1..=commands::MAX_WORDS).contains(&n) {
+                    return Err(Refusal::BadCount);
+                }
+                let start = self.words_start(n)?;
+                self.erase(start, false)?
+            }
+            Intent::DeleteSegment => {
+                let start = *self.segment_starts.last().ok_or(Refusal::Nothing)?;
+                self.erase(start, false)?
+            }
+            Intent::Undo => match self.undo.last() {
+                None => return Err(Refusal::NothingToUndo),
+                Some(Undo::Reinsert { text, starts }) => {
+                    let (text, starts) = (text.clone(), starts.clone());
+                    self.edit = Some(PendingEdit {
+                        plan: Plan::Reinsert { starts },
+                        erasable_from: self.erasable_from,
+                    });
+                    TextOpKind::Reinsert {
+                        text,
+                        after: self.ledger.clone(),
+                    }
+                }
+                Some(&Undo::RemoveBreaks(n)) => {
+                    let start = len.saturating_sub(n);
+                    if !self.ledger.ends_with(&"\n".repeat(n)) {
+                        return Err(Refusal::Unconfirmed);
+                    }
+                    self.erase(start, true)?
+                }
+            },
+        };
+        Ok(self.emit(kind))
+    }
+
+    /// The language of the typed text: the target when translating.
+    fn output_language(&self) -> Language {
+        self.config
+            .translation
+            .map_or(self.config.language, |translation| translation.target)
+    }
+
+    /// Where the text after the last line break typed on its own starts.
+    fn break_end(&self) -> usize {
+        self.breaks.last().map_or(0, |at| at + 1)
+    }
+
+    /// Where the erase of the last `n` words starts in the ledger. Words are
+    /// those of the typed text (the target language, when translating), and
+    /// none reaches back past a line break.
+    fn words_start(&self, n: usize) -> Result<usize, Refusal> {
+        let starts = commands::word_starts(self.output_language(), &self.ledger);
+        let count_from = |from: usize| starts.iter().filter(|&&at| at >= from).count();
+        let limit = self.erasable_from.max(self.break_end());
+        let (confirmed, all) = (count_from(limit), count_from(self.erasable_from));
+        if confirmed < n.max(1) {
+            return Err(if starts.is_empty() {
+                Refusal::Nothing
+            } else if all == 0 {
+                Refusal::Unverified
+            } else if all >= n {
+                // Only the line break stands in the way.
+                Refusal::LineBreak
+            } else {
+                Refusal::TooShort {
+                    have: all,
+                    asked: n,
+                }
+            });
+        }
+        let cut = commands::with_spacing(&self.ledger, starts[starts.len() - n]);
+        // Spacing that was never confirmed stays.
+        Ok(cut.max(limit))
+    }
+
+    fn erase(&mut self, start: usize, undoes_break: bool) -> Result<TextOpKind, Refusal> {
+        let len = self.ledger.len();
+        if start >= len {
+            return Err(Refusal::Nothing);
+        }
+        if start < self.erasable_from || !commands::is_grapheme_boundary(&self.ledger, start) {
+            return Err(Refusal::Unverified);
+        }
+        if !undoes_break && start < self.break_end() {
+            return Err(Refusal::LineBreak);
+        }
+        self.edit = Some(PendingEdit {
+            plan: Plan::Erase {
+                start,
+                undoes_break,
+            },
+            erasable_from: self.erasable_from,
+        });
+        Ok(TextOpKind::Erase {
+            range: start..len,
+            expected: self.ledger[start..].to_owned(),
+        })
+    }
+
+    /// An acknowledged line break, erase or reinsert (not a commit).
+    fn acknowledge_edit(&mut self, op: &TextOp, failure: Option<String>) {
+        if op.seq <= self.invalidated_through {
+            self.edit = None;
+            self.breaks_left = 0;
+            return;
+        }
+        if let Some(reason) = failure {
+            // A refusal does not stop dictation, but nothing typed before it
+            // can be trusted any more.
+            self.refusal = Some(reason);
+            self.edit = None;
+            self.verify = None;
+            self.breaks_left = 0;
+            self.merge_break = false;
+            self.undo.clear();
+            self.erasable_from = self.ledger.len();
+            self.floor = self.ledger.len();
+            return;
+        }
+        self.refusal = None;
+        self.verify = None;
+        if matches!(op.kind, TextOpKind::Key(_)) {
+            // In the editor now; unverified until the sink says it read it back.
+            self.breaks.push(self.ledger.len());
+            self.ledger.push('\n');
+            self.verify = Some(Verify {
+                seq: op.seq,
+                limit: self.erasable_from,
+            });
+            match self.undo.last_mut() {
+                Some(Undo::RemoveBreaks(count)) if self.merge_break => *count += 1,
+                _ => self.undo.push(Undo::RemoveBreaks(1)),
+            }
+            self.merge_break = self.breaks_left > 0;
+        }
+        // Until confirmed, nothing counts as verified.
+        self.erasable_from = self.ledger.len();
+    }
+
+    fn confirm_edit(&mut self, after: String) {
+        let Some(PendingEdit {
+            plan,
+            erasable_from,
+        }) = self.edit.take()
+        else {
+            // Nothing was asked for: take the read-back, trust nothing else.
+            self.ledger = after;
+            self.forget_edits();
+            self.erasable_from = self.ledger.len();
+            self.floor = self.ledger.len();
+            return;
+        };
+        match plan {
+            Plan::Erase {
+                start,
+                undoes_break,
+            } if self.ledger.get(..start) == Some(&after) => {
+                let erased = self.ledger.split_off(start);
+                self.breaks.retain(|&at| at < start);
+                let kept = self.segment_starts.partition_point(|&at| at < start);
+                let removed = self.segment_starts.split_off(kept);
+                if undoes_break {
+                    self.undo.pop();
+                } else {
+                    self.undo.push(Undo::Reinsert {
+                        text: erased,
+                        starts: removed,
+                    });
+                }
+                self.erasable_from = erasable_from.min(start);
+            }
+            Plan::Reinsert { starts }
+                if matches!(self.undo.last(), Some(Undo::Reinsert { text, .. })
+                    if after.strip_prefix(&self.ledger) == Some(text)) =>
+            {
+                self.undo.pop();
+                self.ledger = after;
+                self.segment_starts.extend(starts);
+                self.erasable_from = erasable_from.min(self.ledger.len());
+            }
+            _ => {
+                // The read-back is not what the edit should have made.
+                self.ledger = after;
+                self.forget_edits();
+                self.erasable_from = self.ledger.len();
+                self.floor = self.ledger.len();
+            }
+        }
+    }
+
     fn advance(&mut self) -> Option<TextOp> {
         if self.pending.is_some() {
             return None;
+        }
+        if self.breaks_left > 0 {
+            self.breaks_left -= 1;
+            return Some(self.emit(TextOpKind::Key(Key::ShiftEnter)));
         }
         if std::mem::take(&mut self.clear_after_cancel) {
             return Some(self.emit(TextOpKind::Clear));
@@ -629,6 +1023,7 @@ impl CommitPolicy {
     fn commit(&mut self, count: usize) -> Option<TextOpKind> {
         let segment = self.segments.front_mut().unwrap();
         let (stable, tail) = segment.words.split_at(count);
+        self.pending_starts_segment = segment.committed == 0;
         segment.committed_audio_end = stable
             .last()
             .and_then(|word| word.timestamps.as_ref())

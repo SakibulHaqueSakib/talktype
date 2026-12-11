@@ -1,0 +1,26 @@
+# Exact voice-command phrases, English (plan §4.4). English phrases are also
+# accepted in every other language.
+#
+# Format: a small subset of TOML (the parser is in talktype-core/src/commands.rs):
+# `key = ["phrase", ...]` lists and `reviewed = true|false`, nothing else.
+# A phrase is matched after normalisation (case, punctuation and spacing are
+# ignored, number words become digits), and must then equal the whole utterance.
+# `{n}` stands for a number from 2 to 20 (digits or number words).
+reviewed = true
+
+delete_word = [
+  "delete word",
+  "delete last word",
+  "delete the last word",
+  "delete one word",
+]
+delete_words = [
+  "delete {n} words",
+  "delete last {n} words",
+  "delete the last {n} words",
+]
+delete_segment = ["delete that", "scratch that"]
+undo = ["undo", "undo that"]
+new_line = ["new line"]
+new_paragraph = ["new paragraph"]
+stop = ["stop listening", "stop dictation"]
