@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Debug builds only: a plain editor to type into, and the standalone sherpa-onnx check. -->
+        <activity
+            android:name="org.talktype.ime.debug.TestFieldActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name="org.talktype.ime.debug.SherpaBenchActivity"
+            android:exported="true" />
+    </application>
+</manifest>

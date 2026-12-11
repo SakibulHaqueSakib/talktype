@@ -9,7 +9,7 @@ license = "MIT"
 
 [lib]
 name = "talktype_app_lib"
-crate-type = ["rlib"]
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

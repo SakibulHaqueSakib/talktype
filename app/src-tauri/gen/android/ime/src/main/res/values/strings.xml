@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ime_label">TalkType</string>
+    <string name="subtype_voice">TalkType voice (English)</string>
+    <string name="subtype_keyboard">TalkType typing (English)</string>
+</resources>
