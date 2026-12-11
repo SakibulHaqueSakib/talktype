@@ -1,0 +1,4 @@
+include ':app'
+include ':ime'
+
+apply from: 'tauri.settings.gradle'

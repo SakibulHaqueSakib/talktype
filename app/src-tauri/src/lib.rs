@@ -5,6 +5,10 @@ mod demo;
 mod events;
 mod overlay;
 mod store;
+#[cfg(desktop)]
+mod tray;
+#[cfg(mobile)]
+#[path = "tray_mobile.rs"]
 mod tray;
 
 use events::{DictationEvent, Mode, SessionState, EVENT_NAME};
@@ -70,6 +74,7 @@ pub fn emit(app: &AppHandle, ev: DictationEvent) {
 pub fn open_main(app: &AppHandle, page: Option<&str>) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
+        #[cfg(desktop)]
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
@@ -290,6 +295,7 @@ fn data_paths(app: &tauri::App) -> Paths {
     Paths { data, models }
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let args = LaunchArgs::parse();
     tauri::Builder::default()

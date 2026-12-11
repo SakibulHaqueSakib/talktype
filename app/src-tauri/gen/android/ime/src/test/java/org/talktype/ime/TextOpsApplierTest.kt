@@ -1,0 +1,215 @@
+package org.talktype.ime
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/** A text field with a caret, an optional selection and a composing region, behaving like an InputConnection. */
+class FakeEditor(
+    var text: String = "",
+    private val rejectsComposing: Boolean = false,
+    private val deleteWorks: Boolean = true,
+) : EditorLink {
+    var cursor = text.length
+    var selEnd = cursor
+    var composing: IntRange? = null // [start, end)
+    var batchDepth = 0
+    var shiftEnters = 0
+    val calls = mutableListOf<String>()
+
+    private fun replace(start: Int, end: Int, s: CharSequence) {
+        text = text.substring(0, start) + s + text.substring(end)
+        cursor = start + s.length
+        selEnd = cursor
+    }
+
+    override fun beginBatchEdit(): Boolean { batchDepth++; calls += "begin"; return true }
+    override fun endBatchEdit(): Boolean { batchDepth--; calls += "end"; return batchDepth >= 0 }
+    override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
+        calls += "compose:$text"
+        if (rejectsComposing) { replace(cursor, cursor, text); return true }
+        val c = composing
+        val start = c?.first ?: minOf(cursor, selEnd)
+        replace(start, c?.last?.plus(1)?.coerceAtMost(this.text.length) ?: maxOf(cursor, selEnd), text)
+        composing = if (text.isEmpty()) null else start until start + text.length
+        return true
+    }
+    override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+        calls += "commit:$text"
+        val c = composing
+        if (c != null) replace(c.first, c.last + 1, text) else replace(minOf(cursor, selEnd), maxOf(cursor, selEnd), text)
+        composing = null
+        return true
+    }
+    override fun finishComposingText(): Boolean { composing = null; return true }
+    override fun deleteSurroundingText(before: Int, after: Int): Boolean {
+        calls += "delete:$before"
+        if (deleteWorks) replace(cursor - before, cursor + after, "")
+        return true
+    }
+    override fun getTextBeforeCursor(n: Int): CharSequence? = text.substring(maxOf(0, cursor - n), cursor)
+    override fun getSelectedText(): CharSequence? = if (selEnd == cursor) null else text.substring(minOf(cursor, selEnd), maxOf(cursor, selEnd))
+    override fun sendShiftEnter(): Boolean { shiftEnters++; return true }
+
+    fun select(a: Int, b: Int) { cursor = a; selEnd = b }
+}
+
+class TextOpsApplierTest {
+    private val ed = 7L
+    private var seq = 0L
+    private lateinit var applier: TextOpsApplier
+    private lateinit var field: FakeEditor
+
+    private fun setUp(f: FakeEditor) {
+        field = f
+        applier = TextOpsApplier().also { it.attach(f, ed) }
+    }
+
+    @Before fun before() = setUp(FakeEditor())
+
+    private fun tentative(t: String, editor: Long = ed) = applier.apply(TextOp.Tentative(++seq, editor, t))
+    private fun commit(s: String, r: String = "") = applier.apply(TextOp.Commit(++seq, ed, s, r))
+    private fun erase(e: String) = applier.apply(TextOp.Erase(++seq, ed, e))
+
+    @Test fun tentativeReplacesTheOwnedSpan() {
+        tentative("hel"); tentative("hello wor")
+        assertEquals("hello wor", field.text)
+        assertEquals("hello wor", applier.owned)
+        assertEquals(0 until 9, field.composing)
+    }
+
+    @Test fun commitSwapsSpanForStableThenOwnsRest() {
+        tentative("hello wor")
+        val ack = commit("hello ", "wor")
+        assertEquals(Ack.Ok(seq, "hello "), ack)
+        assertEquals("hello wor", field.text)
+        assertEquals(6 until 9, field.composing)
+        assertEquals("wor", applier.owned)
+        assertEquals(0, field.batchDepth) // the batch is closed
+        assertEquals(listOf("begin", "commit:hello ", "compose:wor", "end"), field.calls.takeLast(4))
+    }
+
+    @Test fun commitAllLeavesNoSpanAndNeverDuplicates() {
+        tentative("Hello"); commit("Hello", ""); tentative(" wor"); commit(" world.", "")
+        assertEquals("Hello world.", field.text)
+        assertEquals(null, field.composing)
+    }
+
+    @Test fun clearRemovesTheSpanAndKeepsCommittedText() {
+        setUp(FakeEditor("Hi "))
+        tentative("draft"); applier.apply(TextOp.Clear(++seq, ed))
+        assertEquals("Hi ", field.text)
+        assertEquals("", applier.owned)
+    }
+
+    @Test fun staleEditorOpsAreDroppedAndFailed() {
+        val ack = tentative("late", editor = 6)
+        assertEquals(Ack.Fail(seq, "", "stale-editor"), ack)
+        assertEquals("", field.text)
+    }
+
+    @Test fun attachClearsTheOldEditorsSpan() {
+        tentative("typing")
+        val old = field
+        val next = FakeEditor()
+        applier.attach(next, 8)
+        assertEquals("", old.text)
+        assertEquals(Ack.Fail(seq + 1, "", "stale-editor"), applier.apply(TextOp.Tentative(++seq, ed, "x")))
+        assertEquals("", next.text)
+    }
+
+    @Test fun verifiedEraseDeletesExactlyTheExpectedText() {
+        setUp(FakeEditor("Hello brave new world."))
+        val ack = erase(" world.")
+        assertEquals(Ack.Ok(seq, " world."), ack)
+        assertEquals("Hello brave new", field.text)
+        assertEquals(0, field.batchDepth)
+    }
+
+    @Test fun eraseRefusesWhenTheTextChanged() {
+        setUp(FakeEditor("Hello brave new world."))
+        assertEquals(Ack.Fail(1, "", "text-changed"), erase(" planet."))
+        assertEquals("Hello brave new world.", field.text)
+        assertTrue(field.calls.none { it.startsWith("delete") }) // no blind deletes
+    }
+
+    @Test fun eraseRefusesWithASelectionOrALiveSpan() {
+        setUp(FakeEditor("Hello world."))
+        field.select(6, 11)
+        assertEquals(Ack.Fail(1, "", "selection"), erase("."))
+        field.select(12, 12)
+        tentative("typing")
+        assertEquals(Ack.Fail(3, "", "span-active"), erase("typing"))
+        assertEquals("Hello world.typing", field.text)
+    }
+
+    @Test fun eraseIsOnlyAckedWhenTheReReadConfirmsIt() {
+        setUp(FakeEditor("Hello world.", deleteWorks = false))
+        assertEquals(Ack.Fail(1, "", "unconfirmed"), erase(" world."))
+    }
+
+    @Test fun eraseCountsUtf16UnitsSoEmojiAreWholeDeleted() {
+        setUp(FakeEditor("ok 😀")) // 😀 is two UTF-16 units
+        assertEquals(Ack.Ok(1, " 😀"), erase(" 😀"))
+        assertEquals("ok", field.text)
+        assertTrue(field.calls.contains("delete:3"))
+    }
+
+    @Test fun eraseWithRepeatedCharactersStillVerifies() {
+        setUp(FakeEditor("aaaa"))
+        assertEquals(Ack.Ok(1, "aa"), erase("aa"))
+        assertEquals("aa", field.text)
+    }
+
+    @Test fun reinsertPutsTheTextBackAfterVerifying() {
+        setUp(FakeEditor("Hello brave new"))
+        assertEquals(Ack.Ok(1, " world."), applier.apply(TextOp.Reinsert(1, ed, " world.", "Hello brave new")))
+        assertEquals("Hello brave new world.", field.text)
+        assertEquals(Ack.Fail(2, "", "text-changed"), applier.apply(TextOp.Reinsert(2, ed, "x", "different")))
+        assertEquals("Hello brave new world.", field.text)
+    }
+
+    @Test fun shiftEnterSendsTheKey() {
+        assertEquals(Ack.Ok(1, ""), applier.apply(TextOp.ShiftEnter(1, ed)))
+        assertEquals(1, field.shiftEnters)
+    }
+
+    @Test fun anEditorThatRejectsComposingGoesCommitOnlyAndTheTypedDraftIsTakenBack() {
+        setUp(FakeEditor(rejectsComposing = true))
+        tentative("hel") // the editor types "hel" as plain text
+        assertEquals("hel", field.text)
+        applier.onSelectionUpdate(newSelStart = 3, candidatesStart = -1, candidatesEnd = -1)
+        assertTrue(applier.commitOnly)
+        assertEquals("", field.text) // draft removed, it was verifiably ours
+        tentative("hello wor") // ignored now
+        assertEquals("", field.text)
+        assertEquals(Ack.Ok(seq + 1, "hello "), commit("hello ", "wor")) // rest is dropped, stable is typed
+        assertEquals("hello ", field.text)
+        assertEquals(null, field.composing)
+    }
+
+    @Test fun anEditorThatComposesIsNotMarkedCommitOnly() {
+        tentative("hel")
+        applier.onSelectionUpdate(newSelStart = 3, candidatesStart = 0, candidatesEnd = 3)
+        assertFalse(applier.commitOnly)
+        tentative("hello")
+        applier.onSelectionUpdate(newSelStart = 5, candidatesStart = 0, candidatesEnd = 5)
+        assertFalse(applier.commitOnly)
+    }
+
+    @Test fun typeNullEditorsStartCommitOnly() {
+        val f = FakeEditor()
+        applier = TextOpsApplier().also { it.attach(f, ed, forceCommitOnly = true) }
+        assertEquals(Ack.Ok(1, ""), tentative("hi"))
+        assertEquals("", f.text)
+        commit("hi")
+        assertEquals("hi", f.text)
+    }
+
+    @Test fun noConnectionFailsInsteadOfThrowing() {
+        applier.attach(null, ed)
+        assertEquals(Ack.Fail(1, "", "no-connection"), tentative("x"))
+    }
+}
