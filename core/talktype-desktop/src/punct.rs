@@ -3,7 +3,7 @@
 //! §2.4) and sherpa-onnx's English-only one.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{PoisonError, RwLock};
 
 use sherpa_onnx::{OnlinePunctuation, OnlinePunctuationConfig};
 
@@ -31,11 +31,17 @@ enum Model {
 }
 
 /// Global because core's `format` hook is a plain function pointer.
-static MODEL: OnceLock<Model> = OnceLock::new();
+static MODEL: RwLock<Option<Model>> = RwLock::new(None);
 
-/// Loads once: the model stays through language switches.
+/// Free the model, for a language that punctuates itself.
+pub fn unload() {
+    *MODEL.write().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Does nothing if a model is loaded already.
 pub fn load(backend: Backend, cache: &Path) -> Result<()> {
-    if MODEL.get().is_some() {
+    let mut loaded = MODEL.write().unwrap_or_else(PoisonError::into_inner);
+    if loaded.is_some() {
         return Ok(());
     }
     let model = match backend {
@@ -59,13 +65,17 @@ pub fn load(backend: Backend, cache: &Path) -> Result<()> {
             )
         }
     };
-    let _ = MODEL.set(model);
+    *loaded = Some(model);
     Ok(())
 }
 
 /// Mark plain words: one marked word out for each word in, or None on failure.
 pub fn mark(words: &[String]) -> Option<Vec<String>> {
-    match MODEL.get()? {
+    match MODEL
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()?
+    {
         Model::Multi(model) => model
             .mark(words)
             .map_err(|e| eprintln!("punctuation failed: {e}"))

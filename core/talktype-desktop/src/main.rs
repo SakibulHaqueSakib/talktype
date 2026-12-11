@@ -21,7 +21,7 @@ use std::sync::{
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use sherpa_onnx::{VoiceActivityDetector, Wave};
+use sherpa_onnx::Wave;
 use talktype_core::agc::Agc;
 use talktype_core::{CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind, Translation};
 use talktype_mt::OpenCc;
@@ -29,7 +29,7 @@ use talktype_mt::OpenCc;
 use asr::{Recognizer, Utterance};
 use audio::{Mic, SAMPLE_RATE};
 use lang::{Lang, Script};
-use vad::Gate;
+use vad::{Gate, Vad};
 use x11::{Hotkey, X11};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -85,7 +85,7 @@ struct Models {
     lang: Lang,
     recognizer: Recognizer,
     /// None runs the recognizer on all audio.
-    vad: Option<VoiceActivityDetector>,
+    vad: Option<Vad>,
     /// Converts Chinese output to the user's script.
     opencc: Option<OpenCc>,
     translation: Option<translate::Running>,
@@ -100,26 +100,33 @@ impl Models {
         if let Some((from, to)) = direction {
             translate::check(from, to, options.allow_unvalidated)?;
         }
-        if !lang.punctuates_itself() {
+        if lang.punctuates_itself() {
+            punct::unload();
+        } else {
             punct::load(options.punct, cache)?;
         }
         let asr_dir = asr_dir.map_or_else(|| cache.join(lang.model()), Path::to_path_buf);
-        let silence = match lang {
-            Lang::Es => asr::PAUSE_S,
-            _ => vad::SILENCE_S,
-        };
-        Ok(Self {
+        let models = Self {
             lang,
             recognizer: Recognizer::load(lang, &asr_dir)?,
             vad: gated
-                .then(|| vad::load(&cache.join(VAD_MODEL), silence))
+                .then(|| vad::load(&cache.join(VAD_MODEL), lang == Lang::Es))
                 .transpose()?,
             opencc: lang.opencc(options.script).map(OpenCc::open).transpose()?,
             translation: direction
                 .map(|(from, to)| translate::start(cache, from, to))
                 .transpose()?,
-        })
+        };
+        // Loading leaves much freed memory resident (Bergamot reads each model
+        // and then copies it, and a switch drops a whole set): hand it back.
+        // SAFETY: glibc's malloc_trim is safe to call at any time.
+        unsafe { malloc_trim(0) };
+        Ok(models)
     }
+}
+
+unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
 }
 
 /// One dictation, from hotkey to hotkey.
@@ -249,12 +256,13 @@ impl<'a> Session<'a> {
             }
             let now = self.samples_fed * 1_000 / u64::from(SAMPLE_RATE);
             let idle = self.audio.len() < CHUNK;
+            let lull = self.gate.as_ref().is_some_and(Gate::lull);
             let Some(words) = self.utterance.decode(
                 &self.models.recognizer,
                 self.models.opencc.as_ref(),
                 capture,
                 now,
-                (idle, last),
+                (idle, lull, last),
             ) else {
                 break;
             };

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use ort::environment::Environment;
 use ort::session::Session;
@@ -30,9 +30,12 @@ unsafe extern "C" {
     fn OrtGetApiBase() -> *const ort::sys::OrtApiBase;
 }
 
+/// ort allows one environment per process, even after the first is dropped,
+/// so it outlives the model: unloading frees the session, which is the memory.
+static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
+
 pub struct Punct47 {
     session: Mutex<Session>,
-    _environment: Environment,
     vocab: Vocab,
 }
 
@@ -49,24 +52,26 @@ impl Punct47 {
                 .into());
             }
         }
-        // SAFETY: OrtGetApiBase returns a static table, and GetApi returns
-        // null or a pointer to a static OrtApi of the requested version.
-        let api = unsafe {
-            let api = ((*OrtGetApiBase()).GetApi)(ort::sys::ORT_API_VERSION);
-            if api.is_null() {
-                return Err("the linked ONNX Runtime is too old".into());
-            }
-            std::ptr::read(api)
-        };
-        ort::set_api(api);
-        let environment = ort::init().with_telemetry(false).build()?;
-        let session = Session::builder(&environment)?
+        if ENVIRONMENT.get().is_none() {
+            // SAFETY: OrtGetApiBase returns a static table, and GetApi returns
+            // null or a pointer to a static OrtApi of the requested version.
+            let api = unsafe {
+                let api = ((*OrtGetApiBase()).GetApi)(ort::sys::ORT_API_VERSION);
+                if api.is_null() {
+                    return Err("the linked ONNX Runtime is too old".into());
+                }
+                std::ptr::read(api)
+            };
+            ort::set_api(api);
+            let _ = ENVIRONMENT.set(ort::init().with_telemetry(false).build()?);
+        }
+        let environment = ENVIRONMENT.get().ok_or("no ONNX Runtime environment")?;
+        let session = Session::builder(environment)?
             .with_intra_threads(1)
             .map_err(|e| e.to_string())?
             .commit_from_file(&model)?;
         Ok(Self {
             session: Mutex::new(session),
-            _environment: environment,
             vocab: Vocab::parse(&std::fs::read_to_string(vocab)?)?,
         })
     }

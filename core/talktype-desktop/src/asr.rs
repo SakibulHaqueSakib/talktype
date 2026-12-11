@@ -36,6 +36,9 @@ pub enum Utterance {
         audio: Vec<f32>,
         /// Decode again once `audio` is this long.
         next: usize,
+        /// The decode made in the current lull. Only silence has come since,
+        /// so it can serve as the final one.
+        settled: Option<String>,
         aligner: Aligner,
     },
 }
@@ -110,6 +113,7 @@ impl Recognizer {
             Self::Canary(_) => Utterance::Canary {
                 audio: Vec::new(),
                 next: 0,
+                settled: None,
                 aligner: Aligner::default(),
             },
         }
@@ -140,14 +144,15 @@ impl Utterance {
     /// Run the recognizer one step, if it has work, and return the words after
     /// those `capture` has reserved. `now` is the audio time fed so far.
     /// `idle` says no more audio is waiting: Canary skips a decode while it is
-    /// behind. `last` forces the final decode, after `finish`.
+    /// behind. In a `lull` Canary decodes at once, and only once. `last` asks
+    /// for the final result, after `finish`.
     pub fn decode(
         &mut self,
         recognizer: &Recognizer,
         script: Option<&OpenCc>,
         capture: Capture,
         now: AudioTime,
-        (idle, last): (bool, bool),
+        (idle, lull, last): (bool, bool, bool),
     ) -> Option<Vec<Word>> {
         match (self, recognizer) {
             (Self::Streaming(stream), Recognizer::Streaming(recognizer)) => {
@@ -163,22 +168,37 @@ impl Utterance {
                 Self::Canary {
                     audio,
                     next,
+                    settled,
                     aligner,
                 },
                 Recognizer::Canary(recognizer),
             ) => {
-                let due = idle && audio.len() >= (*next).max(CADENCE);
-                if audio.is_empty() || !(due || last) {
-                    return None;
+                if !lull {
+                    *settled = None;
                 }
-                *next = audio.len() + CADENCE;
-                let stream = recognizer.create_stream();
-                stream.accept_waveform(SAMPLE_RATE as i32, audio);
-                recognizer.decode(&stream);
-                let text = stream.get_result()?.text;
-                // A final decode happens once.
+                let text = match settled {
+                    Some(text) if last => std::mem::take(text),
+                    Some(_) => return None,
+                    None => {
+                        let due = idle && (lull || audio.len() >= (*next).max(CADENCE));
+                        if audio.is_empty() || !(due || last) {
+                            return None;
+                        }
+                        *next = audio.len() + CADENCE;
+                        let stream = recognizer.create_stream();
+                        stream.accept_waveform(SAMPLE_RATE as i32, audio);
+                        recognizer.decode(&stream);
+                        let text = stream.get_result()?.text;
+                        if lull {
+                            *settled = Some(text.clone());
+                        }
+                        text
+                    }
+                };
+                // A final result is given once.
                 if last {
                     audio.clear();
+                    *settled = None;
                 }
                 Some(aligner.suffix(&text, capture, now))
             }

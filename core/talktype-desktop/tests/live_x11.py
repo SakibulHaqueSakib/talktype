@@ -13,9 +13,14 @@ the refusal of Cantonese.
 Needs: a release build, all models, Xvfb, python3-gi (GTK 3), pactl, pw-play,
 xmodmap, uconv.
 Run: /usr/bin/python3 core/talktype-desktop/tests/live_x11.py [--latency N]
---latency N also times N English clips, from end of speech to the last text
-appearing in the window: as plain dictation (the baseline) and translated to es
-and zh (about 12 s per clip for each of the three).
+--latency N also times N clips, from end of speech to the last text appearing
+in the window, against plan gate G1's bars, in each of --modes (default
+en,en:es,en:zh,es,zh: a source language, or source:target to translate; about
+15 s per clip per mode). --only-latency skips everything else. The
+clips end in digital silence, on which Silero VAD is slow to call speech over,
+so p95 is pessimistic. --only-memory runs just the peak-memory checks: switching through all five
+languages with Spanish dictated, and Spanish dictation translated to en and zh.
+TALKTYPE_BIN runs another build.
 """
 import array
 import ast
@@ -33,7 +38,7 @@ import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-BIN = ROOT / "core/target/release/talktype-dictate"
+BIN = Path(os.environ.get("TALKTYPE_BIN", ROOT / "core/target/release/talktype-dictate"))
 CORPORA = ROOT / "models/cache/fleurs"
 FLEURS = CORPORA / "en_us"
 # In the order Ctrl+Shift+L cycles. The error bar only catches a broken
@@ -47,8 +52,10 @@ LANGUAGES = {  # code: (FLEURS subset, name, highest error rate)
 }
 # Per process, so that two runs of this test don't share an audio device.
 SINK, SOURCE = f"talktype_test_sink_{os.getpid()}", f"talktype_test_mic_{os.getpid()}"
-# The endpoint's pause rule plus plan gate G1's allowance.
-LATENCY_BAR_MS = 600 + 500
+# Plan gate G1, text typed after a pause: the pause rule plus its allowance.
+PAUSE_MS = 600
+DICTATION_BARS = {"p50": PAUSE_MS + 150, "p95": PAUSE_MS + 300}
+TRANSLATION_BARS = {"p95": PAUSE_MS + 500}
 failures = []
 
 
@@ -266,9 +273,6 @@ try:
         wait(lambda: child.poll() is not None, 10)
         return child.poll()
 
-    dictate, output = start()
-    check("starts and grabs the hotkey", "ready:" in output(), output())
-
     def play(name, corpus=FLEURS):
         child = subprocess.Popen(["pw-play", f"--target={SINK}", str(corpus / name)])
         while child.poll() is None:
@@ -278,9 +282,108 @@ try:
         lines = (corpus / "references.tsv").read_text().splitlines()
         return dict(line.split("\t")[:2] for line in lines)
 
+    def latency(count, modes):
+        clip_dir = Path(tempfile.mkdtemp())
+        for mode in modes:
+            source, _, target = mode.partition(":")
+            corpus = CORPORA / LANGUAGES[source][0]
+            label = f"{source}→{target}" if target else f"{source} dictation"
+            child, output = start("--lang", source, *(["--translate-to", target] if target else []))
+            focus(first)
+            clear(first)
+            hotkey()
+            pump(1.0)
+            times, silent = [], 0
+            for name in sorted(read_references(corpus))[:count]:
+                length = cut_at_speech_end(corpus / name, clip_dir / name)
+                last, changed, quiet_since = text(first), None, None
+                started = time.time()
+                player = subprocess.Popen(["pw-play", f"--target={SINK}", str(clip_dir / name)])
+                # Until 3 s after the clip has played.
+                while quiet_since is None or time.time() - quiet_since < 3:
+                    pump(0.01)
+                    if text(first) != last:
+                        last, changed = text(first), time.time()
+                    if quiet_since is None and player.poll() is not None:
+                        quiet_since = time.time()
+                if changed is None:
+                    silent += 1
+                    continue
+                times.append((changed - started - length) * 1000)
+            memory = memory_mb(child.pid)
+            hotkey()
+            pump(1.0)
+            quit(child)
+            times.sort()
+            rank = lambda percent: times[-(-len(times) * percent // 100) - 1]  # nearest rank
+            measured = {"p50": statistics.median(times), "p95": rank(95)}
+            print(f"     [{label}] end of speech to typed, {len(times)} clips ({silent} typed nothing): "
+                  f"p50 {measured['p50']:.0f} ms, p95 {measured['p95']:.0f} ms, "
+                  f"min {times[0]:.0f}, max {times[-1]:.0f}; memory (MB) {memory}")
+            print(f"     [{label}] all: {' '.join(f'{t:.0f}' for t in times)}")
+            if target:
+                mt_ms = sorted(int(m) for m in re.findall(r"translated in (\d+) ms", output()))
+                print(f"     [{label}] MT alone, {len(mt_ms)} segments: "
+                      f"p50 {statistics.median(mt_ms):.0f} ms, max {mt_ms[-1]} ms")
+            for percentile, bar in (TRANSLATION_BARS if target else DICTATION_BARS).items():
+                check(f"[{label}] latency {percentile} within {bar} ms",
+                      measured[percentile] <= bar, f"{measured[percentile]:.0f} ms")
+
+    def memory_runs():
+        """Peak RSS of the worst cases: Spanish, alone and translated, and a switching run."""
+        corpus = CORPORA / LANGUAGES["es"][0]
+        longest = sorted(corpus.glob("*.wav"), key=lambda p: -p.stat().st_size)[:2]
+
+        def dictate_wav(output, wavs):
+            focus(first)
+            clear(first)
+            stops = output().count("dictation off")
+            hotkey()
+            pump(1.0)
+            for wav in wavs:
+                play(wav.name, corpus)
+            hotkey()
+            wait(lambda: output().count("dictation off") > stops, 90)
+            pump(1.0)
+
+        def peak(child):
+            return memory_mb(child.pid)["VmHWM"]
+
+        print("\npeak RSS, MiB")
+        for options in (["--lang", "es"], ["--lang", "es", "--translate-to", "en"],
+                        ["--lang", "es", "--translate-to", "zh"]):
+            child, output = start(*options)
+            dictate_wav(output, longest)
+            print(f"     {' '.join(options[2:]) or 'es'}: {peak(child)}")
+            quit(child)
+        # en, bn, es (dictated), zh, yue, en again.
+        child, output = start()
+        for count, lang in enumerate(list(LANGUAGES)[1:] + ["en"], 1):
+            press(0xffe3, 0xffe1, 0x6c)
+            wait(lambda: output().count("switched in") >= count, 30)
+            if lang == "es":
+                dictate_wav(output, longest)
+                print(f"     switching: after dictating Spanish: {peak(child)}")
+        print(f"     switching through all five, Spanish dictated: {peak(child)}")
+        quit(child)
+
+    def option(name, default):
+        return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+
+    latency_clips = int(option("--latency", 0))
+    latency_modes = option("--modes", "en,en:es,en:zh,es,zh").split(",")
+    if "--only-memory" in sys.argv:
+        memory_runs()
+        sys.exit(f"failed: {failures}" if failures else 0)
+    if "--only-latency" in sys.argv:
+        latency(latency_clips, latency_modes)
+        sys.exit(f"failed: {failures}" if failures else 0)
+
     references = read_references(FLEURS)
     clips = ["10471564175308895403.wav", "10492135991603561867.wav"]
 
+    dictate, output = start()
+    check("starts and grabs the hotkey", "ready:" in output(), output())
     focus(first)
     clear(first)
     hotkey()
@@ -543,46 +646,8 @@ try:
         check(f"allows it with --allow-unvalidated", "ready:" in output() and quit(child) == 0, output())
     check("keymap intact after translation", run("xmodmap", "-pke") == keymap_before)
 
-    count = int(sys.argv[sys.argv.index("--latency") + 1]) if "--latency" in sys.argv else 0
-    clip_dir = Path(tempfile.mkdtemp())
-    for target in (None, "es", "zh") if count else ():
-        label = target or "dictation"
-        child, output = start(*(["--translate-to", target] if target else []))
-        focus(first)
-        clear(first)
-        hotkey()
-        pump(1.0)
-        times, silent = [], 0
-        for name in sorted(references)[:count]:
-            length = cut_at_speech_end(FLEURS / name, clip_dir / name)
-            last, changed, quiet_since = text(first), None, None
-            started = time.time()
-            player = subprocess.Popen(["pw-play", f"--target={SINK}", str(clip_dir / name)])
-            # Until 3 s after the clip has played.
-            while quiet_since is None or time.time() - quiet_since < 3:
-                pump(0.01)
-                if text(first) != last:
-                    last, changed = text(first), time.time()
-                if quiet_since is None and player.poll() is not None:
-                    quiet_since = time.time()
-            if changed is None:
-                silent += 1
-                continue
-            times.append((changed - started - length) * 1000)
-        memory = memory_mb(child.pid)
-        hotkey()
-        pump(1.0)
-        quit(child)
-        times.sort()
-        p95 = times[-(-len(times) * 95 // 100) - 1]  # nearest rank
-        print(f"     [{label}] end of speech to typed, {len(times)} clips ({silent} typed nothing): "
-              f"p50 {statistics.median(times):.0f} ms, p95 {p95:.0f} ms, "
-              f"min {times[0]:.0f}, max {times[-1]:.0f}; memory (MB) {memory}")
-        if target:
-            mt_ms = sorted(int(m) for m in re.findall(r"translated in (\d+) ms", output()))
-            print(f"     [{label}] MT alone, {len(mt_ms)} segments: "
-                  f"p50 {statistics.median(mt_ms):.0f} ms, max {mt_ms[-1]} ms")
-            check(f"[{label}] latency p95 within pause + 500 ms", p95 <= LATENCY_BAR_MS, f"{p95:.0f} ms")
+    if latency_clips:
+        latency(latency_clips, latency_modes)
 finally:
     for child in processes:
         if child.poll() is None:

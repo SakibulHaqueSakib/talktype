@@ -110,7 +110,7 @@ tools/           export/quantise, wake-word training, translation test sets, ben
 - **Feeding:** ASR is fed only while VAD detects speech, plus 300 ms of pre-roll, and resets after each endpoint. Between utterances only VAD and the wake word run.
 - **Model lifetime:** models load at session start or are pre-warmed (Android on `onStartInputView`; desktop at launch). Desktop keeps them loaded; mobile unloads after 5 minutes idle.
 - **Switching language:** the old model unloads **before** the new one loads. This caps peak memory and costs about one cold load.
-- **Endpointing:** the sherpa-onnx endpoint rules. The trailing-silence rule is the "pause length" setting (default 600 ms), and an utterance is capped at 20 s.
+- **Endpointing:** VAD silence ends the utterance; the sherpa-onnx trailing-silence rule stays as a fallback. Streaming models close after the pause minus ~0.1 s VAD lag (0.5 s at the default 600 ms) and carry 0.4 s of trailing silence into the next utterance; Canary uses the full pause and reuses its lull decode as the final result. An utterance is capped at 20 s. (Changed in task 23: the recognizer rule fired 0.9–1.1 s late.)
 
 ---
 

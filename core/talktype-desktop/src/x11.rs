@@ -78,39 +78,56 @@ impl Keymap {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Slot {
-    /// The keycode already types the symbol.
-    Ready(u8),
-    /// Map a keycode first. `reused` means it recently typed something else.
-    Map { code: u8, reused: bool },
+    /// The cell already types the symbol.
+    Ready(usize),
+    /// Map the cell first. `reused` means it recently typed something else.
+    Map { cell: usize, reused: bool },
 }
 
 /// Lends unused keycodes to symbols that are not on the keyboard, recycling
-/// the least recently typed one.
+/// the least recently typed one. Each keycode holds two symbols, plain and
+/// with Shift, so that a sentence of up to twice as many distinct characters
+/// needs no recycling (and its 300 ms wait).
 struct Remap {
     scratch: Vec<u8>,
-    /// (symbol, keycode), least recently used first.
-    used: Vec<(u32, u8)>,
+    /// (symbol, cell), least recently used first. Cell `i` is the plain
+    /// column of scratch key `i` if `i < scratch.len()`, else the Shift column
+    /// of key `i - scratch.len()`.
+    used: Vec<(u32, usize)>,
 }
 
 impl Remap {
+    fn cells(&self) -> usize {
+        2 * self.scratch.len()
+    }
+
+    /// The keycode of a cell, and whether Shift selects it.
+    fn key(&self, cell: usize) -> (u8, bool) {
+        (
+            self.scratch[cell % self.scratch.len()],
+            cell >= self.scratch.len(),
+        )
+    }
+
     fn slot(&mut self, sym: u32) -> Option<Slot> {
         if let Some(i) = self.used.iter().position(|&(s, _)| s == sym) {
             let entry = self.used.remove(i);
             self.used.push(entry);
             return Some(Slot::Ready(entry.1));
         }
-        let (code, reused) = match self.scratch.get(self.used.len()) {
-            Some(&code) => (code, false),
+        let free = (0..self.cells()).find(|&cell| self.used.iter().all(|&(_, c)| c != cell));
+        let (cell, reused) = match free {
+            Some(cell) => (cell, false),
             None if self.used.is_empty() => return None,
             None => (self.used.remove(0).1, true),
         };
-        self.used.push((sym, code));
-        Some(Slot::Map { code, reused })
+        self.used.push((sym, cell));
+        Some(Slot::Map { cell, reused })
     }
 
-    /// Give each of `syms` (distinct, at most one per scratch key) a key at
-    /// the same time. Returns the (symbol, keycode, reused) still to be mapped.
-    fn batch(&mut self, syms: &[u32]) -> Option<Vec<(u32, u8, bool)>> {
+    /// Give each of `syms` (distinct, at most one per cell) a cell at the
+    /// same time. Returns the (symbol, cell, reused) still to be mapped.
+    fn batch(&mut self, syms: &[u32]) -> Option<Vec<(u32, usize, bool)>> {
         // Those that have a key are marked as used first, so that none of
         // them is recycled for a newcomer.
         let (have, lack): (Vec<u32>, Vec<u32>) = syms
@@ -118,8 +135,8 @@ impl Remap {
             .partition(|&&sym| self.used.iter().any(|&(s, _)| s == sym));
         let mut new = Vec::new();
         for sym in have.into_iter().chain(lack) {
-            if let Slot::Map { code, reused } = self.slot(sym)? {
-                new.push((sym, code, reused));
+            if let Slot::Map { cell, reused } = self.slot(sym)? {
+                new.push((sym, cell, reused));
             }
         }
         Some(new)
@@ -253,10 +270,11 @@ impl X11 {
         self.wait_released().map_err(fail(0))?;
         let keymap = self.keymap().map_err(fail(0))?;
         // A layout change may have wiped our scratch keys.
-        let stale = self.remap.used.iter().any(|&(sym, code)| {
+        let stale = self.remap.used.iter().any(|&(sym, cell)| {
+            let (code, shifted) = self.remap.key(cell);
             keymap
                 .keys()
-                .any(|(c, syms)| c == code && syms.first() != Some(&sym))
+                .any(|(c, syms)| c == code && syms.get(usize::from(shifted)) != Some(&sym))
         });
         if stale {
             self.remap.used.clear();
@@ -309,15 +327,16 @@ impl X11 {
             .filter(|_| first_group);
         let (code, shift) = match on_keyboard {
             Some(key) => key,
-            None => (
-                self.remap
+            None => {
+                let cell = self
+                    .remap
                     .used
                     .iter()
                     .find(|&&(s, _)| s == sym)
                     .ok_or("no key mapped for this character")?
-                    .1,
-                false,
-            ),
+                    .1;
+                self.remap.key(cell)
+            }
         };
         // Checked per character: a held Ctrl would turn text into shortcuts,
         // and the user may switch windows halfway through.
@@ -361,7 +380,7 @@ impl X11 {
             if on_keyboard || syms.contains(&sym) {
                 continue;
             }
-            if syms.len() >= self.remap.scratch.len() && at > 0 {
+            if syms.len() >= self.remap.cells() && at > 0 {
                 covered = at;
                 break;
             }
@@ -377,10 +396,25 @@ impl X11 {
         if new.iter().any(|&(.., reused)| reused) {
             sleep(REUSE_SETTLE.saturating_sub(self.last_key.elapsed()));
         }
-        for (sym, code, _) in new {
-            // Same symbol with and without Shift.
+        let mut codes: Vec<u8> = new
+            .iter()
+            .map(|&(_, cell, _)| self.remap.key(cell).0)
+            .collect();
+        codes.sort_unstable();
+        codes.dedup();
+        for code in codes {
+            // A key with one symbol types it with and without Shift.
+            let held = |shifted| {
+                self.remap
+                    .used
+                    .iter()
+                    .find(|&&(_, cell)| self.remap.key(cell) == (code, shifted))
+                    .map(|&(sym, _)| sym)
+            };
+            let (plain, shifted) = (held(false), held(true));
             let mut columns = vec![0; keymap.per_key.max(2)];
-            columns[..2].fill(sym);
+            columns[0] = plain.or(shifted).unwrap_or_default();
+            columns[1] = shifted.or(plain).unwrap_or_default();
             self.conn
                 .change_keyboard_mapping(1, code, columns.len() as u8, &columns)?
                 .check()?;
@@ -395,7 +429,16 @@ impl X11 {
             return Ok(());
         }
         sleep(REUSE_SETTLE);
-        for (_, code) in self.remap.used.drain(..) {
+        let mut codes: Vec<u8> = self
+            .remap
+            .used
+            .iter()
+            .map(|&(_, cell)| self.remap.key(cell).0)
+            .collect();
+        codes.sort_unstable();
+        codes.dedup();
+        self.remap.used.clear();
+        for code in codes {
             self.conn
                 .change_keyboard_mapping(1, code, 2, &[0, 0])?
                 .check()?;
@@ -533,19 +576,25 @@ mod tests {
     }
 
     #[test]
-    fn remap_reuses_mappings_and_recycles_the_oldest() {
+    fn remap_fills_both_columns_then_recycles_the_oldest() {
         let mut remap = Remap {
             scratch: vec![90, 91],
             used: Vec::new(),
         };
-        let map = |code, reused| Some(Slot::Map { code, reused });
-        assert_eq!(remap.slot(1), map(90, false));
-        assert_eq!(remap.slot(2), map(91, false));
-        assert_eq!(remap.slot(1), Some(Slot::Ready(90)));
+        let map = |cell, reused| Some(Slot::Map { cell, reused });
+        // Plain columns first, then the Shift columns, with no recycling.
+        for (sym, cell) in [(1, 0), (2, 1), (3, 2), (4, 3)] {
+            assert_eq!(remap.slot(sym), map(cell, false));
+        }
+        assert_eq!(
+            [0, 1, 2, 3].map(|cell| remap.key(cell)),
+            [(90, false), (91, false), (90, true), (91, true)]
+        );
+        assert_eq!(remap.slot(1), Some(Slot::Ready(0)));
         // 2 is now the least recently used.
-        assert_eq!(remap.slot(3), map(91, true));
-        assert_eq!(remap.slot(2), map(90, true));
-        assert_eq!(remap.slot(3), Some(Slot::Ready(91)));
+        assert_eq!(remap.slot(5), map(1, true));
+        assert_eq!(remap.slot(2), map(2, true));
+        assert_eq!(remap.slot(5), Some(Slot::Ready(1)));
         remap = Remap {
             scratch: Vec::new(),
             used: Vec::new(),
@@ -554,17 +603,17 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_never_recycles_its_own_keys() {
+    fn a_batch_never_recycles_its_own_cells() {
         let mut remap = Remap {
-            scratch: vec![90, 91],
+            scratch: vec![90],
             used: Vec::new(),
         };
         assert_eq!(
             remap.batch(&[1, 2]),
-            Some(vec![(1, 90, false), (2, 91, false)])
+            Some(vec![(1, 0, false), (2, 1, false)])
         );
-        // 1 is the oldest, but this batch needs it: 2's key goes to 3.
-        assert_eq!(remap.batch(&[3, 1]), Some(vec![(3, 91, true)]));
+        // 1 is the oldest, but this batch needs it: 2's cell goes to 3.
+        assert_eq!(remap.batch(&[3, 1]), Some(vec![(3, 1, true)]));
         assert_eq!(remap.batch(&[1, 3]), Some(vec![]));
     }
 }
