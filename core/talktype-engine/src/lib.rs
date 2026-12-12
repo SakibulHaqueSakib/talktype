@@ -19,6 +19,7 @@ mod punct47;
 #[cfg(feature = "native")]
 pub mod translate;
 mod vad;
+pub mod wake;
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -30,7 +31,8 @@ use std::time::Duration;
 use talktype_core::Translation;
 use talktype_core::agc::Agc;
 use talktype_core::{
-    Capture, Command, Commands, CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind, Word,
+    Capture, Command, Commands, CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind,
+    WakeClearance, Word,
 };
 #[cfg(feature = "native")]
 use talktype_mt::OpenCc;
@@ -41,6 +43,7 @@ pub use lang::{Lang, Script};
 #[cfg(feature = "native")]
 pub use talktype_mt::Lang as Target;
 use vad::{Gate, Vad};
+use wake::Wake;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -146,6 +149,8 @@ pub struct Options {
     pub pause_s: f32,
     /// Hold text back until the speaker pauses.
     pub type_at_pause_only: bool,
+    /// Listen for "Hey TalkType" (off by default; needs `wake/wake.bin` in the models folder).
+    pub wake: bool,
 }
 
 impl Options {
@@ -162,6 +167,7 @@ impl Options {
             plain: false,
             pause_s: asr::PAUSE_S,
             type_at_pause_only: false,
+            wake: false,
         }
     }
 }
@@ -213,6 +219,7 @@ pub struct Models {
     translation: Option<translate::Running>,
     plain: bool,
     type_at_pause_only: bool,
+    wake: Option<wake::WakeNet>,
     listener: Listener,
 }
 
@@ -279,6 +286,14 @@ impl Models {
                 .transpose()?,
             plain: options.plain,
             type_at_pause_only: options.type_at_pause_only,
+            wake: options
+                .wake
+                .then(|| {
+                    wake::WakeNet::load(
+                        &resolve("wake-hey-talktype", Path::new("wake")).join("wake.bin"),
+                    )
+                })
+                .transpose()?,
             listener: listener.clone(),
         };
         // Loading leaves much freed memory resident (Bergamot reads each model
@@ -295,6 +310,11 @@ impl Models {
     pub fn lang(&self) -> Lang {
         self.lang
     }
+}
+
+/// Milliseconds of audio, which is core's clock.
+fn ms_of(samples: u64) -> u64 {
+    samples * 1_000 / u64::from(SAMPLE_RATE)
 }
 
 /// The phrases of `lang`, which Chinese matches in Simplified characters.
@@ -327,13 +347,17 @@ pub struct Session<'a> {
     utterance: Utterance,
     /// The policy generation whose audio `utterance` holds.
     generation: u64,
+    /// Audio time (ms) at which `utterance`'s stream starts, which its word times count from;
+    /// None until its first audio arrives.
+    origin: Option<u64>,
     policy: CommitPolicy,
     editor: u64,
     audio: Vec<f32>,
     samples_fed: u64,
     copies_shown: usize,
-    /// While the command key is held.
+    /// While the command key is held, or a command follows "Hey TalkType".
     command: Option<CommandKey>,
+    wake: Option<wake::Run<'a>>,
     /// Where the audio has got to, and the command key's edges not yet there.
     timeline: Timeline,
     /// A command asked to stop.
@@ -535,6 +559,8 @@ struct CommandKey {
     /// Not a command, whatever is said: why it was cancelled. Its audio is
     /// still kept out of dictation until the key comes up.
     cancelled: Option<&'static str>,
+    /// After "Hey TalkType": when the command ends, and what to do if it isn't one.
+    wake: Option<wake::Endpointer>,
 }
 
 impl CommandKey {
@@ -550,9 +576,15 @@ impl CommandKey {
 impl<'a> Session<'a> {
     /// Start dictating into `editor` (the sink's focused editor, or 0).
     pub fn new(models: &'a Models, editor: u64, sink: &impl Sink) -> Self {
+        // Without the `native` feature there is no `translation` field below, and the update is needed.
+        #[allow(clippy::needless_update)]
         let config = Config {
             type_at_pause_only: models.type_at_pause_only,
             language: models.lang.core(),
+            wake: models.wake.as_ref().map(|net| WakeClearance {
+                max_phrase_duration: net.params.phrase_ms,
+                detector_latency: net.params.latency_ms,
+            }),
             format: (!models.lang.punctuates_itself() && !models.plain).then_some(punct::format),
             #[cfg(feature = "native")]
             translation: models.translation.as_ref().map(|running| Translation {
@@ -570,12 +602,14 @@ impl<'a> Session<'a> {
             agc: Agc::default(),
             utterance: models.recognizer.start(),
             generation: 0,
+            origin: None,
             policy,
             editor,
             audio: Vec::new(),
             samples_fed: 0,
             copies_shown: 0,
             command: None,
+            wake: models.wake.as_ref().map(wake::Run::new),
             timeline: Timeline::default(),
             stopping: false,
             meter: (0, 0.0),
@@ -644,8 +678,17 @@ impl<'a> Session<'a> {
             self.meter = (0, 0.0);
             self.emit(Status::Level(level_of(rms)));
         }
+        self.hear_wake(sink, &samples);
         if let Some(command) = &mut self.command {
+            // The audio clock counts what the command heard too: the wake detector's does,
+            // and core compares the two.
+            self.samples_fed += samples.len() as u64;
+            let done = command.wake.as_mut().is_some_and(|end| end.push(&samples));
             command.listen(samples);
+            if done {
+                self.command_up(sink, false, None, Duration::ZERO, sink.focused());
+                self.emit(Status::State(State::Listening));
+            }
             return;
         }
         let moved = self.focus_change(sink);
@@ -682,6 +725,10 @@ impl<'a> Session<'a> {
         if self.policy.capture().generation != self.generation {
             self.new_utterance();
         }
+        // The stream starts with this audio, which ends where the audio fed so far does.
+        if self.origin.is_none() {
+            self.origin = Some(ms_of(self.samples_fed.saturating_sub(speech.len() as u64)));
+        }
         self.utterance.accept(&speech);
         self.decode(sink, false);
         if ended || self.utterance.too_long() {
@@ -709,6 +756,7 @@ impl<'a> Session<'a> {
     fn new_utterance(&mut self) {
         self.utterance = self.models.recognizer.start();
         self.generation = self.policy.capture().generation;
+        self.origin = None;
     }
 
     /// No more audio for this utterance: decode what is left and commit it.
@@ -739,6 +787,7 @@ impl<'a> Session<'a> {
                 self.models.opencc.as_ref(),
                 capture,
                 now,
+                self.origin.unwrap_or(now),
                 (idle, lull, last),
             ) else {
                 break;
@@ -778,6 +827,11 @@ impl<'a> Session<'a> {
         }
         let op = self.policy.handle(Event::Stop);
         self.deliver(sink, op);
+        if self.wake.is_some() {
+            // Everything captured has been through the detector.
+            let op = self.policy.handle(Event::WakeDrained);
+            self.deliver(sink, op);
+        }
         #[cfg(feature = "native")]
         self.poll_translation(sink, true);
         self.emit(Status::State(State::Idle));
@@ -913,6 +967,7 @@ impl<'a> Session<'a> {
                 self.models.opencc.as_ref(),
                 capture,
                 at,
+                self.origin.unwrap_or(at),
                 (true, false, true),
             ) {
                 words = heard;
@@ -961,11 +1016,21 @@ impl<'a> Session<'a> {
             return;
         }
         sleep(slow);
-        let heard = said.unwrap_or_else(|| self.hear(&command.audio));
+        let mut heard = said.unwrap_or_else(|| self.hear(&command.audio));
+        let after_wake = command.wake.is_some();
+        if after_wake {
+            heard = wake::strip_phrase(&heard);
+        }
         self.emit(Status::Heard(heard.clone()));
-        // Nothing is typed: the words were for us, not the document.
         let Some(command) = self.models.commands.parse(&heard) else {
-            self.emit(Status::NotACommand);
+            if after_wake && !heard.trim().is_empty() {
+                // Not a command: what was said is dictation after all (plan §4.1).
+                self.emit(Status::Note("No command recognized. Typed as text.".into()));
+                self.test_hypothesis(sink, &heard, true);
+            } else {
+                // The command key's words were for us, not the document.
+                self.emit(Status::NotACommand);
+            }
             return;
         };
         // Hearing took time: have the same editor still.
@@ -987,6 +1052,58 @@ impl<'a> Session<'a> {
                 "the state of the key was lost".into(),
             ));
         }
+    }
+
+    /// Run the wake detector on audio that just came in: tell core how far it
+    /// has heard, and start a command if the phrase was said.
+    fn hear_wake(&mut self, sink: &mut impl Sink, samples: &[f32]) {
+        let Some(run) = &mut self.wake else {
+            return;
+        };
+        for event in run.push(samples) {
+            match event {
+                Wake::Processed(at) => {
+                    let op = self.policy.handle(Event::WakeProcessed(ms_of(at)));
+                    self.deliver(sink, op);
+                }
+                Wake::Fired { at } if self.command.is_none() && !self.stopping => {
+                    self.wake_fired(sink, at, samples.len());
+                }
+                Wake::Fired { .. } => self.emit(Status::Note("wake word heard again; busy".into())),
+            }
+        }
+    }
+
+    /// "Hey TalkType" was heard, ending at sample `at` (in the chunk of
+    /// `chunk` samples just pushed). What came with it is not dictation, and
+    /// not typed: core drops the phrase from what it owns, and the command
+    /// that follows is collected like the command key's, until a pause.
+    fn wake_fired(&mut self, sink: &mut impl Sink, at: u64, chunk: usize) {
+        let Some(run) = &self.wake else {
+            return;
+        };
+        let found = run.locate(at, chunk);
+        self.emit(Status::Note(format!(
+            "wake word heard (phrase from {} ms)",
+            ms_of(found.start)
+        )));
+        self.emit(Status::State(State::Command));
+        self.command = Some(CommandKey {
+            editor: sink.focused(),
+            audio: found.tail,
+            wake: Some(wake::Endpointer::new(found.noise_db)),
+            ..CommandKey::default()
+        });
+        let rest = std::mem::take(&mut self.audio);
+        if !rest.is_empty() && self.policy.failure().is_none() {
+            self.feed(sink, rest);
+        }
+        let op = self.policy.handle(Event::WakeFired(ms_of(found.start)));
+        self.deliver(sink, op);
+        // The recognizer heard the phrase: start over.
+        self.new_utterance();
+        self.gate = self.models.vad.as_ref().map(Gate::new);
+        self.reset_level();
     }
 
     /// Samples were lost: a command being spoken has a hole in it.
@@ -1015,6 +1132,7 @@ impl<'a> Session<'a> {
             #[cfg(feature = "native")]
             self.models.opencc.as_ref(),
             Capture::default(),
+            0,
             0,
             (true, false, true),
         ) {

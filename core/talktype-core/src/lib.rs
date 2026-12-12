@@ -217,6 +217,14 @@ pub struct WakeClearance {
 }
 
 impl WakeClearance {
+    /// The "Hey TalkType" model (`tools/wake`, gate G9): `W` is the p99 length of the phrases it
+    /// accepts and `D` its p99 latency (fire time after the phrase ends, plus the compute of one
+    /// 80 ms step), both in ms. The engine checks that its model file says the same.
+    pub const HEY_TALKTYPE: Self = Self {
+        max_phrase_duration: 1530,
+        detector_latency: 330,
+    };
+
     fn clears(self, end: AudioTime, processed: AudioTime) -> bool {
         processed
             .checked_sub(self.max_phrase_duration)

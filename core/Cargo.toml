@@ -5,3 +5,8 @@ members = ["talktype-core", "talktype-cli", "talktype-desktop", "talktype-engine
 [workspace.package]
 edition = "2024"
 license = "MIT"
+
+# The wake detector's front end and embedding network are plain loops: unoptimized they take
+# seconds per second of audio, which makes the engine's tests (and dev runs) crawl.
+[profile.dev.package.talktype-engine]
+opt-level = 3

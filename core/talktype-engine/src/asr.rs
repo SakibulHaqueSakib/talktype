@@ -143,7 +143,9 @@ impl Utterance {
     }
 
     /// Run the recognizer one step, if it has work, and return the words after
-    /// those `capture` has reserved. `now` is the audio time fed so far.
+    /// those `capture` has reserved. `now` is the audio time fed so far, and
+    /// `origin` the audio time at which this utterance's stream started: the
+    /// recognizer's times count from there.
     /// `idle` says no more audio is waiting: Canary skips a decode while it is
     /// behind. In a `lull` Canary decodes at once, and only once. `last` asks
     /// for the final result, after `finish`.
@@ -153,6 +155,7 @@ impl Utterance {
         #[cfg(feature = "native")] script: Option<&OpenCc>,
         capture: Capture,
         now: AudioTime,
+        origin: AudioTime,
         (idle, lull, last): (bool, bool, bool),
     ) -> Option<Vec<Word>> {
         match (self, recognizer) {
@@ -166,6 +169,7 @@ impl Utterance {
                             script,
                             capture,
                             now,
+                            origin,
                         ));
                     }
                 }
@@ -288,6 +292,7 @@ fn suffix(
     #[cfg(feature = "native")] script: Option<&OpenCc>,
     capture: Capture,
     now: AudioTime,
+    origin: AudioTime,
 ) -> Vec<Word> {
     let times = result
         .timestamps
@@ -296,7 +301,7 @@ fn suffix(
     let mut words = match times {
         Some(times) => {
             let offset = result.start_time.unwrap_or_default();
-            let ms = |seconds: f32| (seconds * 1_000.0).round() as AudioTime;
+            let ms = |seconds: f32| origin + (seconds * 1_000.0).round() as AudioTime;
             split(
                 result.tokens.iter().zip(times).map(|(token, &time)| {
                     let span = ms(offset + time)..ms(offset + time + TOKEN_FRAME_S);
@@ -441,7 +446,7 @@ mod tests {
             start_time: Some(2.0),
             is_final: false,
         };
-        let run = |capture| texts(suffix(&result, None, capture, 0));
+        let run = |capture| texts(suffix(&result, None, capture, 0, 0));
         assert_eq!(run(Capture::default()), ["I'M", "HERE", "NOW"]);
         let committed = Capture {
             generation: 0,
@@ -470,6 +475,7 @@ mod tests {
             None,
             Capture::default(),
             0,
+            0,
         );
         assert_eq!(words[0].timestamps, Some(0..240));
         assert_eq!(texts(words), ["发", "展", "OK", " GO"]);
@@ -488,7 +494,7 @@ mod tests {
         };
         let hk = OpenCc::open("s2hk.json").unwrap();
         assert_eq!(
-            texts(suffix(&result, Some(&hk), reserved(1), 0)),
+            texts(suffix(&result, Some(&hk), reserved(1), 0, 0)),
             ["髮", "ok", " go"]
         );
     }

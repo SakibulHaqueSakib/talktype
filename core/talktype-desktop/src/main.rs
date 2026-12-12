@@ -31,6 +31,7 @@ const USAGE: &str = "Usage: talktype-dictate [options] [--model <dir>]
        talktype-dictate [options] --translate-to <lang> --translate
                                         translate lines from stdin
 Options:
+  --wake                  listen for \"Hey TalkType\" (needs wake/wake.bin in the models folder)
   --lang en|bn|es|zh|yue  language to start in (default en)
   --script hans|hant      script for Mandarin (default: hans in the zh_CN and
                           zh_SG locales, else hant)
@@ -261,11 +262,20 @@ fn cpu_seconds() -> Result<f64> {
 fn parse_options(args: &mut Vec<std::ffi::OsString>) -> Option<Options> {
     let mut options = Options::new(Lang::En, Script::from_locale());
     while let Some(
-        flag @ ("--lang" | "--script" | "--punct" | "--translate-to" | "--allow-unvalidated"),
+        flag @ ("--lang"
+        | "--script"
+        | "--punct"
+        | "--translate-to"
+        | "--allow-unvalidated"
+        | "--wake"),
     ) = args.first().and_then(|arg| arg.to_str())
     {
-        if flag == "--allow-unvalidated" {
-            options.allow_unvalidated = true;
+        if flag == "--allow-unvalidated" || flag == "--wake" {
+            if flag == "--wake" {
+                options.wake = true;
+            } else {
+                options.allow_unvalidated = true;
+            }
             args.remove(0);
             continue;
         }

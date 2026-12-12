@@ -110,7 +110,7 @@ impl Default for Settings {
             ],
             toggle_hotkey: "Ctrl+Shift+Space".into(),
             command_key: "Right Ctrl".into(),
-            wake_word: true,
+            wake_word: false,
             wake_sensitivity: "balanced".into(),
             pause_ms: 600,
             type_at_pause_only: false,

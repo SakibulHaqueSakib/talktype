@@ -1,0 +1,94 @@
+{
+ "threshold": 0.95,
+ "k": 2,
+ "refractory": 25,
+ "fleurs_dev_test": {
+  "en_us": {
+   "hours": 2.81,
+   "false_accepts": 0,
+   "per_hour": 0.0,
+   "upper95_per_hour": 1.067
+  },
+  "es_419": {
+   "hours": 4.43,
+   "false_accepts": 0,
+   "per_hour": 0.0,
+   "upper95_per_hour": 0.677
+  },
+  "cmn_hans_cn": {
+   "hours": 4.33,
+   "false_accepts": 0,
+   "per_hour": 0.0,
+   "upper95_per_hour": 0.692
+  },
+  "yue_hant_hk": {
+   "hours": 3.78,
+   "false_accepts": 1,
+   "per_hour": 0.264,
+   "upper95_per_hour": 1.047
+  },
+  "bn_in": {
+   "hours": 4.87,
+   "false_accepts": 0,
+   "per_hour": 0.0,
+   "upper95_per_hour": 0.616
+  }
+ },
+ "false_reject": {
+  "overall": 0.116,
+  "n": 500,
+  "any_fire_from_0_4s_into_the_phrase": 0.09,
+  "by_group": {
+   "bn": {
+    "n": 113,
+    "fr": 0.0885
+   },
+   "en": {
+    "n": 196,
+    "fr": 0.1122
+   },
+   "es": {
+    "n": 93,
+    "fr": 0.086
+   },
+   "yue": {
+    "n": 40,
+    "fr": 0.225
+   },
+   "zh": {
+    "n": 58,
+    "fr": 0.1552
+   }
+  }
+ },
+ "latency_ms": {
+  "p50": 58.875,
+  "p95": 228.45937499999997,
+  "p99": 280.8599999999999,
+  "max": 358.375
+ },
+ "start_to_fire_ms": {
+  "p10": 875.6625,
+  "p50": 1088.4375,
+  "p90": 1372.475,
+  "p99": 1571.1449999999998
+ },
+ "phrase_ms_accepted_test": {
+  "p50": 1040.96875,
+  "p99": 1525.835625,
+  "max": 1558.1875
+ },
+ "phrase_ms": {
+  "p50": 1045.0625,
+  "p99": 1691.1718749999989,
+  "max": 2183.6875
+ },
+ "near_test": {
+  "n": 200,
+  "clips_with_fire": 11
+ },
+ "noise_test": {
+  "n": 100,
+  "clips_with_fire": 0
+ }
+}

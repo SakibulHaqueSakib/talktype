@@ -4274,9 +4274,11 @@ version = "0.1.0"
 dependencies = [
  "async-io",
  "atspi",
+ "cc",
  "cpal",
  "ctrlc",
  "futures-lite",
+ "pkg-config",
  "rtrb",
  "sherpa-onnx",
  "talktype-core",

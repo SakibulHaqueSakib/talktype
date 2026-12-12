@@ -197,3 +197,26 @@ training_data = "Parallel corpora documented by the Firefox Translations trainin
 duties = "Include MPL-2.0 notices and make corresponding covered source available when distributing."
 attribution = "Mozilla and Firefox Translations contributors"
 files = ["lex.50.50.zhen.s2t.bin sha256:aa7daf6cfc85c0cd2c10e2944d66f6da55497c9c6408789f3adfded4074c2fb1", "model.zhen.intgemm.alphas.bin sha256:0aee91790894458f5d367551f6edcd4c9cb97852c34f221bcbf9f4701ebcf0cd", "srcvocab.zhen.spm sha256:5cc6a76611dbf86219f109141533606b15ecb34eee83673bb86b2c16b14734db", "trgvocab.zhen.spm sha256:7bf002db37c10d3b114cc5588d7fdcb16c57d0fd1e2c34354c22cc9f0b6c3c29"]
+
+# --- wake word (task 39). Not shippable until the front end's first-party check is done (G10). ---
+[[artifact]]
+id = "wake-frontend-google-speech-embedding"
+source = "Google speech_embedding/1 (TF Hub, now Kaggle google/speech-embedding/TensorFlow1/speech-embedding/1; archive sha256:0f626c42009c1eb916401b7b2800229a211e43100115bc591b9afbf1b60da27f), as converted by https://huggingface.co/androiddrew/google-speech-embedding-pytorch"
+revision = "androiddrew conversion commit ad7a3dd93b02f83797a040857425d6343d98680a; ONNX sibling e38c9f3880a56ba46e5094af7b69e78d3d2c4b7b"
+weights = "Apache-2.0 (as stated by Google's model page via the converter's NOTICE and by openWakeWord's README; second-hand: the original archive could not be downloaded without a Kaggle login)"
+code = "Apache-2.0 (conversion code and naptrap); our streaming mel front end and Rust network are original code (MIT)"
+training_data = "Google reports about 200 million two-second YouTube clips covering about 5,000 keywords (Lin et al. 2020, arXiv:2002.01322); no clip-level inventory exists."
+duties = "Include the Apache-2.0 licence and the converter's NOTICE; state the changes: TensorFlow graph re-implemented, kernels transposed, the inference-time mean subtraction folded into the first kernel, BatchNorm folded to scale/shift, no training. STATUS: second-hand, G10 first-party check pending (Kaggle archive sha256 0f626c42...). It cannot ship until someone downloads the Kaggle archive, checks its sha256 and the licence on its model page, and re-runs tools/wake/export_weights.py from weights taken from it."
+attribution = "Google (speech_embedding/1); Drew Bednar (PyTorch/ONNX conversion)"
+files = ["model.safetensors sha256:80a10015f4eb8ff9ba1aa10b56b1d6e27ef9f9f3419ebbae56fb43e9afce37be", "model.onnx sha256:bfef7f0ace055206df8aeab960bb0fbe6e44898a8549ef79ae6a1ed6591169d3"]
+
+[[artifact]]
+id = "wake-hey-talktype"
+source = "tools/wake in this repository (train.py on openWakeWord's Apache-2.0 training code, vendored as tools/wake/oww_model.py); packed by tools/wake/export_weights.py"
+revision = "development build 1 (task 39)"
+weights = "MIT (ours); contains the front-end weights above, so it is under their licence conditions too"
+code = "MIT (ours); Apache-2.0 for the vendored openWakeWord classifier code"
+training_data = "Synthetic: Kokoro-82M v1.0 (Apache-2.0 weights; its card says it was trained on public-domain and permissively licensed audio and synthetic audio from closed TTS providers, noted for G10/R2), hexgrad/Kokoro-82M @ f3ff3571791e39611d31c381e3a41a3af07b4987, accents by hand-written phonemes. Negatives: FLEURS (CC-BY-4.0, google/fleurs @ 70bb2e84b976b7e960aa89f1c648e09c59f894dd) in English, Spanish, Mandarin, Cantonese and Bengali, plus synthetic noise. No openWakeWord pre-trained model, no openWakeWord front-end file, no Common Voice. No real recordings of the phrase."
+duties = "FLEURS attribution (CC-BY-4.0: Google, Conneau et al. 2022); Apache-2.0 notice for openWakeWord's code (tools/wake/LICENSE-openwakeword)."
+attribution = "TalkType contributors; openWakeWord (David Scripka); Kokoro (hexgrad); FLEURS (Google)"
+files = ["wake.bin sha256:961a696baaf64d90e5149a1a1ae8e458ce16c423cfce2d5cdffef386eba6aa38"]

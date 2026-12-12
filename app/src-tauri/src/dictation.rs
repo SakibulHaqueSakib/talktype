@@ -12,7 +12,7 @@ use tauri::AppHandle;
 
 /// What the running service was last told to load; a settings change that leaves this alone
 /// (theme, zoom…) does not reload anything.
-type Key = (Lang, Script, Option<String>, bool, u32, bool);
+type Key = (Lang, Script, Option<String>, bool, u32, bool, bool);
 
 pub struct Dictation {
     tx: mpsc::Sender<Control>,
@@ -55,7 +55,9 @@ fn options(s: &Settings) -> (Options, Key, View) {
     o.plain = !s.auto_punctuation;
     o.pause_s = s.pause_ms as f32 / 1000.0;
     o.type_at_pause_only = s.type_at_pause_only;
-    let key = (lang, script, target, o.plain, s.pause_ms, o.type_at_pause_only);
+    // Off unless the wake model is installed: loading it is an error, and the setting is off by default.
+    o.wake = s.wake_word;
+    let key = (lang, script, target, o.plain, s.pause_ms, o.type_at_pause_only, o.wake);
     let view = View { translating, src: s.source_lang.clone(), dst: s.target_lang.clone() };
     (o, key, view)
 }
