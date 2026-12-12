@@ -1,10 +1,14 @@
 <script lang="ts">
+  import { getVersion } from "@tauri-apps/api/app";
+  import { onMount } from "svelte";
   import { api } from "../lib/api";
   import { app, navigate, onAndroid, refreshHistory, saveSettings, toast } from "../lib/app.svelte";
   import Icon from "../lib/Icon.svelte";
   import type { Settings, ThemeSetting } from "../lib/types";
 
   const s = $derived(app.settings);
+  let version = $state("");
+  onMount(async () => { version = await getVersion(); });
   const keys = (combo: string) => combo.split("+");
   const themes: { id: ThemeSetting; label: string }[] = [
     { id: "system", label: "Follow System" },
@@ -154,7 +158,7 @@
 <section class="stack-sm" aria-labelledby="abt">
   <h2 class="section" id="abt">About &amp; open-source licences</h2>
   <div class="rows">
-    <div class="row"><span class="grow">TalkType <span class="mono caption">0.1.0 · {onAndroid() ? "Android" : "desktop shell"}</span></span><button class="btn" onclick={() => navigate("onboarding/1")}>Run setup again</button></div>
+    <div class="row"><span class="grow">TalkType <span class="mono caption">{#if version}{version} · {/if}{onAndroid() ? "Android" : "desktop shell"}</span></span><button class="btn" onclick={() => navigate("onboarding/1")}>Run setup again</button></div>
     <div class="row"><div class="grow"><span>Data folder</span><span class="caption mono wrap">{app.platform.dataDir}</span></div></div>
   </div>
   <details class="card lic">

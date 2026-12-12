@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Stage Windows bundle resources for `tauri.windows.conf.json`:
+  app/src-tauri/bundled-models/   (via stage-phonetest-models.py --flat, same as Linux)
   app/src-tauri/bundled-windows/
-    models/<id>/<version>/<file>   (7 English pack files, identical to phone build)
     opencc/<config & .ocd2>
     talktype_bergamot.dll
 
-Also populates `models/cache` (if files are missing) by extracting the exact
+Populates `models/cache` first (if files are missing) by extracting the exact
 SHA-256-verified English pack from the published `v0.1.2-phonetest` APK or an
 explicit `--apk` path.
 """
@@ -16,7 +16,9 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -24,6 +26,11 @@ ENGLISH_ARTIFACTS = (
     "silero-vad",
     "punct47",
     "sherpa-onnx-streaming-zipformer-en-2023-06-21",
+)
+MT_TEST_ARTIFACTS = (
+    "mt-en-es",
+    "mt-es-en",
+    "mt-en-zh-Hant",
 )
 PHONETEST_TAG = "v0.1.2-phonetest"
 PHONETEST_APK = "talktype-0.1.2-phonetest-arm64.apk"
@@ -99,46 +106,58 @@ def ensure_english_models(cache_dir: Path, catalog: dict, apk_path: Path | None)
                 print(f"Extracted {dst}")
 
 
+def ensure_mt_test_models(cache_dir: Path, catalog: dict) -> None:
+    """Download the 3 Mozilla MT models needed by `talktype-mt` integration tests
+    into `models/cache/mt/<dir>` with SHA-256 verification (not bundled into NSIS)."""
+    by_id = {a["id"]: a for a in catalog["artifacts"]}
+    for artifact_id in MT_TEST_ARTIFACTS:
+        artifact = by_id[artifact_id]
+        dest_dir = cache_dir / artifact["legacyPath"]
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for entry in artifact["files"]:
+            dst = dest_dir / entry["name"]
+            if dst.is_file() and dst.stat().st_size == entry["size"]:
+                continue
+            part = dst.with_suffix(dst.suffix + ".part")
+            print(f"Downloading {artifact_id}/{entry['name']}...")
+            urllib.request.urlretrieve(entry["url"], part)
+            if part.stat().st_size != entry["size"]:
+                part.unlink(missing_ok=True)
+                raise SystemExit(f"size mismatch for {artifact_id}/{entry['name']}")
+            digest = sha256_file(part)
+            if digest != entry["sha256"].lower():
+                part.unlink(missing_ok=True)
+                raise SystemExit(
+                    f"sha256 mismatch for {artifact_id}/{entry['name']}: got {digest}, expected {entry['sha256']}"
+                )
+            part.replace(dst)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--models-cache", type=Path, required=True)
     parser.add_argument("--bergamot-dist", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--apk", type=Path, default=None)
+    parser.add_argument("--fetch-mt-test-models", action="store_true")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[2]
     catalog = json.loads((root / "models" / "catalog.json").read_text(encoding="utf-8"))
-    by_id = {a["id"]: a for a in catalog["artifacts"]}
 
     args.models_cache.mkdir(parents=True, exist_ok=True)
     ensure_english_models(args.models_cache, catalog, args.apk)
+    if args.fetch_mt_test_models:
+        ensure_mt_test_models(args.models_cache, catalog)
 
-    out_models = args.out / "models"
-    out_models.mkdir(parents=True, exist_ok=True)
-    total_bytes = 0
-    file_count = 0
-    for artifact_id in ENGLISH_ARTIFACTS:
-        artifact = by_id[artifact_id]
-        version = artifact["version"]
-        for entry in artifact["files"]:
-            src = find_cached_file(args.models_cache, artifact, entry["name"])
-            if src is None:
-                raise SystemExit(f"missing English model file: {artifact_id}/{entry['name']}")
-            size = src.stat().st_size
-            if size != entry["size"]:
-                raise SystemExit(f"size mismatch for {src}: got {size}, expected {entry['size']}")
-            digest = sha256_file(src)
-            if digest != entry["sha256"].lower():
-                raise SystemExit(
-                    f"sha256 mismatch for {src}: got {digest}, expected {entry['sha256']}"
-                )
-            dst = out_models / artifact_id / version / entry["name"]
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            total_bytes += size
-            file_count += 1
+    # Reuse the shared flat model stager (same bundled-models/ layout as Linux).
+    stager = root / "app" / "tools" / "stage-phonetest-models.py"
+    subprocess.run(
+        [sys.executable, str(stager), "--flat", str(root / "app" / "src-tauri")],
+        check=True,
+    )
 
+    args.out.mkdir(parents=True, exist_ok=True)
     dll_src = args.bergamot_dist / "talktype_bergamot.dll"
     if not dll_src.is_file():
         raise SystemExit(f"missing {dll_src}")
@@ -152,10 +171,7 @@ def main() -> None:
         shutil.rmtree(opencc_dst)
     shutil.copytree(opencc_src, opencc_dst)
 
-    print(
-        f"Staged {file_count} English model files ({total_bytes / (1024 * 1024):.1f} MiB), "
-        f"talktype_bergamot.dll, and opencc/ into {args.out}"
-    )
+    print(f"Staged talktype_bergamot.dll and opencc/ into {args.out}")
 
 
 if __name__ == "__main__":

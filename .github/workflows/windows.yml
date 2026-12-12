@@ -131,7 +131,8 @@ jobs:
           python app/tools/stage-windows-bundle.py `
             --models-cache models/cache `
             --bergamot-dist "$env:BERGAMOT_BUILD" `
-            --out app/src-tauri/bundled-windows
+            --out app/src-tauri/bundled-windows `
+            --fetch-mt-test-models
           $modelsAbs = (Resolve-Path "models\cache").Path
           "TALKTYPE_MODELS_DIR=$modelsAbs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 

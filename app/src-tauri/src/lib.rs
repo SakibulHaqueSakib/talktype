@@ -22,6 +22,9 @@ use std::sync::Mutex;
 use store::{HistoryEntry, Paths, Settings, StorageInfo, Word};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+#[cfg(any(target_os = "linux", windows))]
+static BUNDLED_MODELS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// Command-line flags (screenshots and demos).
 /// `--test-feed=<file>` feeds what the command key hears (end-to-end tests).
 /// `--demo` plays the scripted tour; `--demo-state=<name>` holds one overlay state;
@@ -272,7 +275,7 @@ fn history_clear(ctx: State<Ctx>) -> Result<(), String> {
 #[tauri::command]
 fn models_list(ctx: State<Ctx>) -> Result<Vec<talktype_models::Pack>, String> {
     let catalogue = talktype_models::embedded().map_err(|error| error.to_string())?;
-    Ok(catalogue.packs(&ctx.paths.models, dev_models()))
+    Ok(catalogue.packs(&ctx.paths.models, model_fallback()))
 }
 
 #[tauri::command]
@@ -286,12 +289,12 @@ async fn models_download(
     // downloads and Wi-Fi-only scheduling.
     tauri::async_runtime::spawn_blocking(move || {
         let catalogue = talktype_models::embedded().map_err(|error| error.to_string())?;
-        let size = catalogue.packs(&paths.models, dev_models()).into_iter()
+        let size = catalogue.packs(&paths.models, model_fallback()).into_iter()
             .find(|entry| entry.id == pack).map_or(0, |entry| entry.download_bytes);
         if store::storage_info(&paths).free_bytes.is_some_and(|free| free < size.saturating_mul(2)) {
             return Err("Free up at least twice the pack size before downloading.".to_owned());
         }
-        catalogue.download_pack(&paths.models, dev_models(), &pack, |update| {
+        catalogue.download_pack(&paths.models, model_fallback(), &pack, |update| {
             let _ = progress.send(DownloadProgress::from(update));
         }).map_err(|error| error.to_string())?;
         #[cfg(any(target_os = "linux", windows))]
@@ -442,20 +445,16 @@ fn data_paths(app: &tauri::App) -> Paths {
     Paths { data, models }
 }
 
-static BUNDLED_MODELS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-
-fn dev_models() -> Option<&'static std::path::Path> {
-    if std::env::var_os("TALKTYPE_MODELS_DIR").is_some() {
-        return None;
-    }
-    if let Some(Some(bundled)) = BUNDLED_MODELS.get() {
-        return Some(bundled.as_path());
-    }
+fn model_fallback() -> Option<&'static std::path::Path> {
     #[cfg(any(target_os = "linux", windows))]
-    {
-        Some(std::path::Path::new(talktype_desktop::MODELS))
+    if std::env::var_os("TALKTYPE_MODELS_DIR").is_none() {
+        if let Some(dir) = BUNDLED_MODELS.get() {
+            return Some(dir);
+        }
+        if tauri::utils::platform::bundle_type().is_none() {
+            return Some(std::path::Path::new(talktype_desktop::MODELS));
+        }
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
     None
 }
 
@@ -495,13 +494,13 @@ pub fn run() {
             quit_app,
         ])
         .setup(move |app| {
-            let bundled = app
-                .path()
-                .resource_dir()
-                .ok()
-                .map(|dir| dir.join("models"))
-                .filter(|dir| dir.is_dir());
-            let _ = BUNDLED_MODELS.set(bundled);
+            #[cfg(any(target_os = "linux", windows))]
+            if let Ok(dir) = app.path().resource_dir() {
+                let models = dir.join("bundled-models");
+                if models.is_dir() {
+                    let _ = BUNDLED_MODELS.set(models);
+                }
+            }
             let paths = data_paths(app);
             let settings = store::settings_get(&paths);
             let hide_main = args.hide_main;
