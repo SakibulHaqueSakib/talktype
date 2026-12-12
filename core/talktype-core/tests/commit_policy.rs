@@ -197,8 +197,8 @@ fn short_final_hypothesis_commits_after_clearance() {
 fn punctuation_hook_sees_lookahead_and_prior_commit() {
     fn format(prior: &str, stable: &str, tail: &str) -> String {
         match (prior, stable, tail) {
-            ("", "hello", "next sentence") => "Hello.".into(),
-            ("Hello.", "next sentence", "") => "Next sentence.".into(),
+            ("", "hello", "next sentence right now") => "Hello.".into(),
+            ("Hello.", "next sentence right now", "") => "Next sentence right now.".into(),
             _ => stable.into(),
         }
     }
@@ -213,18 +213,18 @@ fn punctuation_hook_sees_lookahead_and_prior_commit() {
         run(
             &mut policy,
             [
-                plain("hello next sentence", 10),
-                plain("hello next sentence", 20),
+                plain("hello next sentence right now", 10),
+                plain("hello next sentence right now", 20),
                 Event::Endpoint(0),
             ]
         ),
         [
-            tent("hello next sentence"),
-            commit("Hello.", " next sentence"),
-            commit(" Next sentence.", ""),
+            tent("hello next sentence right now"),
+            commit("Hello.", " next sentence right now"),
+            commit(" Next sentence right now.", ""),
         ]
     );
-    assert_eq!(policy.ledger(), "Hello. Next sentence.");
+    assert_eq!(policy.ledger(), "Hello. Next sentence right now.");
 }
 
 #[test]

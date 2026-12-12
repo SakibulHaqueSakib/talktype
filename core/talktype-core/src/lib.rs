@@ -560,6 +560,12 @@ impl CommitPolicy {
         self.generation += 1;
     }
 
+    /// How far the wake detector has reported (ms of the session's audio clock). A session that
+    /// resumes this policy starts its clock here, so that times never run backwards.
+    pub fn wake_watermark(&self) -> AudioTime {
+        self.wake_processed
+    }
+
     fn cut_at(&mut self, at: AudioTime) {
         self.close_capture();
         for (index, segment) in self.segments.iter_mut().enumerate() {
@@ -1021,9 +1027,10 @@ impl CommitPolicy {
                 0
             }
         } else {
+            let lookahead = if self.config.format.is_some() { 4 } else { 2 };
             cleared
                 .min(segment.agreed)
-                .min(segment.words.len().saturating_sub(2))
+                .min(segment.words.len().saturating_sub(lookahead))
         }
     }
 

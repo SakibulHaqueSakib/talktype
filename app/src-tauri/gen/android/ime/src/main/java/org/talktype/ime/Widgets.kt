@@ -1,18 +1,35 @@
 package org.talktype.ime
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
+import android.os.Build
+import android.provider.Settings
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.UnderlineSpan
 import android.view.Gravity
 import android.view.View
 import android.widget.TextView
 
 fun Context.dp(v: Float): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
 fun Context.dpf(v: Float): Float = v * resources.displayMetrics.density
+
+/** True when the user turned animations off (Accessibility → Remove animations / animator scale = 0). */
+fun Context.isReducedMotion(): Boolean {
+    if (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled()) return true
+    val scale = runCatching {
+        Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+    }.getOrDefault(1f)
+    return scale == 0f
+}
 
 /** Colour + border width for the current theme (tokens.json). High-contrast themes use heavier borders. */
 class Look(val name: String, val p: Palette) {
@@ -57,7 +74,7 @@ fun keyView(ctx: Context, look: Look, label: String, desc: String? = null, sp: F
     }
 
 /** Nine segmented VU bars (plan-ui §3.3, §4.1). Redrawn at the capture cadence; no animation in between. */
-class VuMeter(ctx: Context, private val on: Int, private val off: Int) : View(ctx) {
+class VuMeter(ctx: Context, var on: Int, var off: Int) : View(ctx) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val r = RectF()
     var level = 0f // 0..1
@@ -68,9 +85,10 @@ class VuMeter(ctx: Context, private val on: Int, private val off: Int) : View(ct
         val n = 9
         val gap = context.dpf(2f)
         val bw = (width - gap * (n - 1)) / n
+        val litCount = if (lit) FloatingGeometry.activeVuSegments(level, context.isReducedMotion(), n) else 0
         for (i in 0 until n) {
             val h = height * (0.35f + 0.65f * (i + 1) / n)
-            val active = lit && level * n > i
+            val active = i < litCount
             paint.color = if (active) on else off
             r.set(i * (bw + gap), height - h, i * (bw + gap) + bw, height.toFloat())
             c.drawRoundRect(r, context.dpf(1f), context.dpf(1f), paint)
@@ -79,7 +97,7 @@ class VuMeter(ctx: Context, private val on: Int, private val off: Int) : View(ct
 }
 
 /** Microphone glyph in Phosphor's geometry (rounded capsule, cradle arc, stem). */
-class MicGlyph(ctx: Context, var color: Int, private val filled: Boolean) : View(ctx) {
+class MicGlyph(ctx: Context, var color: Int, var filled: Boolean) : View(ctx) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val r = RectF()
 
@@ -117,4 +135,69 @@ class GearGlyph(ctx: Context, var color: Int) : View(ctx) {
             c.drawLine(cx + dx * r * 0.62f, cy + dy * r * 0.62f, cx + dx * r * 0.92f, cy + dy * r * 0.92f, paint)
         }
     }
+}
+
+/** Push-pin glyph (Phosphor "push-pin-simple" geometry); draws a diagonal slash when [unpin] is true. */
+class PinGlyph(ctx: Context, var color: Int, private val unpin: Boolean = false) : View(ctx) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = Path()
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat(); val h = height.toFloat()
+        paint.color = color
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = context.dpf(1.8f)
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+        // Pin head bar, tapered body, shoulder bar, needle point.
+        c.drawLine(w * 0.28f, h * 0.14f, w * 0.72f, h * 0.14f, paint)
+        path.reset()
+        path.moveTo(w * 0.34f, h * 0.14f)
+        path.lineTo(w * 0.24f, h * 0.56f)
+        path.lineTo(w * 0.76f, h * 0.56f)
+        path.lineTo(w * 0.66f, h * 0.14f)
+        c.drawPath(path, paint)
+        c.drawLine(w * 0.18f, h * 0.56f, w * 0.82f, h * 0.56f, paint)
+        c.drawLine(w * 0.50f, h * 0.56f, w * 0.50f, h * 0.90f, paint)
+        if (unpin) {
+            c.drawLine(w * 0.16f, h * 0.84f, w * 0.84f, h * 0.16f, paint)
+        }
+    }
+}
+
+/** Format preview text (tail cut at a word boundary, tentative text underlined) shared by docked & floating views. */
+fun formatPreviewText(
+    look: Look,
+    committed: String,
+    tentative: String,
+    micState: MicState,
+    langChip: String,
+    maxChars: Int = 100,
+): SpannableStringBuilder {
+    val p = look.p
+    val sb = SpannableStringBuilder()
+    if (committed.isEmpty() && tentative.isEmpty()) {
+        val hint = when (micState) {
+            MicState.NEEDS_PERMISSION -> "Microphone permission needed"
+            MicState.LISTENING -> "Listening…"
+            MicState.COMMAND -> "Command…"
+            MicState.LOADING -> "Loading…"
+            else -> "Tap to Speak · $langChip"
+        }
+        sb.append(hint)
+        sb.setSpan(ForegroundColorSpan(p.textSecondary), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    } else {
+        fun tail(x: String) = if (x.length <= maxChars) x else "…" + x.takeLast(maxChars).substringAfter(' ', x.takeLast(maxChars))
+        val c = tail(committed)
+        val t = tail(tentative)
+        sb.append(c)
+        sb.setSpan(ForegroundColorSpan(p.textPrimary), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (t.isNotEmpty()) {
+            val s = sb.length
+            sb.append(t)
+            sb.setSpan(ForegroundColorSpan(p.textTentative), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(UnderlineSpan(), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+    return sb
 }

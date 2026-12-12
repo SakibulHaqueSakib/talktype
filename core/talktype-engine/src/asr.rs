@@ -17,6 +17,7 @@ use crate::lang::Lang;
 use crate::punct::is_han;
 
 /// Pause length that ends an utterance.
+pub const THREADS: i32 = 2;
 pub const PAUSE_S: f32 = 0.6;
 /// Zipformer timestamps mark the start of a token's 40 ms frame.
 const TOKEN_FRAME_S: f32 = 0.04;
@@ -57,7 +58,7 @@ impl Recognizer {
         };
         if lang == Lang::Es {
             let mut config = OfflineRecognizerConfig::default();
-            config.model_config.num_threads = 2;
+            config.model_config.num_threads = THREADS;
             config.model_config.tokens = file("tokens.txt")?;
             config.model_config.canary.encoder = file("encoder.int8.onnx")?;
             config.model_config.canary.decoder = file("decoder.int8.onnx")?;
@@ -76,7 +77,7 @@ impl Recognizer {
             rule3_min_utterance_length: 20.0,
             ..Default::default()
         };
-        config.model_config.num_threads = 2;
+        config.model_config.num_threads = THREADS;
         config.model_config.tokens = file("tokens.txt")?;
         let transducer = match lang {
             Lang::En => Some([
@@ -161,7 +162,7 @@ impl Utterance {
         match (self, recognizer) {
             (Self::Streaming(stream), Recognizer::Streaming(recognizer)) => {
                 while recognizer.is_ready(stream) {
-                    recognizer.decode(stream);
+                    crate::perf::measure(crate::perf::Stage::Decode, || recognizer.decode(stream));
                     if let Some(result) = recognizer.get_result(stream) {
                         return Some(suffix(
                             &result,
@@ -198,7 +199,9 @@ impl Utterance {
                         *next = audio.len() + CADENCE;
                         let stream = recognizer.create_stream();
                         stream.accept_waveform(SAMPLE_RATE as i32, audio);
-                        recognizer.decode(&stream);
+                        crate::perf::measure(crate::perf::Stage::Decode, || {
+                            recognizer.decode(&stream)
+                        });
                         let text = stream.get_result()?.text;
                         if lull {
                             *settled = Some(text.clone());

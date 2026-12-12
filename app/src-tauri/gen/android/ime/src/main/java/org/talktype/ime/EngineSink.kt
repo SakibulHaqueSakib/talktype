@@ -30,16 +30,20 @@ class EngineSink(
 
     override fun apply(op: Op): OpAck {
         val textOp = toTextOp(op)
-        val ack = onMain {
+        val (ack, composing) = onMain {
             if (op.editor != editor || editor == 0L) {
-                Ack.Fail(op.seq, "", "stale-editor")
+                Ack.Fail(op.seq, "", "stale-editor") to false
             } else {
-                applier.apply(textOp).also { runCatching { onApplied(textOp, it) } }
+                val ack = applier.apply(textOp)
+                runCatching { onApplied(textOp, ack) }
+                val composing = applier.owned.isNotEmpty() &&
+                    (textOp is TextOp.Tentative || textOp is TextOp.Commit)
+                ack to composing
             }
         }
-            ?: Ack.Fail(op.seq, "", "main-thread-timeout")
+            ?: (Ack.Fail(op.seq, "", "main-thread-timeout") to false)
         return when (ack) {
-            is Ack.Ok -> OpAck.Ok(ack.seq, ack.delivered)
+            is Ack.Ok -> OpAck.Ok(ack.seq, ack.delivered, composing)
             is Ack.Fail -> OpAck.Fail(ack.seq, ack.deliveredPrefix, ack.reason)
         }
     }

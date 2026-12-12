@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""G11, text only: strip punctuation and casing from FLEURS references (full test
-split, CC BY 4.0), punctuate them with `talktype-dictate --punctuate` (each word
-decided once, with 2 words of lookahead; a Chinese character is a word) and
-score the marks and capitals against the reference.
+"""G11 benchmark: text-only (FLEURS full test split, CC BY 4.0) or ASR-output
+(--asr: 50 FLEURS clips per language through `talktype-dictate --transcribe`,
+aligned to references). Each word is decided once, with 4 words of lookahead;
+a Chinese character is a word.
 
-Run after a release build: python3 tools/bench/punct_g11.py [--whole] [--punct en] [LOCALE...]
+Run after a release build:
+  python3 tools/bench/punct_g11.py [--whole] [--punct en] [LOCALE...]
+  python3 tools/bench/punct_g11.py --asr [LOCALE...]
 --whole punctuates each sentence in one go: the model's ceiling, not what ships.
 """
 import argparse
@@ -17,8 +19,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "core/target/release/talktype-dictate"
 CACHE = ROOT / "models/cache/fleurs-text"
+FLEURS_AUDIO = ROOT / "models/cache/fleurs"
 SOURCE = "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd"
 LANGUAGES = ("en_us", "es_419", "bn_in", "cmn_hans_cn", "yue_hant_hk")
+ASR_FLAGS = {
+    "en_us": ["--lang", "en"],
+    "es_419": ["--lang", "es"],
+    "bn_in": ["--lang", "bn"],
+    "cmn_hans_cn": ["--lang", "zh", "--script", "hans"],
+    "yue_hant_hk": ["--lang", "yue"],
+}
 CASED = ("en_us", "es_419")
 SENTENCE_END = set(".?!।॥。？！．")
 COMMA = set(",、，")
@@ -98,12 +108,89 @@ def run(locale, extra):
     print("  " + done.stderr.strip().replace("\n", "\n  "), flush=True)
 
 
+def align(ref, hyp):
+    """Minimum word-edit alignment as (ref token or None, hyp token or None)."""
+    n, m = len(ref), len(hyp)
+    cost = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n + 1):
+        cost[i][0] = i
+    for j in range(m + 1):
+        cost[0][j] = j
+    for i in range(1, n + 1):
+        ri = ref[i - 1][0]
+        row, prev = cost[i], cost[i - 1]
+        for j in range(1, m + 1):
+            sub = prev[j - 1] + (ri != hyp[j - 1][0])
+            ins = row[j - 1] + 1
+            dele = prev[j] + 1
+            row[j] = sub if sub <= ins and sub <= dele else (dele if dele <= ins else ins)
+    pairs, i, j = [], n, m
+    while i or j:
+        if i and j and cost[i][j] == cost[i - 1][j - 1] + (ref[i - 1][0] != hyp[j - 1][0]):
+            i, j = i - 1, j - 1
+            pairs.append((ref[i], hyp[j]))
+        elif i and cost[i][j] == cost[i - 1][j] + 1:
+            i -= 1
+            pairs.append((ref[i], None))
+        else:
+            j -= 1
+            pairs.append((None, hyp[j]))
+    return pairs[::-1], cost[n][m]
+
+
+def run_asr(locale, punct):
+    fdir = FLEURS_AUDIO / locale
+    refs = dict(
+        line.split("\t", 1)
+        for line in (fdir / "references.tsv").read_text(encoding="utf-8").splitlines()
+    )
+    flags = list(ASR_FLAGS[locale])
+    if punct == "en" and locale == "en_us":
+        flags += ["--punct", "en"]
+    done = subprocess.run(
+        [BIN, *flags, "--transcribe", *(str(fdir / name) for name in refs)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    hyps = dict(line.split("\t", 1) for line in done.stdout.splitlines())
+    counts = {name: [0, 0, 0] for name in BARS}
+    edits = words = 0
+    for name, reference in refs.items():
+        ref, hyp = tokens(reference), tokens(hyps.get(name, ""))
+        pairs, dist = align(ref, hyp)
+        edits += dist
+        words += len(ref)
+        for r, h in pairs:
+            for field, label in enumerate(BARS, 1):
+                if label == "casing" and not (r and h and r[0] == h[0]):
+                    continue
+                want, got = bool(r and r[field]), bool(h and h[field])
+                if want or got:
+                    counts[label][0 if want and got else 1 if got else 2] += 1
+    unit = "CER" if locale in ("cmn_hans_cn", "yue_hant_hk") else "WER"
+    print(f"{locale} (ASR): {len(refs)} clips, {words} ref units, {unit} {edits / max(words, 1):.2%}")
+    for name, (tp, fp, fn) in counts.items():
+        if name == "casing" and locale not in CASED:
+            continue
+        f1 = 2 * tp / max(2 * tp + fp + fn, 1)
+        print(f"  {name:12} F1 {f1:.3f}  precision {tp / max(tp + fp, 1):.3f}  recall {tp / max(tp + fn, 1):.3f}  "
+              f"(tp {tp}, fp {fp}, fn {fn})  bar {BARS[name]:.2f} {'PASS' if f1 >= BARS[name] else 'FAIL'}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--punct", choices=("47", "en"), default="47")
     parser.add_argument("--whole", action="store_true")
+    parser.add_argument("--asr", action="store_true", help="score talktype-dictate --transcribe output on FLEURS clips")
     parser.add_argument("languages", nargs="*", metavar="LOCALE", help=", ".join(LANGUAGES))
     args = parser.parse_args()
-    extra = ["--punct", args.punct, "--punctuate", *(["--whole"] if args.whole else [])]
-    for locale in args.languages or (LANGUAGES if args.punct == "47" else ("en_us",)):
-        run(locale, extra)
+    locales = args.languages or (LANGUAGES if args.punct == "47" else ("en_us",))
+    if args.asr:
+        for locale in locales:
+            run_asr(locale, args.punct)
+    else:
+        extra = ["--punct", args.punct, "--punctuate", *(["--whole"] if args.whole else [])]
+        for locale in locales:
+            run(locale, extra)

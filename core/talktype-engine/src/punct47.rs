@@ -10,7 +10,10 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 
-use crate::{Result, punct::spaced};
+use crate::{
+    Result,
+    punct::{is_han, spaced},
+};
 
 const BOS: i64 = 1;
 const EOS: i64 = 2;
@@ -24,6 +27,78 @@ const SPACE: char = '▁';
 const POST: [&str; 16] = [
     "", ".", ",", "?", "？", "，", "。", "、", "・", "।", "؟", "،", ";", "።", "፣", "፧",
 ];
+/// Sentence-end indices in `POST`: `.`, `?`, `？`, `。`, `।`, `؟`, `።`, `፧`.
+const END_IDS: [usize; 8] = [1, 3, 4, 6, 9, 10, 13, 15];
+/// Comma indices in `POST`: `,`, `，`, `、`, `،`, `፣`.
+const COMMA_IDS: [usize; 5] = [2, 5, 7, 11, 14];
+
+/// Per-script logit biases and capitalisation threshold applied when the model
+/// exports `post_logits` and `cap_probs`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Thresholds {
+    comma_bias: f32,
+    end_bias: f32,
+    cap_threshold: f32,
+}
+
+impl Thresholds {
+    fn for_words(words: &[String]) -> Self {
+        let mut has_han = false;
+        let mut has_bn = false;
+        for word in words {
+            for c in word.chars() {
+                if is_han(c) {
+                    has_han = true;
+                    break;
+                }
+                if ('\u{0980}'..='\u{09ff}').contains(&c) {
+                    has_bn = true;
+                }
+            }
+            if has_han {
+                break;
+            }
+        }
+        if has_han {
+            Self {
+                comma_bias: 0.0,
+                end_bias: 0.0,
+                cap_threshold: 0.5,
+            }
+        } else if has_bn {
+            Self {
+                comma_bias: 0.2,
+                end_bias: -1.0,
+                cap_threshold: 0.5,
+            }
+        } else {
+            Self {
+                comma_bias: 0.8,
+                end_bias: 0.0,
+                cap_threshold: 0.42,
+            }
+        }
+    }
+
+    fn pick_post(self, logits: &[f32]) -> usize {
+        let mut best_id = 0;
+        let mut best_val = f32::NEG_INFINITY;
+        for (id, &raw) in logits.iter().enumerate() {
+            let val = if COMMA_IDS.contains(&id) {
+                raw + self.comma_bias
+            } else if END_IDS.contains(&id) {
+                raw + self.end_bias
+            } else {
+                raw
+            };
+            if val > best_val {
+                best_val = val;
+                best_id = id;
+            }
+        }
+        best_id
+    }
+}
 
 unsafe extern "C" {
     /// From the libonnxruntime.a that sherpa-onnx-sys links.
@@ -38,6 +113,8 @@ pub struct Punct47 {
     session: Mutex<Session>,
     vocab: Vocab,
 }
+
+pub const THREADS: usize = 1;
 
 impl Punct47 {
     pub fn load(dir: &Path) -> Result<Self> {
@@ -67,7 +144,7 @@ impl Punct47 {
         }
         let environment = ENVIRONMENT.get().ok_or("no ONNX Runtime environment")?;
         let session = Session::builder(environment)?
-            .with_intra_threads(1)
+            .with_intra_threads(THREADS)
             .map_err(|e| e.to_string())?
             .commit_from_file(&model)?;
         Ok(Self {
@@ -92,6 +169,7 @@ impl Punct47 {
             }
         }
         let tokens = self.vocab.encode(&chars);
+        let thresholds = Thresholds::for_words(words);
         let mut out = vec![String::new(); words.len()];
         let mut session = self.session.lock().map_err(|e| e.to_string())?;
         // Only a long commit at a pause overflows one window.
@@ -102,8 +180,24 @@ impl Punct47 {
             let input = Tensor::from_array(([1, ids.len()], ids))?;
             let outputs = session.run(ort::inputs!["input_ids" => input])?;
             let (_, pre) = outputs["pre_preds"].try_extract_tensor::<i64>()?;
-            let (_, post) = outputs["post_preds"].try_extract_tensor::<i64>()?;
-            let (_, caps) = outputs["cap_preds"].try_extract_tensor::<bool>()?;
+            let post_logits = outputs
+                .get("post_logits")
+                .map(|v| v.try_extract_tensor::<f32>())
+                .transpose()?;
+            let post_preds = if post_logits.is_none() {
+                Some(outputs["post_preds"].try_extract_tensor::<i64>()?)
+            } else {
+                None
+            };
+            let cap_probs = outputs
+                .get("cap_probs")
+                .map(|v| v.try_extract_tensor::<f32>())
+                .transpose()?;
+            let cap_preds = if cap_probs.is_none() {
+                Some(outputs["cap_preds"].try_extract_tensor::<bool>()?)
+            } else {
+                None
+            };
             // Position 0 is BOS.
             for (t, token) in window.iter().enumerate().map(|(i, token)| (i + 1, token)) {
                 let mut first = true;
@@ -116,13 +210,27 @@ impl Punct47 {
                     if std::mem::take(&mut first) && pre[t] == 1 {
                         word.push('¿');
                     }
-                    if k < MAX_PIECE && caps[t * MAX_PIECE + k] {
+                    let upper = if k < MAX_PIECE {
+                        if let Some((_, probs)) = &cap_probs {
+                            probs[t * MAX_PIECE + k] > thresholds.cap_threshold
+                        } else {
+                            cap_preds.as_ref().unwrap().1[t * MAX_PIECE + k]
+                        }
+                    } else {
+                        false
+                    };
+                    if upper {
                         word.extend(c.to_uppercase());
                     } else {
                         word.push(c);
                     }
                     if at + 1 == token.end {
-                        let label = POST.get(post[t] as usize).copied().unwrap_or("");
+                        let post_id = if let Some((_, logits)) = &post_logits {
+                            thresholds.pick_post(&logits[t * POST.len()..(t + 1) * POST.len()])
+                        } else {
+                            post_preds.as_ref().unwrap().1[t] as usize
+                        };
+                        let label = POST.get(post_id).copied().unwrap_or("");
                         // Inside a word only an acronym's periods belong
                         // ("U.S."); the model also marks "40,000" as "40.,000".
                         let inside = owner.get(at + 1) == Some(&owner[at]);
@@ -229,5 +337,21 @@ mod tests {
         };
         assert_eq!(encode("▁hello"), [(4, 0, 5), (5, 5, 6)]);
         assert_eq!(encode("▁xyo"), [(3, 0, 1), (UNK, 1, 3), (5, 3, 4)]);
+    }
+
+    #[test]
+    fn picks_thresholds_by_script_and_biases_logits() {
+        let en = Thresholds::for_words(&["hello".into(), "world".into()]);
+        let bn = Thresholds::for_words(&["বাদাম".into(), "এবং".into()]);
+        let zh = Thresholds::for_words(&["你".into(), "好".into()]);
+        assert!(en.comma_bias > 0.0 && en.cap_threshold < 0.5);
+        assert!(bn.end_bias < 0.0 && bn.comma_bias > 0.0);
+        assert_eq!((zh.comma_bias, zh.end_bias), (0.0, 0.0));
+
+        let mut logits = [0.0_f32; 16];
+        logits[0] = 1.0; // <NULL>
+        logits[2] = 0.5; // ',' -> 0.5 + 0.8 = 1.3 > 1.0 for Latin
+        assert_eq!(en.pick_post(&logits), 2);
+        assert_eq!(zh.pick_post(&logits), 0);
     }
 }

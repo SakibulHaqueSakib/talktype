@@ -12,6 +12,7 @@ use crate::SAMPLE_RATE;
 /// two keep gated English FLEURS WER at 10.8% against 10.6% ungated (12.0%
 /// with 0.5 and no gain).
 const THRESHOLD: f32 = 0.3;
+pub const THREADS: i32 = 1;
 const GAIN: f32 = 4.0;
 const SPEECH_S: f32 = 0.15;
 /// How late the detector is to call speech over. A streaming recognizer's gate
@@ -63,7 +64,7 @@ fn detector(model: &Path, silence_s: f32) -> Result<VoiceActivityDetector> {
             max_speech_duration: 20.0,
         },
         sample_rate: SAMPLE_RATE as i32,
-        num_threads: 1,
+        num_threads: THREADS,
         ..Default::default()
     };
     VoiceActivityDetector::create(&config, 30.0).ok_or_else(|| "could not create the VAD".into())

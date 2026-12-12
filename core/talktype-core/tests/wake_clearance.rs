@@ -149,3 +149,17 @@ fn a_late_fire_is_what_clearance_guards_against() {
     let all: String = commits.iter().map(|(_, text)| text.as_str()).collect();
     assert!(all.contains("hey"), "{all:?}");
 }
+
+#[test]
+fn a_resumed_session_starts_its_clock_where_the_parked_policy_left_it() {
+    let mut policy = CommitPolicy::new(
+        1,
+        Config {
+            wake: Some(WAKE),
+            ..Config::default()
+        },
+    );
+    policy.handle(Event::WakeProcessed(61_000));
+    policy.handle(Event::WakeProcessed(500)); // a clock that restarted at 0 would not move it back
+    assert_eq!(policy.wake_watermark(), 61_000);
+}
