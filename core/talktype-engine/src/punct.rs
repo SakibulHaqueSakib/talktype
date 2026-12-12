@@ -9,9 +9,10 @@ use sherpa_onnx::{OnlinePunctuation, OnlinePunctuationConfig};
 
 use crate::{Result, punct47::Punct47};
 
-/// Words after the chunk that the model may see (plan §2.4). A Chinese
-/// character counts as a word, as the recognizers emit them.
-pub const LOOKAHEAD: usize = 2;
+/// Words after the chunk that the model may see (plan §2.4, raised to 4 for
+/// G11 comma accuracy). A Chinese character counts as a word, as the
+/// recognizers emit them.
+pub const LOOKAHEAD: usize = 4;
 /// Committed words the model sees before the chunk.
 const CONTEXT: usize = 30;
 const SENTENCE_END: [char; 10] = ['.', '?', '!', '।', '。', '？', '！', '؟', '።', '፧'];
@@ -239,11 +240,14 @@ mod tests {
             ["你", "好", "世", "界", "ok", "3.5", "qué"]
         );
         let echo = |words: &[String]| {
-            // The lookahead is two characters, not the whole tail.
-            assert_eq!(join(words), "他来了我们走吧");
+            // The lookahead is four characters, not the whole tail.
+            assert_eq!(join(words), "他来了我们走吧好吗");
             Some(words.to_vec())
         };
-        assert_eq!(format_with(echo, "他来了。", "我们", "走吧好吗"), "我们");
+        assert_eq!(
+            format_with(echo, "他来了。", "我们", "走吧好吗现在"),
+            "我们"
+        );
         let echo = |words: &[String]| Some(words.to_vec());
         assert_eq!(format_with(echo, "我说 ok", " go", ""), " go");
     }

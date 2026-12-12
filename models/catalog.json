@@ -39,19 +39,19 @@
     },
     {
       "id": "punct47",
-      "version": "1b9d51fc7989ebc61e844d407d9dadd08ff4ba28",
+      "version": "1b9d51fc7989ebc61e844d407d9dadd08ff4ba28-ft3",
       "name": "Multilingual punctuation",
       "pack": "core",
       "licence": "Apache-2.0",
-      "attribution": "1-800-BAD-CODE",
+      "attribution": "1-800-BAD-CODE, Wikimedia Wikipedia contributors, Mozilla Common Voice contributors",
       "ledger": "punct47",
       "available": true,
       "required": true,
       "files": [
         {
           "name": "model.int8.onnx",
-          "sha256": "d926302fffd0d52b52a12f37c0098b331d7d57f3fd19e014cd54231ebd30e543",
-          "size": 58702685,
+          "sha256": "6acbafad9611f5f2e406a68118382cdbfbdb665bb2560f4b677423a4f28fc789",
+          "size": 58552428,
           "hosted": false,
           "url": "https://github.com/SakibulHaqueSakib/talktype/releases/download/models-v1/model.int8.onnx"
         },
