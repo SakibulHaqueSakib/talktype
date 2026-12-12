@@ -42,6 +42,7 @@ pub const CHANGED: &str = "Can't erase here: the text changed";
 pub const UNSUPPORTED: &str = talktype_engine::UNSUPPORTED;
 /// An edit was sent and what happened to it is not known.
 pub const UNCERTAIN: &str = "Can't tell whether it was erased: check the text";
+pub const REINSERT_UNCERTAIN: &str = "Can't tell whether it was restored: check the text";
 
 /// Per-call timeout to an application that may be busy or gone.
 const CALL: Duration = Duration::from_millis(1500);
@@ -63,6 +64,7 @@ pub struct UiaShared {
     // session ever runs for days.
     elements: Vec<Vec<i32>>,
     focused: Option<usize>,
+    focus_epoch: u64,
     /// Moves on every focus change and every external text/selection event.
     generation: u64,
     /// True while TalkType is actively typing, selecting, deleting, or undoing.
@@ -88,10 +90,19 @@ impl UiaShared {
         self.focused.map_or(0, |at| at as u32 + 1)
     }
 
+    pub fn focus_at_key(&self) -> (u32, u64) {
+        (self.focus_token(), self.focus_epoch)
+    }
+
+    fn focus_changed(&mut self) {
+        self.focus_epoch += 1;
+        self.bump();
+    }
+
     fn on_focus(&mut self, runtime_id: Vec<i32>) {
         let token = self.token_for(runtime_id);
         self.focused = Some(token as usize - 1);
-        self.generation += 1;
+        self.focus_changed();
     }
 
     fn on_focus_refresh(&mut self, runtime_id: Option<Vec<i32>>) -> u32 {
@@ -103,13 +114,13 @@ impl UiaShared {
                 let token = self.token_for(rid);
                 self.focused = Some(token as usize - 1);
                 if !already {
-                    self.generation += 1;
+                    self.focus_changed();
                 }
                 token
             }
             None => {
                 if self.focused.take().is_some() {
-                    self.generation += 1;
+                    self.focus_changed();
                 }
                 0
             }
@@ -162,8 +173,8 @@ impl IUIAutomationFocusChangedEventHandler_Impl for FocusHandler_Impl {
         if let Some(rid) = runtime_id {
             shared.on_focus(rid);
         } else {
-            shared.on_focus_refresh(None);
-            shared.bump();
+            shared.focused = None;
+            shared.focus_changed();
         }
         Ok(())
     }
@@ -647,12 +658,6 @@ impl Uia {
         })
     }
 
-    pub fn abort_reinsert(&mut self) {
-        let mut state = self.shared.lock().unwrap();
-        state.set_in_op(false);
-        state.bump();
-    }
-
     pub fn reinsert_is_current(&self, token: u32, pending: &PendingReinsert) -> bool {
         let state = self.shared.lock().unwrap();
         state.generation == pending.owned.generation && state.focus_token() == token
@@ -680,10 +685,10 @@ impl Uia {
             ok
         };
         let Ok(seen) = waited else {
-            return Err(UNCERTAIN.into());
+            return Err(REINSERT_UNCERTAIN.into());
         };
         if !still_ok {
-            return Err(UNCERTAIN.into());
+            return Err(REINSERT_UNCERTAIN.into());
         }
         self.owned = Some(Owned {
             before_hash: seen.before_hash,
@@ -982,7 +987,7 @@ fn focused_text_pattern(
     if rid.as_slice() != expected_rid {
         return Err(CHANGED.to_owned());
     }
-    if unsafe { elem.CurrentIsPassword() }.is_ok_and(|b| b.as_bool()) {
+    if unsafe { elem.CurrentIsPassword() }.map_or(true, |b| b.as_bool()) {
         return Err(UNSUPPORTED.to_owned());
     }
     let pattern: IUIAutomationTextPattern = unsafe { elem.GetCurrentPatternAs(UIA_TextPatternId) }
@@ -1143,6 +1148,7 @@ fn select_and_verify(
     {
         return Err(CHANGED.to_owned());
     }
+    focused_text_pattern(automation, expected_rid, true)?;
     Ok(())
 }
 

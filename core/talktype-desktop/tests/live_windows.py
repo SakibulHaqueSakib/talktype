@@ -246,7 +246,7 @@ def focus_window_and_edit(win: auto.Control, edit: auto.Control) -> None:
 
 
 def find_notepad_window(pid: int) -> tuple[auto.Control, auto.Control]:
-    win = auto.WindowControl(searchDepth=1, ProcessId=pid)
+    win = auto.WindowControl(searchDepth=1, Compare=lambda control, depth: control.ProcessId == pid)
     if not win.Exists(10, 0.2):
         win = auto.WindowControl(searchDepth=1, ClassName="Notepad")
         if not win.Exists(5, 0.2):
@@ -261,7 +261,7 @@ def find_notepad_window(pid: int) -> tuple[auto.Control, auto.Control]:
 
 
 def find_wordpad_window(pid: int) -> tuple[auto.Control, auto.Control]:
-    win = auto.WindowControl(searchDepth=1, ProcessId=pid)
+    win = auto.WindowControl(searchDepth=1, Compare=lambda control, depth: control.ProcessId == pid)
     if not win.Exists(10, 0.2):
         win = auto.WindowControl(searchDepth=1, ClassName="WordPadClass")
         if not win.Exists(5, 0.2):
@@ -609,6 +609,8 @@ def main() -> int:
 
         # 5. Password field refusal.
         run_password_test(log_path)
+    except Exception as exc:
+        check("Desktop test completed", False, str(exc))
     finally:
         stop_proc(dictate)
         stop_proc(wordpad)

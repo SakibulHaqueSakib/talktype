@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 use talktype_core::{Key, TextOpKind};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel, TokenUIAccess,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION_TYPE,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevationType, TokenElevationTypeFull,
+    TokenIntegrityLevel, TokenUIAccess,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
@@ -35,10 +36,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KBDLLHOOKSTRUCT,
-    MSG, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    CallNextHookEx, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetWindowThreadProcessId, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 use crate::uia::{self, Uia, UiaShared};
@@ -120,6 +122,7 @@ struct HookContext {
     tx: Sender<KeyEvent>,
     uia: Option<Arc<Mutex<UiaShared>>>,
     command: CommandKey,
+    command_focus: Option<(u64, u32)>,
 }
 
 impl HookContext {
@@ -137,8 +140,7 @@ fn hook_ctx() -> &'static Mutex<Option<HookContext>> {
 }
 
 /// SAFETY: Win32 `WH_KEYBOARD_LL` callback invoked on our dedicated hook thread.
-/// Never calls cross-process COM; reads `GetForegroundWindow()` and the
-/// in-memory `UiaShared` token only.
+/// Reads Win32 focus and the in-memory UIA focus stamp without cross-process COM.
 unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     if n_code >= 0 && l_param.0 != 0 {
         let kb = unsafe { *(l_param.0 as *const KBDLLHOOKSTRUCT) };
@@ -170,19 +172,30 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
                     {
                         ctx.external_input();
                     }
-                    let editor = if is_rctrl {
-                        let token = ctx
+                    let (editor, focus) = if is_rctrl {
+                        let (token, epoch) = ctx
                             .uia
                             .as_ref()
-                            .and_then(|u| u.lock().ok().map(|s| s.focus_token()))
-                            .unwrap_or(0);
-                        encode_editor(foreground_hwnd_u32(), token)
+                            .map_or((0, 0), |u| u.lock().unwrap().focus_at_key());
+                        (
+                            encode_editor(foreground_hwnd_u32(), token),
+                            (epoch, native_focus()),
+                        )
                     } else {
-                        0
+                        (0, (0, 0))
                     };
                     let event = if is_down {
-                        ctx.command.pressed(is_rctrl, at, editor)
+                        let event = ctx.command.pressed(is_rctrl, at, editor);
+                        if event.is_some() {
+                            ctx.command_focus = Some(focus);
+                        }
+                        event
                     } else if is_rctrl {
+                        let editor = if ctx.command_focus.take() == Some(focus) {
+                            editor
+                        } else {
+                            0
+                        };
                         ctx.command.released(at, editor)
                     } else {
                         None
@@ -262,6 +275,7 @@ impl HookThread {
                     tx: tx.clone(),
                     uia,
                     command: CommandKey::default(),
+                    command_focus: None,
                 });
 
                 let kb_hook =
@@ -269,21 +283,24 @@ impl HookThread {
                 let mouse_hook =
                     unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) }.ok();
 
-                let _ = ready_tx.send(Ok(tid));
-
-                let mut msg = MSG::default();
-                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-                    if msg.message == WM_HOTKEY {
-                        match msg.wParam.0 as i32 {
-                            HOTKEY_TOGGLE_ID => {
-                                let _ = tx.send(KeyEvent::Hotkey(Hotkey::Toggle));
+                if kb_hook.is_some() && mouse_hook.is_some() {
+                    let _ = ready_tx.send(Ok(tid));
+                    let mut msg = MSG::default();
+                    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                        if msg.message == WM_HOTKEY {
+                            match msg.wParam.0 as i32 {
+                                HOTKEY_TOGGLE_ID => {
+                                    let _ = tx.send(KeyEvent::Hotkey(Hotkey::Toggle));
+                                }
+                                HOTKEY_LANG_ID => {
+                                    let _ = tx.send(KeyEvent::Hotkey(Hotkey::NextLanguage));
+                                }
+                                _ => {}
                             }
-                            HOTKEY_LANG_ID => {
-                                let _ = tx.send(KeyEvent::Hotkey(Hotkey::NextLanguage));
-                            }
-                            _ => {}
                         }
                     }
+                } else {
+                    let _ = ready_tx.send(Err("cannot install Windows input hooks".into()));
                 }
 
                 if let Some(h) = mouse_hook {
@@ -349,27 +366,26 @@ impl ProcessPrivilege {
 
 fn is_blocked_by_uipi(self_priv: ProcessPrivilege, target: ProcessPrivilege) -> bool {
     target.integrity_rid > self_priv.integrity_rid
-        || (target.is_elevated && !self_priv.is_elevated)
+        || target.is_elevated
         || (target.ui_access && !self_priv.ui_access)
 }
 
 fn query_token_privilege(token: HANDLE) -> ProcessPrivilege {
-    let mut is_elevated = false;
-    let mut elev = TOKEN_ELEVATION::default();
+    // Windows uses the default token type when UAC is disabled. Compare its
+    // integrity level separately from explicit UAC elevation.
+    let mut elevation = TOKEN_ELEVATION_TYPE::default();
     let mut needed = 0u32;
-    if unsafe {
+    let is_elevated = unsafe {
         GetTokenInformation(
             token,
-            TokenElevation,
-            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
-            size_of::<TOKEN_ELEVATION>() as u32,
+            TokenElevationType,
+            Some((&mut elevation as *mut TOKEN_ELEVATION_TYPE).cast()),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
             &mut needed,
         )
     }
     .is_ok()
-    {
-        is_elevated = elev.TokenIsElevated != 0;
-    }
+        && elevation == TokenElevationTypeFull;
 
     let mut ui_access_val = 0u32;
     let mut needed = 0u32;
@@ -389,7 +405,7 @@ fn query_token_privilege(token: HANDLE) -> ProcessPrivilege {
     let mut len = 0u32;
     let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut len) };
     if len as usize >= size_of::<TOKEN_MANDATORY_LABEL>() {
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
         if unsafe {
             GetTokenInformation(
                 token,
@@ -435,9 +451,6 @@ fn check_target_privilege(
     if pid == 0 {
         return Err("can't type here: no focused window");
     }
-    if pid == std::process::id() {
-        return Ok(());
-    }
     let proc = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(h) => h,
         Err(_) => {
@@ -464,6 +477,18 @@ fn check_target_privilege(
 
 fn foreground_hwnd() -> HWND {
     unsafe { GetForegroundWindow() }
+}
+
+fn native_focus() -> u32 {
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(0, &mut gui) }.is_ok() {
+        hwnd_to_u32(gui.hwndFocus)
+    } else {
+        0
+    }
 }
 
 fn hwnd_to_u32(hwnd: HWND) -> u32 {
@@ -748,15 +773,15 @@ impl talktype_engine::Sink for Windows {
             }
             TextOpKind::Reinsert { text, after } => {
                 let pending = uia.prepare_reinsert(token, text, after)?;
+                if !uia.reinsert_is_current(token, &pending) {
+                    uia.end_op();
+                    return Err(uia::CHANGED.into());
+                }
                 match send_unicode_text(hwnd, text, || uia.reinsert_is_current(token, &pending)) {
                     Ok(()) => uia.confirm_reinsert(pending),
-                    Err((0, _)) => {
-                        uia.abort_reinsert();
-                        Err(uia::CHANGED.into())
-                    }
                     Err(_) => {
                         uia.end_op();
-                        Err(uia::UNCERTAIN.into())
+                        Err(uia::REINSERT_UNCERTAIN.into())
                     }
                 }
             }
@@ -881,7 +906,13 @@ mod tests {
         assert!(is_blocked_by_uipi(medium, high));
         assert!(is_blocked_by_uipi(medium, medium_uiaccess));
         assert!(!is_blocked_by_uipi(high, medium));
-        assert!(!is_blocked_by_uipi(high, high));
+        assert!(is_blocked_by_uipi(high, high));
+        let high_without_uac = ProcessPrivilege {
+            is_elevated: false,
+            ..high
+        };
+        assert!(is_blocked_by_uipi(medium, high_without_uac));
+        assert!(!is_blocked_by_uipi(high_without_uac, high_without_uac));
     }
 
     #[test]
