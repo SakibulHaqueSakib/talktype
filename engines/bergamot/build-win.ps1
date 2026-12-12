@@ -113,6 +113,7 @@ $marisaLibNorm = $marisaLib -replace "\\", "/"
 
 Run-Checked cmake @(
     "-S", (Join-Path $bergamotSrc "inference"), "-B", $bergamotBuild, "-A", "x64",
+    "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
     "-DGIT_SUBMODULE=OFF",
     "-DCOMPILE_CUDA=OFF",
     "-DUSE_CUDNN=OFF",
