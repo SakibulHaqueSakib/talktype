@@ -18,9 +18,9 @@ $openccPin = "556ed22496d650bd0b13b6c163be9814637970ae"  # ver.1.1.9
 New-Item -ItemType Directory -Force -Path $build, $deps, $dist, $srcRoot | Out-Null
 
 function Run-Checked {
-    param([string]$Exe, [string[]]$Args)
-    Write-Host ">> $Exe $($Args -join ' ')"
-    & $Exe @Args
+    param([string]$Exe, [string[]]$CmdArgs)
+    Write-Host ">> $Exe $($CmdArgs -join ' ')"
+    & $Exe @CmdArgs
     if ($LASTEXITCODE -ne 0) {
         throw "$Exe exited with code $LASTEXITCODE"
     }
