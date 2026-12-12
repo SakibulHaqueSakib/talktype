@@ -1013,9 +1013,10 @@ impl CommitPolicy {
                 0
             }
         } else {
+            let lookahead = if self.config.format.is_some() { 4 } else { 2 };
             cleared
                 .min(segment.agreed)
-                .min(segment.words.len().saturating_sub(2))
+                .min(segment.words.len().saturating_sub(lookahead))
         }
     }
 

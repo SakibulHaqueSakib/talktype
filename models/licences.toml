@@ -14,13 +14,13 @@ files = ["silero_vad.onnx sha256:9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479
 [[artifact]]
 id = "punct47"
 source = "https://huggingface.co/1-800-BAD-CODE/punct_cap_seg_47_language"
-revision = "1b9d51fc7989ebc61e844d407d9dadd08ff4ba28"
-weights = "Apache-2.0"
+revision = "1b9d51fc7989ebc61e844d407d9dadd08ff4ba28+ft-open-text-v3"
+weights = "Apache-2.0 (base weights fine-tuned on CC-BY-SA-4.0 / CC0-1.0 text)"
 code = "Apache-2.0"
-training_data = "Multilingual punctuation and true-casing corpus. See the pinned upstream model card for provenance."
-duties = "Include the Apache-2.0 licence and the upstream notices. Identify modifications."
-attribution = "1-800-BAD-CODE"
-files = ["model.int8.onnx sha256:d926302fffd0d52b52a12f37c0098b331d7d57f3fd19e014cd54231ebd30e543", "vocab.tsv sha256:21a3fc4113365709d41f0c2a27ea210ba2f393000c8d3e499ede80578b9a8bc6"]
+training_data = "Base: WMT News Crawl per upstream card. Fine-tuned (tools/export/punct/finetune.py) on open text only: Wikimedia Wikipedia 20231101 (https://huggingface.co/datasets/wikimedia/wikipedia rev b04c8d1ceb2f5cd4588862100d08de323dccfbaa, subsets en/es/bn/zh/zh-yue, CC-BY-SA-4.0 / CC-BY-SA-3.0 + GFDL) and Mozilla Common Voice sentences (https://github.com/common-voice/common-voice rev aa8c6fdf223ce38b4c669dd4fef6eb233339ed5f, server/data/{en,es,bn,zh-CN,zh-HK,yue}, CC0-1.0), excluding all FLEURS test strings."
+duties = "Include the Apache-2.0 licence and upstream notices, identify fine-tuning modifications, and attribute Wikimedia Wikipedia contributors (CC-BY-SA-4.0) and Mozilla Common Voice (CC0-1.0)."
+attribution = "1-800-BAD-CODE (base model), Wikimedia Wikipedia contributors, Mozilla Common Voice contributors, TalkType"
+files = ["model.int8.onnx sha256:6acbafad9611f5f2e406a68118382cdbfbdb665bb2560f4b677423a4f28fc789", "vocab.tsv sha256:21a3fc4113365709d41f0c2a27ea210ba2f393000c8d3e499ede80578b9a8bc6"]
 
 [[artifact]]
 id = "sherpa-onnx-online-punct-en-2024-08-06"
