@@ -140,14 +140,13 @@ impl Sink for Transcript {
 /// Run each file through a dictation session and print "name<TAB>typed text",
 /// then the CPU time used, not counting model loading.
 fn transcribe(options: Options, files: &[PathBuf], gated: bool, realtime: bool) -> Result<()> {
-    let models_dir = std::env::var_os("TALKTYPE_MODELS_DIR").map(PathBuf::from);
-    let models = Models::load(
-        options,
-        models_dir.as_deref().unwrap_or_else(|| Path::new(MODELS)),
-        None,
-        gated,
-        listener(),
-    )?;
+    #[cfg(windows)]
+    let models_dir = std::env::var_os("TALKTYPE_MODELS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(MODELS));
+    #[cfg(not(windows))]
+    let models_dir = Path::new(MODELS);
+    let models = Models::load(options, models_dir.as_ref(), None, gated, listener())?;
     let cpu_before = cpu_seconds()?;
     let mut audio_seconds = 0.0;
     for path in files {

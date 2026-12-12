@@ -144,6 +144,10 @@ impl UiaShared {
     fn bump(&mut self) {
         self.generation += 1;
     }
+
+    pub fn external_input(&mut self) {
+        self.bump();
+    }
 }
 
 #[implement(IUIAutomationFocusChangedEventHandler)]
@@ -153,10 +157,13 @@ struct FocusHandler {
 
 impl IUIAutomationFocusChangedEventHandler_Impl for FocusHandler_Impl {
     fn HandleFocusChangedEvent(&self, sender: Ref<'_, IUIAutomationElement>) -> WinResult<()> {
-        if let Some(elem) = sender.as_ref()
-            && let Some(rid) = read_runtime_id(elem)
-        {
-            self.shared.lock().unwrap().on_focus(rid);
+        let runtime_id = sender.as_ref().and_then(read_runtime_id);
+        let mut shared = self.shared.lock().unwrap();
+        if let Some(rid) = runtime_id {
+            shared.on_focus(rid);
+        } else {
+            shared.on_focus_refresh(None);
+            shared.bump();
         }
         Ok(())
     }
@@ -173,8 +180,9 @@ impl IUIAutomationEventHandler_Impl for TextEventHandler_Impl {
         sender: Ref<'_, IUIAutomationElement>,
         _event_id: UIA_EVENT_ID,
     ) -> WinResult<()> {
+        let runtime_id = sender.as_ref().and_then(read_runtime_id);
         let mut shared = self.shared.lock().unwrap();
-        let matches = sender.as_ref().and_then(read_runtime_id).is_none_or(|rid| {
+        let matches = runtime_id.is_none_or(|rid| {
             shared
                 .focused
                 .is_some_and(|at| shared.elements.get(at) == Some(&rid))
@@ -187,7 +195,7 @@ impl IUIAutomationEventHandler_Impl for TextEventHandler_Impl {
 }
 
 /// Snapshot of a TextPattern control around a degenerate caret.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Snapshot {
     before: String,
     before_hash: u64,
@@ -267,6 +275,7 @@ enum Req {
     },
     SelectAndVerify {
         runtime_id: Vec<i32>,
+        before: Snapshot,
         expected_norm: String,
         reply: Sender<Result<(), String>>,
     },
@@ -277,10 +286,6 @@ enum Req {
         expected_after_hash: u64,
         expected_after_len: usize,
         reply: Sender<Result<Snapshot, String>>,
-    },
-    CollapseSelection {
-        runtime_id: Vec<i32>,
-        reply: Sender<()>,
     },
     Shutdown,
 }
@@ -512,10 +517,10 @@ impl Uia {
         }
 
         // Select the exact range through TextPattern and verify the selection.
+        let expected_before = before.before[..cut].to_owned();
         self.shared.lock().unwrap().set_in_op(true);
-        let selected = self.request_select_and_verify(&runtime_id, &expected_norm);
+        let selected = self.request_select_and_verify(&runtime_id, before, &expected_norm);
         if let Err(err) = selected {
-            let _ = self.request_collapse_selection(&runtime_id);
             let mut state = self.shared.lock().unwrap();
             state.set_in_op(false);
             state.bump();
@@ -531,14 +536,12 @@ impl Uia {
                     .is_some_and(|at| state.elements.get(at) == Some(&runtime_id))
         };
         if !still_ok {
-            let _ = self.request_collapse_selection(&runtime_id);
             let mut state = self.shared.lock().unwrap();
             state.set_in_op(false);
             state.bump();
             return Err(CHANGED.into());
         }
 
-        let expected_before = before.before[..cut].to_owned();
         let expected_before_hash = hash64(&expected_before);
         Ok(PendingErase {
             owned,
@@ -548,12 +551,9 @@ impl Uia {
         })
     }
 
-    /// Abort a prepared erase before `VK_DELETE` was sent.
-    pub fn abort_erase(&mut self, pending: PendingErase) {
-        let _ = self.request_collapse_selection(&pending.owned.runtime_id);
-        let mut state = self.shared.lock().unwrap();
-        state.set_in_op(false);
-        state.bump();
+    pub fn erase_is_current(&self, token: u32, pending: &PendingErase) -> bool {
+        let state = self.shared.lock().unwrap();
+        state.generation == pending.owned.generation && state.focus_token() == token
     }
 
     /// Step 2 of verified erase: after `VK_DELETE` was sent, re-read via UIA
@@ -653,6 +653,11 @@ impl Uia {
         state.bump();
     }
 
+    pub fn reinsert_is_current(&self, token: u32, pending: &PendingReinsert) -> bool {
+        let state = self.shared.lock().unwrap();
+        state.generation == pending.owned.generation && state.focus_token() == token
+    }
+
     /// Step 2 of verified undo: after `SendInput` typed `text`, confirm via UIA.
     pub fn confirm_reinsert(&mut self, pending: PendingReinsert) -> Result<(), String> {
         let waited = self.request_wait_for_state(
@@ -708,12 +713,14 @@ impl Uia {
     fn request_select_and_verify(
         &self,
         runtime_id: &[i32],
+        before: Snapshot,
         expected_norm: &str,
     ) -> Result<(), String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(Req::SelectAndVerify {
                 runtime_id: runtime_id.to_vec(),
+                before,
                 expected_norm: expected_norm.to_owned(),
                 reply: reply_tx,
             })
@@ -746,22 +753,14 @@ impl Uia {
             .recv_timeout(SETTLE + CALL)
             .map_err(|_| UNCERTAIN.to_owned())?
     }
-
-    fn request_collapse_selection(&self, runtime_id: &[i32]) -> Result<(), String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        let _ = self.tx.send(Req::CollapseSelection {
-            runtime_id: runtime_id.to_vec(),
-            reply: reply_tx,
-        });
-        let _ = reply_rx.recv_timeout(CALL);
-        Ok(())
-    }
 }
 
 impl Drop for Uia {
     fn drop(&mut self) {
         let _ = self.tx.send(Req::Shutdown);
-        if let Some(handle) = self.thread.take() {
+        if let Some(handle) = self.thread.take()
+            && handle.is_finished()
+        {
             let _ = handle.join();
         }
     }
@@ -831,10 +830,11 @@ fn worker_main(
             }
             Req::SelectAndVerify {
                 runtime_id,
+                before,
                 expected_norm,
                 reply,
             } => {
-                let res = select_and_verify(&automation, &runtime_id, &expected_norm);
+                let res = select_and_verify(&automation, &runtime_id, &before, &expected_norm);
                 let _ = reply.send(res);
             }
             Req::WaitForState {
@@ -862,10 +862,6 @@ fn worker_main(
                     sleep(Duration::from_millis(20));
                 };
                 let _ = reply.send(res);
-            }
-            Req::CollapseSelection { runtime_id, reply } => {
-                let _ = collapse_selection_to_end(&automation, &runtime_id);
-                let _ = reply.send(());
             }
         }
     }
@@ -964,14 +960,10 @@ fn preflight_focused(
     text_handler: &IUIAutomationEventHandler,
     watched: &mut Option<WatchedElement>,
 ) -> Result<Preflight, String> {
-    let Ok(elem) = (unsafe { automation.GetFocusedElement() }) else {
-        let token = shared.lock().unwrap().on_focus_refresh(None);
-        return Ok(Preflight {
-            token,
-            is_password: false,
-        });
-    };
-    let is_password = unsafe { elem.CurrentIsPassword() }.is_ok_and(|b| b.as_bool());
+    let elem = unsafe { automation.GetFocusedElement() }.map_err(|err| err.to_string())?;
+    let is_password = unsafe { elem.CurrentIsPassword() }
+        .map_err(|err| err.to_string())?
+        .as_bool();
     let rid = read_runtime_id(&elem);
     if let Some(rid) = &rid {
         watch_element(automation, text_handler, watched, rid, &elem);
@@ -1017,10 +1009,17 @@ fn read_snapshot_for(
 ) -> Result<Snapshot, String> {
     let (_elem, pattern) = focused_text_pattern(automation, expected_rid, editing)?;
     let sel = single_selection(&pattern)?;
+    snapshot_at(&pattern, &sel)
+}
+
+fn snapshot_at(
+    pattern: &IUIAutomationTextPattern,
+    sel: &IUIAutomationTextRange,
+) -> Result<Snapshot, String> {
     let has_selection = unsafe {
         sel.CompareEndpoints(
             TextPatternRangeEndpoint_Start,
-            &sel,
+            sel,
             TextPatternRangeEndpoint_End,
         )
     }
@@ -1032,7 +1031,7 @@ fn read_snapshot_for(
     unsafe {
         before_range.MoveEndpointByRange(
             TextPatternRangeEndpoint_End,
-            &sel,
+            sel,
             TextPatternRangeEndpoint_Start,
         )
     }
@@ -1045,7 +1044,7 @@ fn read_snapshot_for(
     unsafe {
         after_range.MoveEndpointByRange(
             TextPatternRangeEndpoint_Start,
-            &sel,
+            sel,
             TextPatternRangeEndpoint_End,
         )
     }
@@ -1060,20 +1059,12 @@ fn read_snapshot_for(
 fn select_and_verify(
     automation: &IUIAutomation,
     expected_rid: &[i32],
+    before: &Snapshot,
     expected_norm: &str,
 ) -> Result<(), String> {
     let (_elem, pattern) = focused_text_pattern(automation, expected_rid, true)?;
     let caret = single_selection(&pattern)?;
-    let degenerate = unsafe {
-        caret.CompareEndpoints(
-            TextPatternRangeEndpoint_Start,
-            &caret,
-            TextPatternRangeEndpoint_End,
-        )
-    }
-    .map_err(|_| CHANGED.to_owned())?
-        == 0;
-    if !degenerate {
+    if snapshot_at(&pattern, &caret)? != *before {
         return Err(CHANGED.to_owned());
     }
 
@@ -1092,9 +1083,8 @@ fn select_and_verify(
 
     // Fine-tune Start to handle providers whose TextUnit_Character counts
     // UTF-16 code units vs code points vs CRLF pairs.
-    let max_adjust = initial_units.max(MAX_ADJUST);
     let mut matched = false;
-    for _ in 0..=max_adjust {
+    for _ in 0..=MAX_ADJUST {
         let got = normalize_newlines(
             &unsafe { target.GetText(-1) }
                 .map_err(|_| CHANGED.to_owned())?
@@ -1144,27 +1134,16 @@ fn select_and_verify(
             .map_err(|_| CHANGED.to_owned())?
             .to_string(),
     );
-    if !same_range || actual_text != expected_norm {
+    let selected = snapshot_at(&pattern, &actual)?;
+    if !same_range
+        || actual_text != expected_norm
+        || !selected.has_selection
+        || before.before.strip_suffix(expected_norm) != Some(selected.before.as_str())
+        || before.after != selected.after
+    {
         return Err(CHANGED.to_owned());
     }
     Ok(())
-}
-
-fn collapse_selection_to_end(
-    automation: &IUIAutomation,
-    expected_rid: &[i32],
-) -> Result<(), String> {
-    let (_elem, pattern) = focused_text_pattern(automation, expected_rid, false)?;
-    let sel = single_selection(&pattern)?;
-    unsafe {
-        sel.MoveEndpointByRange(
-            TextPatternRangeEndpoint_Start,
-            &sel,
-            TextPatternRangeEndpoint_End,
-        )
-    }
-    .map_err(|_| CHANGED.to_owned())?;
-    unsafe { sel.Select() }.map_err(|_| CHANGED.to_owned())
 }
 
 fn single_selection(pattern: &IUIAutomationTextPattern) -> Result<IUIAutomationTextRange, String> {

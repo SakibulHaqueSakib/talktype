@@ -2,7 +2,7 @@
 """Live Windows desktop check for talktype-dictate on GitHub Actions windows-latest.
 
 Exercises:
-1. Real ASR + VAD + Punct47 transcription (`--transcribe` on the repo's wake_clip.wav).
+1. Transcribe the repo's wake_clip.wav and send its output into Notepad via `--type`.
 2. Direct `SendInput` (`--type`) with ASCII + multi-script Unicode + emoji into Notepad,
    read back via UI Automation (`uiautomation`).
 3. Live `talktype-dictate --test-feed` in Notepad (and WordPad if installed):
@@ -541,19 +541,20 @@ def main() -> int:
         raise SystemExit(f"talktype-dictate binary not found at {BIN}")
 
     # 1. Real WAV transcription using the repo's fixture (`wake_clip.wav`).
+    fixture_transcript = ""
     check("WAV fixture exists", WAKE_WAV.is_file(), str(WAKE_WAV))
     if WAKE_WAV.is_file():
         tr = subprocess.run(
             [str(BIN), "--transcribe", str(WAKE_WAV)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=60,
         )
-        tr_out = tr.stdout.strip()
+        _, _, fixture_transcript = tr.stdout.strip().partition("\t")
         check(
             "WAV fixture: --transcribe runs sherpa-onnx + Silero VAD + Punct47 on Windows",
-            tr.returncode == 0 and "\t" in tr_out and len(tr_out.split("\t", 1)[1].strip()) > 0,
-            f"rc={tr.returncode} stdout={tr_out!r} stderr={tr.stderr[-400:]!r}",
+            tr.returncode == 0 and bool(fixture_transcript),
+            f"rc={tr.returncode} stdout={tr.stdout!r} stderr={tr.stderr[-400:]!r}",
         )
 
     tmpdir = Path(tempfile.mkdtemp(prefix="talktype-win-test-"))
@@ -569,6 +570,17 @@ def main() -> int:
         notepad = subprocess.Popen(["notepad.exe"])
         np_win, np_edit = find_notepad_window(notepad.pid)
         focus_window_and_edit(np_win, np_edit)
+        clear_editor_uia(np_edit)
+        if fixture_transcript:
+            res = subprocess.run(
+                [str(BIN), "--type", fixture_transcript], capture_output=True, text=True, timeout=15
+            )
+            check(
+                "Notepad: the WAV transcription reaches the editor through SendInput",
+                res.returncode == 0 and wait_until(lambda: read_uia_text(np_edit) == fixture_transcript),
+                f"rc={res.returncode} stderr={res.stderr!r}",
+            )
+            clear_editor_uia(np_edit)
         sample = "Hello, World! héllo ñ € 中文 বাংলা 😀"
         res = subprocess.run([str(BIN), "--type", sample], capture_output=True, text=True, timeout=15)
         ok_type = wait_until(lambda: read_uia_text(np_edit) == sample, timeout=5.0)

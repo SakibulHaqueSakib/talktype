@@ -275,7 +275,7 @@ pub fn serve(
     if !route.has_uia() {
         note(
             listener,
-            "no UI Automation connection: typed text can't be read back, so nothing can be erased",
+            "no UI Automation connection: dictation needs it to check for password fields",
         );
     }
     serve_on(setup, models, route, control, quit, listener)

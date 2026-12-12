@@ -30,14 +30,15 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-    SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_LWIN, VK_MENU, VK_RCONTROL,
-    VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
+    SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KBDLLHOOKSTRUCT,
     MSG, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 use crate::uia::{self, Uia, UiaShared};
@@ -121,6 +122,14 @@ struct HookContext {
     command: CommandKey,
 }
 
+impl HookContext {
+    fn external_input(&self) {
+        if let Some(uia) = &self.uia {
+            uia.lock().unwrap().external_input();
+        }
+    }
+}
+
 static HOOK_CTX: OnceLock<Mutex<Option<HookContext>>> = OnceLock::new();
 
 fn hook_ctx() -> &'static Mutex<Option<HookContext>> {
@@ -143,6 +152,24 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
                 if let Ok(mut guard) = hook_ctx().lock()
                     && let Some(ctx) = guard.as_mut()
                 {
+                    if is_down
+                        && !matches!(
+                            VIRTUAL_KEY(kb.vkCode as u16),
+                            VK_CONTROL
+                                | VK_LCONTROL
+                                | VK_RCONTROL
+                                | VK_SHIFT
+                                | VK_LSHIFT
+                                | VK_RSHIFT
+                                | VK_MENU
+                                | VK_LMENU
+                                | VK_RMENU
+                                | VK_LWIN
+                                | VK_RWIN
+                        )
+                    {
+                        ctx.external_input();
+                    }
                     let editor = if is_rctrl {
                         let token = ctx
                             .uia
@@ -175,11 +202,19 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
 unsafe extern "system" fn mouse_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     if n_code >= 0 {
         let msg = w_param.0 as u32;
-        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
-            && let Ok(mut guard) = hook_ctx().lock()
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_XBUTTONDOWN
+                | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
+        ) && let Ok(mut guard) = hook_ctx().lock()
             && let Some(ctx) = guard.as_mut()
         {
             ctx.command.clicked();
+            ctx.external_input();
         }
     }
     unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
@@ -522,7 +557,11 @@ fn check_send_count(sent: u32, expected: usize) -> std::result::Result<(), Strin
     }
 }
 
-fn send_unicode_text(hwnd: HWND, text: &str) -> std::result::Result<(), (usize, String)> {
+fn send_unicode_text(
+    hwnd: HWND,
+    text: &str,
+    still_focused: impl Fn() -> bool,
+) -> std::result::Result<(), (usize, String)> {
     if text.is_empty() {
         return Ok(());
     }
@@ -532,7 +571,7 @@ fn send_unicode_text(hwnd: HWND, text: &str) -> std::result::Result<(), (usize, 
     wait_released().map_err(|e| (0, e))?;
     for (at, c) in text.char_indices() {
         wait_released().map_err(|e| (at, e))?;
-        if foreground_hwnd() != hwnd {
+        if foreground_hwnd() != hwnd || !still_focused() {
             return Err((at, "focus changed".into()));
         }
         let inputs = encode_char_inputs(c).map_err(|e| (at, e))?;
@@ -551,7 +590,11 @@ enum DeleteOutcome {
 }
 
 fn send_delete(hwnd: HWND) -> DeleteOutcome {
-    if wait_released().is_err() || foreground_hwnd() != hwnd {
+    if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_SPACE]
+        .into_iter()
+        .any(is_vk_down)
+        || foreground_hwnd() != hwnd
+    {
         return DeleteOutcome::NotSent;
     }
     let inputs = [
@@ -644,10 +687,14 @@ impl talktype_engine::Sink for Windows {
     fn type_text(&mut self, editor: u64, text: &str) -> std::result::Result<(), (usize, String)> {
         let hwnd = hwnd_from_u32(editor as u32);
         let token = (editor >> 32) as u32;
-        if let Some(uia) = self.uia.as_mut() {
-            uia.begin(token);
-        }
-        let result = send_unicode_text(hwnd, text);
+        wait_released().map_err(|err| (0, err))?;
+        let uia = self
+            .uia
+            .as_mut()
+            .ok_or_else(|| (0, "can't type here: accessibility check failed".into()))?;
+        check_editor(hwnd, token, uia, self.self_priv).map_err(|err| (0, err.into()))?;
+        uia.begin(token);
+        let result = send_unicode_text(hwnd, text, || uia.focus() == token);
         let sent = match &result {
             Ok(()) => text,
             Err((bytes, _)) => &text[..*bytes],
@@ -655,9 +702,7 @@ impl talktype_engine::Sink for Windows {
         if !sent.is_empty() {
             self.typed.insert(editor, sent.to_owned());
         }
-        if result.is_err()
-            && let Some(uia) = self.uia.as_mut()
-        {
+        if result.is_err() {
             uia.end_op();
         }
         result
@@ -680,13 +725,19 @@ impl talktype_engine::Sink for Windows {
         let Some(uia) = self.uia.as_mut() else {
             return Err(uia::UNSUPPORTED.into());
         };
+        wait_released()?;
+        check_editor(hwnd, token, uia, self.self_priv)?;
         match op {
             TextOpKind::Erase { expected, .. } => {
                 let pending = uia.prepare_erase(token, expected)?;
+                if !uia.erase_is_current(token, &pending) {
+                    uia.end_op();
+                    return Err(uia::CHANGED.into());
+                }
                 match send_delete(hwnd) {
                     DeleteOutcome::Sent => uia.confirm_erase(pending),
                     DeleteOutcome::NotSent => {
-                        uia.abort_erase(pending);
+                        uia.end_op();
                         Err(uia::CHANGED.into())
                     }
                     DeleteOutcome::Uncertain => {
@@ -697,7 +748,7 @@ impl talktype_engine::Sink for Windows {
             }
             TextOpKind::Reinsert { text, after } => {
                 let pending = uia.prepare_reinsert(token, text, after)?;
-                match send_unicode_text(hwnd, text) {
+                match send_unicode_text(hwnd, text, || uia.reinsert_is_current(token, &pending)) {
                     Ok(()) => uia.confirm_reinsert(pending),
                     Err((0, _)) => {
                         uia.abort_reinsert();
@@ -711,7 +762,11 @@ impl talktype_engine::Sink for Windows {
             }
             TextOpKind::Key(Key::ShiftEnter) => {
                 uia.begin(token);
-                let res = send_shift_enter(hwnd);
+                let res = if uia.focus() == token {
+                    send_shift_enter(hwnd)
+                } else {
+                    Err(uia::CHANGED.into())
+                };
                 if res.is_err() {
                     uia.end_op();
                 }
@@ -733,17 +788,11 @@ impl Route for Windows {
             return Err("can't type here: no focused window");
         }
         check_target_privilege(hwnd, self.self_priv)?;
-        let token = if let Some(uia) = &self.uia {
-            let preflight = uia
-                .preflight()
-                .map_err(|_| "can't type here: accessibility check failed")?;
-            if preflight.is_password {
-                return Err("can't type here: password field");
-            }
-            preflight.token
-        } else {
-            0
-        };
+        let uia = self
+            .uia
+            .as_ref()
+            .ok_or("can't type here: accessibility check failed")?;
+        let token = checked_focus(hwnd, uia)?;
         Ok(encode_editor(hwnd_to_u32(hwnd), token))
     }
 
@@ -775,14 +824,36 @@ pub fn type_once(text: &str) -> Result<()> {
         return Err("can't type here: no focused window".into());
     }
     check_target_privilege(hwnd, ProcessPrivilege::current())?;
-    if let Ok(uia) = Uia::connect()
-        && let Ok(preflight) = uia.preflight()
-        && preflight.is_password
-    {
-        return Err("can't type here: password field".into());
-    }
-    send_unicode_text(hwnd, text)
+    let uia = Uia::connect().map_err(|_| "can't type here: accessibility check failed")?;
+    let token = checked_focus(hwnd, &uia)?;
+    send_unicode_text(hwnd, text, || uia.focus() == token)
         .map_err(|(typed, reason)| format!("typed {typed} bytes, then: {reason}").into())
+}
+
+fn checked_focus(hwnd: HWND, uia: &Uia) -> std::result::Result<u32, &'static str> {
+    let preflight = uia
+        .preflight()
+        .map_err(|_| "can't type here: accessibility check failed")?;
+    if preflight.is_password {
+        return Err("can't type here: password field");
+    }
+    if preflight.token == 0 || foreground_hwnd() != hwnd {
+        return Err("can't type here: focus changed");
+    }
+    Ok(preflight.token)
+}
+
+fn check_editor(
+    hwnd: HWND,
+    token: u32,
+    uia: &Uia,
+    self_priv: ProcessPrivilege,
+) -> std::result::Result<(), &'static str> {
+    check_target_privilege(hwnd, self_priv)?;
+    if checked_focus(hwnd, uia)? != token {
+        return Err("can't type here: focus changed");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
