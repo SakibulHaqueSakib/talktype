@@ -90,15 +90,21 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
 
     override fun onCreateInputView(): View {
         kb = KeyboardView(this, this)
-        kb.setOnApplyWindowInsetsListener { v, insets ->
-            // Android 15+ draws the keyboard under the navigation bar: keep the keys above it.
-            @Suppress("DEPRECATION")
-            v.setPadding(0, 0, 0, insets.systemWindowInsetBottom)
+        kb.setOnApplyWindowInsetsListener { _, insets ->
+            kb.applySystemInsets(insets)
             insets
         }
         applyTheme()
         return kb
     }
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        if (::kb.isInitialized) kb.computeInsets(outInsets, window?.window?.decorView)
+    }
+
+    override fun onEvaluateFullscreenMode(): Boolean =
+        if (::kb.isInitialized && kb.isFloating) false else super.onEvaluateFullscreenMode()
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)

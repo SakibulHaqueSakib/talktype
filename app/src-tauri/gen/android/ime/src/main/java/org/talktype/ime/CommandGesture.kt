@@ -8,8 +8,10 @@ internal class CommandGesture {
     var accessibilityActive = false
         private set
 
+    val active: Boolean get() = pointer != null || accessibilityActive
+
     fun down(id: Int): CommandEdge? {
-        if (pointer != null || accessibilityActive) return null
+        if (active) return null
         pointer = id
         return CommandEdge.DOWN
     }
@@ -26,7 +28,7 @@ internal class CommandGesture {
     }
 
     fun cancel(): CommandEdge? {
-        if (pointer == null && !accessibilityActive) return null
+        if (!active) return null
         pointer = null
         accessibilityActive = false
         return CommandEdge.CANCEL
