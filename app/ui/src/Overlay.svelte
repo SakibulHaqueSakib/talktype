@@ -74,7 +74,7 @@
       case "erased": return plain ? `Erased: ${r.text}` : r.text;
       case "undone": return plain ? `Restored: ${r.text}` : r.text;
       case "refused": return "Can't delete — cursor or text changed";
-      case "notACommand": return "Not a command — nothing typed.";
+      case "notACommand": return `Not a command (heard: "${r.heard}")`;
       case "noCommandRecognized": return "No command recognized. Typed as text.";
       case "executed": return r.name;
     }

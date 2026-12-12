@@ -13,6 +13,7 @@
 //! pointers, so they live in process-wide state: one set of [`Models`] at a time.
 
 mod asr;
+mod command_audio;
 pub mod lang;
 pub mod perf;
 pub mod punct;
@@ -22,8 +23,9 @@ pub mod translate;
 mod vad;
 pub mod wake;
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::sleep;
 use std::time::Duration;
@@ -32,8 +34,8 @@ use std::time::Duration;
 use talktype_core::Translation;
 use talktype_core::agc::Agc;
 use talktype_core::{
-    Capture, Command, Commands, CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind,
-    WakeClearance, Word,
+    AudioTime, Capture, Command, Commands, CommitPolicy, Config, Event, SinkAck, TextOp,
+    TextOpKind, WakeClearance, Word,
 };
 #[cfg(feature = "native")]
 use talktype_mt::OpenCc;
@@ -109,7 +111,7 @@ pub enum Status {
     },
     /// What the command key heard.
     Heard(String),
-    NotACommand,
+    NotACommand(String),
     Erased(String),
     PutBack(String),
     LineBreak,
@@ -219,6 +221,8 @@ pub trait Sink {
 pub struct Models {
     lang: Lang,
     recognizer: Recognizer,
+    asr_dir: PathBuf,
+    command_recognizer: OnceCell<Option<Recognizer>>,
     /// None runs the recognizer on all audio.
     vad: Option<Vad>,
     /// Converts Chinese output to the user's script.
@@ -273,7 +277,9 @@ impl Models {
         );
         let models = Self {
             lang,
-            recognizer: Recognizer::load(lang, &asr_dir, options.pause_s)?,
+            recognizer: Recognizer::load(lang, &asr_dir, options.pause_s, None)?,
+            asr_dir,
+            command_recognizer: OnceCell::new(),
             vad: gated
                 .then(|| {
                     vad::load(
@@ -316,6 +322,24 @@ impl Models {
         };
         listener(Status::State(State::Idle));
         Ok(models)
+    }
+
+    fn command_recognizer(&self) -> Option<&Recognizer> {
+        self.command_recognizer
+            .get_or_init(|| {
+                let load = || -> Result<Option<Recognizer>> {
+                    command_audio::hotwords(self.lang, &self.asr_dir, &self.commands)?
+                        .map(|hotwords| {
+                            Recognizer::load(self.lang, &self.asr_dir, asr::PAUSE_S, Some(hotwords))
+                        })
+                        .transpose()
+                };
+                load().unwrap_or_else(|err| {
+                    eprintln!("could not load the command decoder: {err}");
+                    None
+                })
+            })
+            .as_ref()
     }
 
     pub fn lang(&self) -> Lang {
@@ -372,6 +396,7 @@ pub struct Session<'a> {
     /// While the command key is held, or a command follows "Hey TalkType".
     command: Option<CommandKey>,
     wake: Option<wake::Run<'a>>,
+    command_pre_roll: Option<command_audio::PreRoll>,
     /// Where the audio has got to, and the command key's edges not yet there.
     timeline: Timeline,
     /// A command asked to stop.
@@ -567,6 +592,7 @@ fn focus_refusal(down: u64, up: u64, now: u64) -> Option<&'static str> {
 /// What the command key collects while it is down.
 #[derive(Default)]
 struct CommandKey {
+    pre_roll: Vec<f32>,
     audio: Vec<f32>,
     /// More was said than is kept: not a command.
     too_long: bool,
@@ -654,6 +680,7 @@ impl<'a> Session<'a> {
                 .as_ref()
                 .filter(|_| !command_only)
                 .map(wake::Run::new),
+            command_pre_roll: None,
             timeline: Timeline::default(),
             stopping: false,
             command_only,
@@ -674,6 +701,13 @@ impl<'a> Session<'a> {
     /// A command asked to stop dictation.
     pub fn stopping(&self) -> bool {
         self.stopping
+    }
+
+    /// Keep 400 ms of existing dictation audio for early command onsets.
+    pub fn enable_command_pre_roll(&mut self) {
+        if !self.command_only {
+            self.command_pre_roll = Some(command_audio::PreRoll::default());
+        }
     }
 
     /// Whether incoming samples are being collected for the command parser.
@@ -734,7 +768,17 @@ impl<'a> Session<'a> {
             // and core compares the two.
             self.samples_fed += samples.len() as u64;
             let done = command.wake.as_mut().is_some_and(|end| end.push(&samples));
+            // Nothing said after the phrase: what is left of its end is not a command.
+            let silent = done && command.wake.as_ref().is_some_and(|end| !end.spoke());
+            if command.audio.is_empty() && command.cancelled.is_none() {
+                // Load the decoder while capture is still collecting the hold.
+                self.models.command_recognizer();
+            }
             command.listen(samples);
+            if silent {
+                command.audio.clear();
+                command.pre_roll.clear();
+            }
             if done {
                 self.command_up(sink, false, None, Duration::ZERO, sink.focused());
                 self.emit(Status::State(State::Listening));
@@ -748,6 +792,9 @@ impl<'a> Session<'a> {
         self.deliver(sink, moved);
         #[cfg(feature = "native")]
         self.poll_translation(sink, false);
+        if let Some(pre_roll) = &mut self.command_pre_roll {
+            pre_roll.push(&samples);
+        }
         self.audio.extend(samples);
         while self.audio.len() >= CHUNK && self.policy.failure().is_none() {
             let chunk: Vec<f32> = self.audio.drain(..CHUNK).collect();
@@ -920,6 +967,9 @@ impl<'a> Session<'a> {
             return None;
         }
         self.editor = focused;
+        if let Some(pre_roll) = &mut self.command_pre_roll {
+            pre_roll.clear();
+        }
         self.emit(Status::Note(format!(
             "focus moved to window {:#x}, field {}",
             focused as u32,
@@ -1010,7 +1060,15 @@ impl<'a> Session<'a> {
             self.emit(Status::CommandCancelled(why.into()));
         }
         self.emit(Status::State(State::Command));
+        let mut pre_roll = self
+            .command_pre_roll
+            .as_mut()
+            .map_or_else(Vec::new, command_audio::PreRoll::take);
+        if self.editor != editor {
+            pre_roll.clear();
+        }
         self.command = Some(CommandKey {
+            pre_roll,
             editor,
             cancelled: cancel,
             ..CommandKey::default()
@@ -1061,7 +1119,7 @@ impl<'a> Session<'a> {
         slow: Duration,
         at_up: u64,
     ) {
-        let Some(command) = self.command.take() else {
+        let Some(mut command) = self.command.take() else {
             return;
         };
         let down = command.editor;
@@ -1084,24 +1142,46 @@ impl<'a> Session<'a> {
         sleep(slow);
         #[cfg(target_os = "android")]
         perf::log(&format!(
-            "command samples={} text_fixture={}",
+            "command samples={} pre_roll_samples={} text_fixture={}",
             command.audio.len(),
+            command.pre_roll.len(),
             said.is_some()
         ));
-        let mut heard = said.unwrap_or_else(|| self.hear(&command.audio));
+        let live_audio = said.is_none();
+        let mut heard = said.unwrap_or_else(|| self.hear(&command.audio).0);
         let after_wake = command.wake.is_some();
         if after_wake {
             heard = wake::strip_phrase(&heard);
         }
+        let parsed = self.models.commands.parse(&heard);
+        let (heard, parsed) = if live_audio
+            && parsed.is_none()
+            && !command.pre_roll.is_empty()
+            && !command.audio.is_empty()
+        {
+            // A previous dictated phrase can be in the pre-roll. Only use a
+            // result from it if the recognizer also heard a token during the hold.
+            let down_ms = command.pre_roll.len() as u64 * 1_000 / u64::from(SAMPLE_RATE);
+            command.pre_roll.append(&mut command.audio);
+            let (with_roll, last_token) = self.hear(&command.pre_roll);
+            match self.models.commands.parse(&with_roll) {
+                Some(parsed) if last_token.is_some_and(|at| at >= down_ms) => {
+                    (with_roll, Some(parsed))
+                }
+                _ => (heard, parsed),
+            }
+        } else {
+            (heard, parsed)
+        };
         self.emit(Status::Heard(heard.clone()));
-        let Some(command) = self.models.commands.parse(&heard) else {
+        let Some(command) = parsed else {
             if after_wake && !heard.trim().is_empty() {
                 // Not a command: what was said is dictation after all (plan §4.1).
                 self.emit(Status::Note("No command recognized. Typed as text.".into()));
                 self.test_hypothesis(sink, &heard, true);
             } else {
                 // The command key's words were for us, not the document.
-                self.emit(Status::NotACommand);
+                self.emit(Status::NotACommand(heard));
             }
             return;
         };
@@ -1157,6 +1237,12 @@ impl<'a> Session<'a> {
             return;
         };
         let found = run.locate(at, chunk);
+        // Load the command decoder while the command is still being said.
+        self.models.command_recognizer();
+        // What was heard before is dictation, phrase included: not pre-roll for a later key press.
+        if let Some(pre_roll) = &mut self.command_pre_roll {
+            pre_roll.clear();
+        }
         self.emit(Status::Note(format!(
             "wake word heard (phrase from {} ms)",
             ms_of(found.start)
@@ -1184,6 +1270,9 @@ impl<'a> Session<'a> {
 
     /// Samples were lost: a command being spoken has a hole in it.
     fn audio_lost(&mut self) {
+        if let Some(pre_roll) = &mut self.command_pre_roll {
+            pre_roll.clear();
+        }
         if let Some(command) = &mut self.command
             && command.cancelled.is_none()
         {
@@ -1192,9 +1281,23 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// What the recognizer makes of the audio, as one line of text.
-    fn hear(&self, audio: &[f32]) -> String {
-        let mut utterance = self.models.recognizer.start();
+    /// The command hypothesis and the start time of its last timed word.
+    fn hear(&self, audio: &[f32]) -> (String, Option<AudioTime>) {
+        if audio.is_empty() {
+            return (String::new(), None);
+        }
+        // Give the command transducer context even if the mic started at
+        // the first sound. Keep its timestamps relative to the captured audio.
+        const LEAD_IN_MS: AudioTime = 200;
+        let command_decoder = self.models.command_recognizer();
+        let recognizer = command_decoder.unwrap_or(&self.models.recognizer);
+        let mut utterance = recognizer.start();
+        let lead_in_ms = if command_decoder.is_some() {
+            utterance.accept(&[0.0; SAMPLE_RATE as usize * LEAD_IN_MS as usize / 1_000]);
+            LEAD_IN_MS
+        } else {
+            0
+        };
         let mut agc = Agc::default();
         for chunk in audio.chunks(CHUNK) {
             let mut chunk = chunk.to_vec();
@@ -1204,7 +1307,7 @@ impl<'a> Session<'a> {
         utterance.finish();
         let mut words = Vec::new();
         while let Some(heard) = utterance.decode(
-            &self.models.recognizer,
+            recognizer,
             #[cfg(feature = "native")]
             self.models.opencc.as_ref(),
             Capture::default(),
@@ -1214,11 +1317,16 @@ impl<'a> Session<'a> {
         ) {
             words = heard;
         }
-        words
+        let last_word = words
+            .last()
+            .and_then(|word| word.timestamps.as_ref())
+            .and_then(|span| span.start.checked_sub(lead_in_ms));
+        let text = words
             .iter()
             .map(|word| word.text.as_str())
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        (text, last_word)
     }
 
     /// Carry out a command. Returns true for `stop`.

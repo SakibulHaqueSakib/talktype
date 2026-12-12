@@ -252,7 +252,7 @@ impl Mapper {
                 self.error(ErrorKind::DeliveryFailed, "Couldn't translate that. The original is saved.", Some(source));
             }
             Status::Heard(text) => self.emit(E::State { state: S::Command { text } }),
-            Status::NotACommand => self.emit(E::CommandResult { result: C::NotACommand }),
+            Status::NotACommand(heard) => self.emit(E::CommandResult { result: C::NotACommand { heard } }),
             Status::Erased(text) => self.emit(E::CommandResult { result: C::Erased { text } }),
             Status::PutBack(text) => self.emit(E::CommandResult { result: C::Undone { text } }),
             Status::LineBreak => self.emit(E::CommandResult { result: C::Executed { name: "New line".into() } }),

@@ -13,7 +13,7 @@ export type CommandOutcome =
   | { kind: "erased"; text: string }
   | { kind: "undone"; text: string }
   | { kind: "refused" }
-  | { kind: "notACommand" }
+  | { kind: "notACommand"; heard: string }
   | { kind: "noCommandRecognized" }
   | { kind: "executed"; name: string };
 

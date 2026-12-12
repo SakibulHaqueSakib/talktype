@@ -656,6 +656,11 @@ impl Endpointer {
         }
     }
 
+    /// Whether anything was said since the fire (not just the end of the phrase).
+    pub fn spoke(&self) -> bool {
+        self.speech >= 6
+    }
+
     /// Feed audio; true once the command is over.
     pub fn push(&mut self, samples: &[f32]) -> bool {
         self.pending.extend_from_slice(samples);
@@ -683,8 +688,9 @@ impl Endpointer {
 }
 
 /// The words of the phrase, as a recognizer may spell them.
-const PHRASE: [&str; 12] = [
-    "hey", "hay", "he", "hi", "a", "talk", "type", "talktype", "tok", "tip", "top", "tock",
+const PHRASE: [&str; 18] = [
+    "hey", "hay", "he", "hi", "a", "talk", "type", "talktype", "tok", "tip", "top", "tock", "pipe",
+    "tape", "tight", "tide", "tie", "ty",
 ];
 
 /// What was heard, without the end of the wake phrase that may lead it.
@@ -834,6 +840,7 @@ mod tests {
     fn strips_what_leads_the_command() {
         assert_eq!(strip_phrase("Hey, talk type. Delete that"), "Delete that");
         assert_eq!(strip_phrase("type delete that"), "delete that");
+        assert_eq!(strip_phrase("Pipe."), "");
         assert_eq!(strip_phrase("delete that"), "delete that");
         assert_eq!(strip_phrase("talktype"), "");
         // Only the phrase's own words, and not forever.

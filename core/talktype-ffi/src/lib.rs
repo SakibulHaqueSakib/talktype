@@ -160,7 +160,9 @@ pub enum StatusEvent {
     Heard {
         text: String,
     },
-    NotACommand,
+    NotACommand {
+        heard: String,
+    },
     Erased {
         text: String,
     },
@@ -204,7 +206,7 @@ fn convert(status: Status) -> Option<StatusEvent> {
         Status::Tentative(text) => StatusEvent::Tentative { text },
         Status::Commit(text) => StatusEvent::Commit { text },
         Status::Heard(text) => StatusEvent::Heard { text },
-        Status::NotACommand => StatusEvent::NotACommand,
+        Status::NotACommand(heard) => StatusEvent::NotACommand { heard },
         Status::Erased(text) => StatusEvent::Erased { text },
         Status::PutBack(text) => StatusEvent::PutBack { text },
         Status::LineBreak => StatusEvent::LineBreak,
@@ -656,6 +658,7 @@ fn dictate(
         talktype_engine::perf::take();
     }
     let mut session = Session::resume(models, sink.editor, sink, policy, command_only);
+    session.enable_command_pre_roll();
     let mut clock = audio_clock::CaptureClock::default();
     if command_only {
         #[cfg(target_os = "android")]

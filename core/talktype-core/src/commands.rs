@@ -55,6 +55,7 @@ pub type Simplify = Box<dyn Fn(&str) -> String>;
 struct Table {
     language: Language,
     reviewed: bool,
+    spoken_phrases: Vec<String>,
     delete_word: Vec<String>,
     /// (before {n}, after {n})
     delete_words: Vec<(String, String)>,
@@ -95,6 +96,13 @@ impl Commands {
         self.own.reviewed
     }
 
+    /// The ASR vocabulary, before the parser folds accents, script and numbers.
+    pub fn spoken_phrases(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.own)
+            .chain(self.english.as_ref())
+            .flat_map(|table| table.spoken_phrases.iter().map(String::as_str))
+    }
+
     /// The command that `heard` says exactly, in this language or English.
     pub fn parse(&self, heard: &str) -> Option<Command> {
         [Some(&self.own), self.english.as_ref()]
@@ -117,6 +125,7 @@ impl Table {
         let mut table = Self {
             language,
             reviewed: false,
+            spoken_phrases: vec![],
             delete_word: vec![],
             delete_words: vec![],
             delete_segment: vec![],
@@ -136,6 +145,15 @@ impl Table {
                 table.reviewed = reviewed;
                 continue;
             };
+            if key == "delete_words" {
+                for phrase in &phrases {
+                    table
+                        .spoken_phrases
+                        .extend(spoken_counts(language).map(|count| phrase.replace("{n}", count)));
+                }
+            } else {
+                table.spoken_phrases.extend(phrases.iter().cloned());
+            }
             let phrases: Vec<String> = phrases
                 .iter()
                 .map(|phrase| normalize_phrase(language, phrase, simplify))
@@ -464,6 +482,47 @@ const BN: &[(&str, u8)] = &[
     ("ঊনিশ", 19),
     ("বিশ", 20),
 ];
+// Include both words for two, since the natural choice depends on the phrase.
+const ZH_COUNTS: &[(&str, u8)] = &[
+    ("二", 2),
+    ("两", 2),
+    ("三", 3),
+    ("四", 4),
+    ("五", 5),
+    ("六", 6),
+    ("七", 7),
+    ("八", 8),
+    ("九", 9),
+    ("十", 10),
+    ("十一", 11),
+    ("十二", 12),
+    ("十三", 13),
+    ("十四", 14),
+    ("十五", 15),
+    ("十六", 16),
+    ("十七", 17),
+    ("十八", 18),
+    ("十九", 19),
+    ("二十", 20),
+];
+
+fn spoken_counts(language: Language) -> impl Iterator<Item = &'static str> {
+    let words = match language {
+        Language::English => EN,
+        Language::Spanish => ES,
+        Language::Bengali => BN,
+        Language::Mandarin | Language::Cantonese => ZH_COUNTS,
+    };
+    words.iter().filter_map(|&(word, count)| {
+        (2..=MAX_WORDS)
+            .contains(&usize::from(count))
+            .then_some(match word {
+                "dieciseis" => "dieciséis",
+                _ => word,
+            })
+    })
+}
+
 /// Bengali counts things with a suffix: "তিনটি শব্দ". "টো" is the same as "টা".
 const BN_SUFFIXES: [(&str, &str); 3] = [("টি", "টি"), ("টা", "টা"), ("টো", "টা")];
 
@@ -641,6 +700,28 @@ mod tests {
         }
         assert!(Commands::plain(Language::English).reviewed());
         assert!(!Commands::plain(Language::Bengali).reviewed());
+    }
+
+    #[test]
+    fn spoken_phrases_include_counts_and_match_exactly() {
+        for (lang, example) in [
+            (Language::English, "delete twenty words"),
+            (Language::Spanish, "borra dieciséis palabras"),
+            (Language::Bengali, "তিনটি শব্দ মুছুন"),
+            (Language::Mandarin, "删除两个词"),
+            (Language::Cantonese, "删走十九个词"),
+        ] {
+            let commands = Commands::plain(lang);
+            assert!(commands.spoken_phrases().any(|phrase| phrase == example));
+            assert!(
+                commands
+                    .spoken_phrases()
+                    .any(|phrase| phrase == "delete three words")
+            );
+            for phrase in commands.spoken_phrases() {
+                assert!(commands.parse(phrase).is_some(), "{lang:?}: {phrase:?}");
+            }
+        }
     }
 
     #[test]

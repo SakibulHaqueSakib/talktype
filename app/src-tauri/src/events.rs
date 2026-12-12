@@ -42,7 +42,7 @@ pub enum CommandOutcome {
     /// Erase refused without sending backspaces: cursor, window or text changed.
     Refused,
     /// CMD held, nothing matched: nothing typed.
-    NotACommand,
+    NotACommand { heard: String },
     /// "Hey TalkType" heard, nothing matched: the buffered speech was typed as text.
     NoCommandRecognized,
     /// Any other command that ran (`new line`, `stop listening`, `switch to Spanish`…).
