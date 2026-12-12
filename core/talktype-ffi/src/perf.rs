@@ -21,6 +21,9 @@ pub struct Session {
     commit_ms: Option<f64>,
     saw_tentative: bool,
     endpoint: bool,
+    /// Translating: the commit comes after the endpoint (once the translation is done), so the
+    /// utterance stays open until it has.
+    pub waits_for_commit: bool,
     noise_energy: Option<f32>,
 }
 
@@ -129,9 +132,10 @@ impl Session {
 
     fn close_utterance(&mut self) -> Option<f64> {
         let commit = self.commit_ms.take();
-        if !std::mem::take(&mut self.endpoint) {
+        if !self.endpoint || (self.waits_for_commit && commit.is_none()) {
             return None;
         }
+        self.endpoint = false;
         self.speech_start = None;
         self.last_voice = None;
         self.saw_tentative = false;
@@ -193,6 +197,17 @@ pub fn command_outcome(status: &Status) {
         }
         Status::CommandCancelled(_) => "cancelled",
         Status::Refused(_) => "refused",
+        Status::Original { source, ms } => {
+            log(&format!(
+                "translate ms={ms} source_chars={}",
+                source.chars().count()
+            ));
+            return;
+        }
+        Status::TranslationFailed { error, .. } => {
+            log(&format!("translate failed error={error:?}"));
+            return;
+        }
         _ => return,
     };
     log(&format!("command outcome={outcome}"));

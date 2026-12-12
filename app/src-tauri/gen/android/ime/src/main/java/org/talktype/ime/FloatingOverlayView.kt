@@ -53,6 +53,8 @@ class FloatingOverlayView(
     private var enterLabel = "⏎"
     private var committed = ""
     private var tentative = ""
+    private var original = ""
+    private var translation = TranslationState()
     private var level = 0f
 
     var expanded: Boolean = false
@@ -186,6 +188,17 @@ class FloatingOverlayView(
     fun setPreview(committedText: String, tentativeText: String) {
         committed = committedText
         tentative = tentativeText
+        renderPreviewViews()
+        updatePillVisibilityAndPosition()
+    }
+
+    /** Translation on/off, target and downloaded packs (the card's switch row, the preview, a teal bubble ring). */
+    fun setTranslation(state: TranslationState, originalText: String) {
+        val rowChanged = translation.on != state.on || translation.target != state.target || translation.missing != state.missing
+        translation = state
+        original = originalText
+        bubble.translating = state.on
+        if (rowChanged && !commandHeld && !dragging) rebuildCard()
         renderPreviewViews()
         updatePillVisibilityAndPosition()
     }
@@ -436,7 +449,7 @@ class FloatingOverlayView(
     }
 
     private fun shouldShowPill(): Boolean =
-        !expanded && (micState == MicState.LISTENING || micState == MicState.COMMAND || micState == MicState.LOADING || tentative.isNotEmpty())
+        !expanded && (translation.missing || micState == MicState.LISTENING || micState == MicState.COMMAND || micState == MicState.LOADING || tentative.isNotEmpty())
 
     private fun updatePillVisibilityAndPosition() {
         if (!shouldShowPill()) {
@@ -659,6 +672,12 @@ class FloatingOverlayView(
         row1.addView(switchBtn, LinearLayout.LayoutParams(d(48f), d(48f)))
         root.addView(row1, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, d(48f)))
 
+        // Translation row (48 dp): the switch and the target chip
+        root.addView(
+            translateBar(context, look, translation, { listener.onTranslateToggle() }, { listener.onTranslateTarget(it) }),
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, d(48f)).apply { topMargin = d(6f) },
+        )
+
         // Compact live preview strip inside card (shown when active or text present)
         val prev = TextView(context).apply {
             maxLines = 2
@@ -668,8 +687,10 @@ class FloatingOverlayView(
             background = GradientDrawable().apply {
                 setColor(p.bgRecessed)
                 cornerRadius = context.dpf(Tokens.RADIUS_MD)
-                setStroke(maxOf(1, context.dpf(look.border).toInt()), p.borderSubtle)
+                val stroke = when { translation.missing -> p.statusWarning; translation.on -> p.accentTranslate; else -> p.borderSubtle }
+                setStroke(maxOf(1, context.dpf(if (translation.on) look.borderState else look.border).toInt()), stroke)
             }
+            if (translation.missing) { isClickable = true; setOnClickListener { listener.onOpenApp() } }
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE
             visibility = GONE
         }
@@ -926,8 +947,8 @@ class FloatingOverlayView(
     }
 
     private fun renderPreviewViews() {
-        val text = formatPreviewText(look, committed, tentative, micState, langChip, maxChars = 72)
-        val bengali = BENGALI.containsMatchIn(committed + tentative)
+        val text = formatPreviewText(look, committed, tentative, micState, langChip, maxChars = 72, translation = translation, original = original)
+        val bengali = BENGALI.containsMatchIn(committed + tentative + original)
         val lhDp = if (bengali) 22f else 20f
         applyLineHeight(pillText, lhDp)
         pillText.text = text
@@ -935,7 +956,7 @@ class FloatingOverlayView(
         // Adding a preview row would move the command pad under the finger.
         if (commandHeld) return
         cardPreview?.let { tv ->
-            val showCardPreview = micState != MicState.IDLE || committed.isNotEmpty() || tentative.isNotEmpty()
+            val showCardPreview = micState != MicState.IDLE || committed.isNotEmpty() || tentative.isNotEmpty() || translation.on
             tv.visibility = if (showCardPreview) VISIBLE else GONE
             if (showCardPreview) {
                 applyLineHeight(tv, lhDp)
@@ -987,6 +1008,9 @@ class FloatingBubbleView(ctx: Context) : View(ctx) {
         set(v) { field = v; invalidate() }
     var level: Float = 0f
         set(v) { field = v.coerceIn(0f, 1f); invalidate() }
+    /** Translating: the idle ring is Bridge Teal. */
+    var translating: Boolean = false
+        set(v) { field = v; invalidate() }
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1012,7 +1036,7 @@ class FloatingBubbleView(ctx: Context) : View(ctx) {
 
         val borderDp = when (micState) {
             MicState.COMMAND -> look.borderCommand
-            MicState.IDLE -> look.border
+            MicState.IDLE -> if (translating) look.borderState else look.border
             else -> look.borderState
         }
         val borderPx = maxOf(1f, context.dpf(borderDp))
@@ -1029,7 +1053,7 @@ class FloatingBubbleView(ctx: Context) : View(ctx) {
             MicState.COMMAND -> p.accentCommand
             MicState.LOADING, MicState.NEEDS_PERMISSION -> p.statusWarning
             MicState.ERROR -> p.statusError
-            MicState.IDLE -> p.borderControl
+            MicState.IDLE -> if (translating) p.accentTranslate else p.borderControl
         }
 
         // Matte circle fill

@@ -18,7 +18,8 @@ required-features = ["bindgen"]
 bindgen = ["uniffi/cli"]
 
 [dependencies]
-# No Bergamot or OpenCC (plan G10).
-talktype-engine = { path = "../talktype-engine", default-features = false }
+# Bergamot translation (OpenCC is stubbed out on Android: see talktype-mt).
+talktype-engine = { path = "../talktype-engine" }
 talktype-core = { path = "../talktype-core" }
+talktype-models = { path = "../talktype-models", default-features = false }
 uniffi = "0.33"

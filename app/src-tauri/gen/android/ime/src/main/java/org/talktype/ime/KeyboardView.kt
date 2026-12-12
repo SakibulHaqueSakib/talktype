@@ -43,6 +43,8 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
         fun onOpenApp()
         fun onSwitchKeyboard()
         fun onLayer(l: Layer)
+        fun onTranslateToggle()
+        fun onTranslateTarget(anchor: View)
     }
 
     private val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -59,6 +61,9 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
     var langChip = "EN"
     private var committed = ""
     private var tentative = ""
+    private var original = ""
+    var translation = TranslationState()
+        private set
     private var level = 0f
     private var shift = 0 // 0 off, 1 once, 2 caps lock
 
@@ -95,6 +100,7 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
             floatingView?.setMeta(langChip, enterLabel)
             floatingView?.setMicState(micState, micLabel)
             floatingView?.setPreview(committed, tentative)
+            floatingView?.setTranslation(translation, original)
             requestLayout()
         } else {
             rebuild()
@@ -124,6 +130,27 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
         row.removeView(previous)
         vu = null
         row.addView(micPadView(), params)
+    }
+
+    /** Translation on/off, the target and which packs are downloaded: the bar and the preview follow. */
+    fun setTranslation(state: TranslationState) {
+        if (translation == state) return
+        val barChanged = translation.on != state.on || translation.target != state.target || translation.missing != state.missing
+        translation = state
+        if (isFloating && floatingView != null) {
+            floatingView?.setTranslation(state, original)
+        } else if (barChanged && commandTouch?.active != true) {
+            rebuild()
+        } else {
+            preview?.let { renderPreview(it) }
+        }
+    }
+
+    /** The source-language text of the segment just translated (translation mode's first preview line). */
+    fun setOriginal(text: String) {
+        original = text
+        if (isFloating && floatingView != null) floatingView?.setTranslation(translation, original)
+        else preview?.let { renderPreview(it) }
     }
 
     fun setPreview(committedText: String, tentativeText: String) {
@@ -228,6 +255,7 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
                 setMicState(micState, micLabel)
                 setLevel(level)
                 setPreview(committed, tentative)
+                setTranslation(translation, original)
             }
             floatingView = fv
             addView(fv, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -284,9 +312,13 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
         bar1.addView(gearKey(), LinearLayout.LayoutParams(d(48f), d(48f)).apply { marginEnd = d(4f) })
         bar1.addView(utilKey("⌨︎", "Switch keyboard") { listener.onSwitchKeyboard() }, LinearLayout.LayoutParams(d(48f), d(48f)))
 
+        // Translation row: switch + target chip (docked panel; the floating card has the same)
+        val barT = translateBar(context, look, translation, { listener.onTranslateToggle() }, { listener.onTranslateTarget(it) })
+        col.addView(barT, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(48f)).apply { topMargin = d(6f) })
+
         // Bar 2: preview strip
-        val bengali = BENGALI.containsMatchIn(committed + tentative)
-        val stripH = if (bengali) 72f else 60f
+        val bengali = BENGALI.containsMatchIn(committed + tentative + original)
+        val stripH = if (bengali || translation.on) 72f else 60f
         val bar2 = row(stripH, col)
         val tv = TextView(context).apply {
             maxLines = 2
@@ -298,8 +330,11 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
             setLineSpacing(maxOf(0f, context.dpf(lh) - (fm.descent - fm.ascent + fm.leading)), 1f)
             background = GradientDrawable().apply {
                 setColor(p.bgRecessed); cornerRadius = context.dpf(Tokens.RADIUS_MD)
-                setStroke(maxOf(1, context.dpf(look.border).toInt()), p.borderSubtle)
+                // plan-ui: translating gets the Bridge Teal frame (warning amber while the pack is missing)
+                val stroke = when { translation.missing -> p.statusWarning; translation.on -> p.accentTranslate; else -> p.borderSubtle }
+                setStroke(maxOf(1, context.dpf(if (translation.on) look.borderState else look.border).toInt()), stroke)
             }
+            if (translation.missing) { isClickable = true; setOnClickListener { listener.onOpenApp() } }
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE // no spoken echo into an open mic (plan-ui §7)
         }
         preview = tv
@@ -402,7 +437,8 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
     private fun micPadView(): View {
         val p = look.p
         val listening = micState == MicState.LISTENING
-        val warn = micState == MicState.NEEDS_PERMISSION
+        val packMissing = translation.missing && micState == MicState.IDLE
+        val warn = micState == MicState.NEEDS_PERMISSION || packMissing
         val err = micState == MicState.ERROR
         val outline = when {
             listening -> p.accentRecord
@@ -432,7 +468,8 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
             MicState.COMMAND -> { title = "COMMAND"; sub = "Release to run" }
             MicState.NEEDS_PERMISSION -> { title = "⚠ MIC OFF"; sub = "Tap to allow microphone" }
             MicState.ERROR -> { title = "⚠ ERROR"; sub = micLabel.ifEmpty { "Tap to retry" } }
-            MicState.IDLE -> { title = "Tap to Speak"; sub = "On-device · private" }
+            MicState.IDLE -> if (packMissing) { title = "⚠ PACK MISSING"; sub = "Download in TalkType" }
+                else { title = "Tap to Speak"; sub = if (translation.on) "EN → ${translation.target.chip} · on-device" else "On-device · private" }
         }
         val accent = if (listening) p.accentRecord else p.textPrimary
         if (listening) {
@@ -457,7 +494,7 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
     }
 
     private fun renderPreview(tv: TextView) {
-        tv.text = formatPreviewText(look, committed, tentative, micState, langChip)
+        tv.text = formatPreviewText(look, committed, tentative, micState, langChip, translation = translation, original = original)
     }
 
     // ---------------------------------------------------------------- Layer 2

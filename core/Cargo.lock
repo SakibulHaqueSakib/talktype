@@ -2116,6 +2116,7 @@ version = "0.1.0"
 dependencies = [
  "talktype-core",
  "talktype-engine",
+ "talktype-models",
  "uniffi",
 ]
 
