@@ -1,0 +1,199 @@
+# Model artifact ledger. Detailed training-data review remains tracked by gate G10.
+
+[[artifact]]
+id = "silero-vad"
+source = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+revision = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+weights = "MIT"
+code = "MIT (Silero) and Apache-2.0 (sherpa-onnx)"
+training_data = "Silero reports a multilingual, multi-domain corpus."
+duties = "Include the upstream copyright and MIT licence."
+attribution = "Silero Team"
+files = ["silero_vad.onnx sha256:9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"]
+
+[[artifact]]
+id = "punct47"
+source = "https://huggingface.co/1-800-BAD-CODE/punct_cap_seg_47_language"
+revision = "1b9d51fc7989ebc61e844d407d9dadd08ff4ba28"
+weights = "Apache-2.0"
+code = "Apache-2.0"
+training_data = "Multilingual punctuation and true-casing corpus. See the pinned upstream model card for provenance."
+duties = "Include the Apache-2.0 licence and the upstream notices. Identify modifications."
+attribution = "1-800-BAD-CODE"
+files = ["model.int8.onnx sha256:d926302fffd0d52b52a12f37c0098b331d7d57f3fd19e014cd54231ebd30e543", "vocab.tsv sha256:21a3fc4113365709d41f0c2a27ea210ba2f393000c8d3e499ede80578b9a8bc6"]
+
+[[artifact]]
+id = "sherpa-onnx-online-punct-en-2024-08-06"
+source = "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-online-punct-en-2024-08-06.tar.bz2"
+revision = "2024-08-06"
+weights = "Apache-2.0"
+code = "Apache-2.0"
+training_data = "Edge-Punct-Casing English data. See the upstream project and model documentation."
+duties = "Include the Apache-2.0 licence and the upstream notices. Identify modifications."
+attribution = "k2-fsa and Edge-Punct-Casing contributors"
+files = ["bpe.vocab sha256:e118b7ad88c54db562517df49e1cffd4836d166c34fb190fd311d7f34eb238f5", "model.int8.onnx sha256:9d611f445fe4a46186080fe161be6059d87d72eb88d3a8cb00c1a06e83a6067e"]
+
+[[artifact]]
+id = "sherpa-onnx-streaming-zipformer-en-2023-06-21"
+source = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-21.tar.bz2"
+revision = "2023-06-21"
+weights = "Apache-2.0"
+code = "Apache-2.0"
+training_data = "LibriSpeech and GigaSpeech."
+duties = "Include the Apache-2.0 licence and the upstream notices. Identify modifications."
+attribution = "k2-fsa sherpa-onnx contributors"
+files = ["tokens.txt sha256:49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb", "encoder-epoch-99-avg-1.int8.onnx sha256:32c98281c7bd8b63e3e142d007251b37f120572e8fdea9a4f5a79ce22b10ec4f", "decoder-epoch-99-avg-1.onnx sha256:9da02b77cb08826756ec6a88635f35a40374e4164e7c6359121a9145958a6ceb", "joiner-epoch-99-avg-1.int8.onnx sha256:831477d390e59a61f1b6a6f763b9903e6c6366ff6034f1ddba613be82637122f"]
+
+[[artifact]]
+id = "sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09"
+source = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09.tar.bz2"
+revision = "2026-02-09"
+weights = "Apache-2.0"
+code = "Apache-2.0"
+training_data = "Vosk Bengali model. Detailed corpus provenance is pending G10 review."
+duties = "Include the Apache-2.0 licence and the upstream notices. Identify modifications."
+attribution = "k2-fsa sherpa-onnx contributors"
+files = ["tokens.txt sha256:6f3a4d64d7da07e7dd7f3fd679e07607be3ec149d1b807726dbb8bbcc80a9fe1", "encoder.onnx sha256:779f2412d6fa56f76be9fe71349cdf3edd10434ae9b1fc5e49834fb904320516", "decoder.onnx sha256:fc03e8ca154593b95748198a56de115d4e6048d97c41692f93dfefb05f3693b4", "joiner.onnx sha256:1df7319f4f9c36d7130cacaf629e1d52e904070e7a14bca9d4f209edeb162da6"]
+
+[[artifact]]
+id = "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8"
+source = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8.tar.bz2"
+revision = "180m-flash"
+weights = "CC-BY-4.0"
+code = "Apache-2.0"
+training_data = "Multilingual ASR and translation data documented in NVIDIA’s Canary-180m-flash card."
+duties = "Credit NVIDIA, link CC-BY-4.0, and indicate changes."
+attribution = "NVIDIA (Canary), k2-fsa (sherpa-onnx conversion)"
+files = ["tokens.txt sha256:2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77", "encoder.int8.onnx sha256:7a75b4e2a5857a6dcc0819503bbe3fad66943db4a3ccf21d3f27c633667d303f", "decoder.int8.onnx sha256:e41a2ab9c0c2fe81a1e8ade5a45fb02a74bc4db7d1f91b89a54a25e2cf79cba2"]
+
+[[artifact]]
+id = "zipformer-30m-es-rioplatense-streaming"
+source = "https://huggingface.co/surus-ai/zipformer-30m-es-rioplatense-streaming/tree/6a6d7bfe214ae13c634bd6c5d6aea75ca4650754"
+revision = "6a6d7bfe214ae13c634bd6c5d6aea75ca4650754"
+weights = "Apache-2.0"
+code = "Apache-2.0"
+training_data = "Rioplatense Spanish. See the pinned Surus model card."
+duties = "Include the Apache-2.0 licence and the upstream notices. Identify modifications."
+attribution = "Surus AI"
+files = ["tokens.txt sha256:8a66d52395bf6758b7236d684b602ab1f78fdfe0e8f82b53fbff656881a12026", "encoder.int8.onnx sha256:e8210ffd60304d36ada64edad06bdf84034d9e50ef4db0a57957d936b37f1825", "decoder.int8.onnx sha256:6d5bddd89178d8bc7fdb0445c2cc6de1d38280cba5f64beaff30f142d2c171cd", "joiner.int8.onnx sha256:c75462936fdacc6432d1c8a1df7f3b38ebc477aafec4cfbe61b9458cc98e2a0e"]
+
+[[artifact]]
+id = "sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12"
+source = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12.tar.bz2"
+revision = "2023-12-12"
+weights = "Apache-2.0"
+code = "Apache-2.0"
+training_data = "Multi-domain Simplified Chinese. Detailed corpus provenance is pending G10 review."
+duties = "Include the Apache-2.0 licence and the upstream notices. Identify modifications."
+attribution = "k2-fsa sherpa-onnx contributors"
+files = ["tokens.txt sha256:6722bd1585f46f84456b29c3550a343a3cc375b971645773c02ed8e0b4e2405c", "encoder-epoch-20-avg-1-chunk-16-left-128.int8.onnx sha256:1870fad66d2d7b0d9ea8045859ddd32621d505d363b3242a9de13183809751cb", "decoder-epoch-20-avg-1-chunk-16-left-128.onnx sha256:67d37eedeb20aca87ea41682849649c174601b45e3dbdf16c2170de7f3b4b89d", "joiner-epoch-20-avg-1-chunk-16-left-128.int8.onnx sha256:7c00afc5450290d0e0df2bda461a20c6891110b9f111291396ed57559db8b4e9"]
+
+[[artifact]]
+id = "sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16"
+source = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2"
+revision = "2023-02-16"
+weights = "Apache-2.0"
+code = "Apache-2.0"
+training_data = "Chinese–English bilingual corpus. Detailed corpus provenance is pending G10 review."
+duties = "Include the Apache-2.0 licence and the upstream notices. Identify modifications."
+attribution = "k2-fsa sherpa-onnx contributors"
+files = ["tokens.txt sha256:a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3", "encoder-epoch-99-avg-1.int8.onnx sha256:db6f51551762e40e549166fe041ea3e45464370b595e9ad23f06478ec3794fbb", "decoder-epoch-99-avg-1.onnx sha256:89be509a83175261695bdef5fd1c7b9ab1129a663d1284e7ba9f8507b21e0906", "joiner-epoch-99-avg-1.int8.onnx sha256:bdda356d6f9b8c2d7cee9ee0e26075fa537490f7fd06520be408d287073667b9"]
+
+[[artifact]]
+id = "sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en"
+source = "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en/tree/86931b152d37c908528b44d30b431c24a19770da"
+revision = "86931b152d37c908528b44d30b431c24a19770da"
+weights = "Unstated"
+code = "Apache-2.0"
+training_data = "Mandarin, Cantonese and English, per upstream model name. Training data unconfirmed."
+duties = "Local development only. Redistribution requires confirmation at gate G4."
+attribution = "csukuangfj sherpa-onnx conversion (upstream rights unconfirmed)"
+files = ["tokens.txt sha256:45b31504211675dd52aa88f998a6f6161703a2834e86760c1cda645a22538085", "encoder.int8.onnx sha256:6047a644b41b236d9d8e89e3b94ef39d1b7037daab028131b722ca52e10b0357", "decoder.int8.onnx sha256:545427acf508452b7d89969be082c8128c681e3432ff43aef09f6159f4b61a7e"]
+
+[[artifact]]
+id = "mt-en-es"
+source = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models/records"
+revision = "2.1"
+weights = "MPL-2.0"
+code = "MPL-2.0 (Bergamot)"
+training_data = "Parallel corpora documented by the Firefox Translations training pipeline. Detailed pair provenance is pending G10 review."
+duties = "Include MPL-2.0 notices and make corresponding covered source available when distributing."
+attribution = "Mozilla and Firefox Translations contributors"
+files = ["lex.50.50.enes.s2t.bin sha256:7d51237c0a07027dcd61643cfbbb0f8c48597d19907ef53d2cae9d6bec2cf25c", "model.enes.intgemm.alphas.bin sha256:3b1c399511c01c84c36fae5c0524df44096288efdc8236e182b5c97d7ad2244c", "vocab.enes.spm sha256:5ae254fa9b15aa182e70fd2a6186b1333c63a29a48043a9224c6aa4fcac058ad"]
+
+[[artifact]]
+id = "mt-es-en"
+source = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models/records"
+revision = "2.0"
+weights = "MPL-2.0"
+code = "MPL-2.0 (Bergamot)"
+training_data = "Parallel corpora documented by the Firefox Translations training pipeline. Detailed pair provenance is pending G10 review."
+duties = "Include MPL-2.0 notices and make corresponding covered source available when distributing."
+attribution = "Mozilla and Firefox Translations contributors"
+files = ["lex.50.50.esen.s2t.bin sha256:e2610211d3b9577d012638fe7e7e74ed7b4b708ce96b9e792e67c282a6492daa", "model.esen.intgemm.alphas.bin sha256:4aed7734152ae0045d1a69ae49c86cfda18f53c61f90e95e1d1de1c7c7c3b033", "vocab.esen.spm sha256:5ae254fa9b15aa182e70fd2a6186b1333c63a29a48043a9224c6aa4fcac058ad"]
+
+[[artifact]]
+id = "mt-en-bn"
+source = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models/records"
+revision = "1.0"
+weights = "MPL-2.0"
+code = "MPL-2.0 (Bergamot)"
+training_data = "Parallel corpora documented by the Firefox Translations training pipeline. Detailed pair provenance is pending G10 review."
+duties = "Include MPL-2.0 notices and make corresponding covered source available when distributing."
+attribution = "Mozilla and Firefox Translations contributors"
+files = ["lex.50.50.enbn.s2t.bin sha256:74ad4234a0a9cf57b21d99b34fefc14f7c731d7e76da7940eb0155c13a234b5e", "model.enbn.intgemm.alphas.bin sha256:b63c8d5f8fdc1fcb8bbb2d20c751faab94af67ee1822427665119c93a11f6596", "vocab.enbn.spm sha256:8895bebb290adc2a5ef46710d81be13d341883a8c6c233e0c060f968df0deef4"]
+
+[[artifact]]
+id = "mt-bn-en"
+source = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models/records"
+revision = "1.0"
+weights = "MPL-2.0"
+code = "MPL-2.0 (Bergamot)"
+training_data = "Parallel corpora documented by the Firefox Translations training pipeline. Detailed pair provenance is pending G10 review."
+duties = "Include MPL-2.0 notices and make corresponding covered source available when distributing."
+attribution = "Mozilla and Firefox Translations contributors"
+files = ["lex.50.50.bnen.s2t.bin sha256:aea901a6bd8722962551c0349b8570af684444028b62bbff465be9931e6e9800", "model.bnen.intgemm.alphas.bin sha256:14c1d9e92918e8d04cb0ed351ae386c3b5d5c62a6dc601d9515f4c7e6c2a3a56", "vocab.bnen.spm sha256:8a6a4de992ccd47bae4227ec6420866374137d6cc88ed6e8b2f16b36322a9d37"]
+
+[[artifact]]
+id = "mt-en-zh-Hans"
+source = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models/records"
+revision = "2.2"
+weights = "MPL-2.0"
+code = "MPL-2.0 (Bergamot)"
+training_data = "Parallel corpora documented by the Firefox Translations training pipeline. Detailed pair provenance is pending G10 review."
+duties = "Include MPL-2.0 notices and make corresponding covered source available when distributing."
+attribution = "Mozilla and Firefox Translations contributors"
+files = ["lex.50.50.enzh.s2t.bin sha256:4a5e5827788060f1d718a8132b69440929387514a045796e9b77f935db68c055", "model.enzh.intgemm.alphas.bin sha256:4e5accc141373565ddc8fa1565bceaa8d0c3482a82cab8131c719ebcc6c2157c", "srcvocab.enzh.spm sha256:bd9b65504acc6d9726dd281f7defc2adb7c2c22d0688fe2f84697de25197c8c5", "trgvocab.enzh.spm sha256:aded6993c36e440284d11cec3f6b8aef9c0e43188a772d80be342a713adf223d"]
+
+[[artifact]]
+id = "mt-zh-Hans-en"
+source = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models/records"
+revision = "2.0"
+weights = "MPL-2.0"
+code = "MPL-2.0 (Bergamot)"
+training_data = "Parallel corpora documented by the Firefox Translations training pipeline. Detailed pair provenance is pending G10 review."
+duties = "Include MPL-2.0 notices and make corresponding covered source available when distributing."
+attribution = "Mozilla and Firefox Translations contributors"
+files = ["lex.50.50.zhen.s2t.bin sha256:cdcad3592dc2bc4676c34c4d37203f7649ee989195cf083cbb60f1ea011f976b", "model.zhen.intgemm.alphas.bin sha256:3535442962ec8f4a553cc19b206befcac689ee9cddaea44fa91e21527fc30ac2", "vocab.zhen.spm sha256:dff594318ab7d8b7b60b844ab98ebe6b932ae8045fab15235404c787715965b3"]
+
+[[artifact]]
+id = "mt-en-zh-Hant"
+source = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models/records"
+revision = "2.0"
+weights = "MPL-2.0"
+code = "MPL-2.0 (Bergamot)"
+training_data = "Parallel corpora documented by the Firefox Translations training pipeline. Detailed pair provenance is pending G10 review."
+duties = "Include MPL-2.0 notices and make corresponding covered source available when distributing."
+attribution = "Mozilla and Firefox Translations contributors"
+files = ["lex.50.50.enzh.s2t.bin sha256:d891404d1436a7334df12539fe30a26f9e9f2b80bd42fdb8b5f8849e8a1e942b", "model.enzh.intgemm.alphas.bin sha256:559ab90d723a58c1f1e2ab7cc12137bc667af5ba3e325e3eb30b5cdc930db520", "srcvocab.enzh.spm sha256:2266df70492162a249ab1c0154f929bd6098b246544c666c1a0d5a24dde7d2ea", "trgvocab.enzh.spm sha256:22b91a4436d70b91ab8777c677252ab5fae2bc284d71f977df5206c110e3444c"]
+
+[[artifact]]
+id = "mt-zh-Hant-en"
+source = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models/records"
+revision = "2.0"
+weights = "MPL-2.0"
+code = "MPL-2.0 (Bergamot)"
+training_data = "Parallel corpora documented by the Firefox Translations training pipeline. Detailed pair provenance is pending G10 review."
+duties = "Include MPL-2.0 notices and make corresponding covered source available when distributing."
+attribution = "Mozilla and Firefox Translations contributors"
+files = ["lex.50.50.zhen.s2t.bin sha256:aa7daf6cfc85c0cd2c10e2944d66f6da55497c9c6408789f3adfded4074c2fb1", "model.zhen.intgemm.alphas.bin sha256:0aee91790894458f5d367551f6edcd4c9cb97852c34f221bcbf9f4701ebcf0cd", "srcvocab.zhen.spm sha256:5cc6a76611dbf86219f109141533606b15ecb34eee83673bb86b2c16b14734db", "trgvocab.zhen.spm sha256:7bf002db37c10d3b114cc5588d7fdcb16c57d0fd1e2c34354c22cc9f0b6c3c29"]

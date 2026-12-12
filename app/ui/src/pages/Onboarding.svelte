@@ -1,10 +1,11 @@
-<!-- First run (plan-ui §4.8): languages → setup → 20-second tryout. No account, no network. -->
+<!-- First run (plan-ui §4.8): languages → setup → 20-second tryout. No account. -->
 <script lang="ts">
   import { api } from "../lib/api";
-  import { app, navigate, onAndroid, saveSettings } from "../lib/app.svelte";
+  import { app, downloadModels, navigate, onAndroid, saveSettings } from "../lib/app.svelte";
   import KeyboardSetup from "../lib/KeyboardSetup.svelte";
   import Icon from "../lib/Icon.svelte";
   import { LANGS, lang, missingPacks, requiredPacks, translationAvailable } from "../lib/langs";
+  import { formatBytes } from "../lib/util";
   import Logo from "../lib/Logo.svelte";
 
   const step = $derived(app.onboardingStep);
@@ -13,21 +14,23 @@
   let reverse = $state(false);
   let mic = $state<"idle" | "ok" | "denied">("idle");
 
-  const installed = $derived(new Set(app.models.flatMap((m) => [m.id, ...m.packs])));
+  const script = $derived(s.mandarinScript === "system" ? app.platform.defaultMandarinScript : s.mandarinScript);
   const wanted = $derived.by(() => {
-    const packs = requiredPacks(target ? "translation" : "dictation", s.sourceLang, target || null);
-    if (target && reverse) packs.push(...requiredPacks("translation", target, s.sourceLang));
+    const packs = requiredPacks(app.models, target ? "translation" : "dictation", s.sourceLang, target || null, script);
+    if (target && reverse) packs.push(...requiredPacks(app.models, "translation", target, s.sourceLang, script));
     const seen = new Set<string>();
     return packs.filter((p) => !seen.has(p.id) && seen.add(p.id));
   });
-  const todo = $derived(missingPacks(wanted, installed));
-  const totalMb = $derived(todo.reduce((a, p) => a + p.mb, 0));
+  const todo = $derived(missingPacks(wanted));
+  const downloadBytes = $derived(todo.reduce((a, p) => a + p.downloadBytes, 0));
+  const speechUnavailable = (code: string) => app.models.some((p) => p.id === `asr-${code}` && !p.installed && !p.downloadBytes && p.unavailable.length);
 
   const go = (n: number) => navigate(`onboarding/${n}`);
   const heading = (node: HTMLElement) => node.focus();
 
   async function next1() {
     await saveSettings(target ? { mode: "translation", targetLang: target } : { mode: "dictation" });
+    if (downloadBytes) void downloadModels(todo);
     go(2);
   }
   async function askMic() {
@@ -68,7 +71,7 @@
         <legend>I speak</legend>
         <div class="seg wrapseg">
           {#each LANGS as l}
-            <label><input type="radio" name="spoken" checked={s.sourceLang === l.code} onchange={() => { saveSettings({ sourceLang: l.code }); if (target === l.code) target = ""; }} /><span><span class="mono">{l.iso}</span>&nbsp;<span lang={l.tag}>{l.endonym}</span></span></label>
+            <label><input type="radio" name="spoken" checked={s.sourceLang === l.code} disabled={speechUnavailable(l.code)} onchange={() => { saveSettings({ sourceLang: l.code }); if (target === l.code) target = ""; }} /><span><span class="mono">{l.iso}</span>&nbsp;<span lang={l.tag}>{l.endonym}</span>{#if speechUnavailable(l.code)} · unavailable{/if}</span></label>
           {/each}
         </div>
       </fieldset>
@@ -87,15 +90,16 @@
       <div class="breakdown" aria-live="polite">
         <span class="caption">{todo.length ? "Needs" : "Everything for this choice is installed."}</span>
         {#if todo.length}
-          <span>{todo.map((p) => `${p.label} (~${p.mb} MB)`).join(" + ")} = <strong class="mono">~{totalMb} MB</strong></span>
+          <span>{todo.map((p) => p.label).join(" + ")}</span>
+          {#each todo.flatMap((p) => p.unavailable) as reason}<span class="caption">{reason}</span>{/each}
         {/if}
       </div>
 
       <div class="cluster">
-        <button class="btn primary" onclick={next1}>Download &amp; Continue<Icon name="arrowRight" size={16} /></button>
+        <button class="btn primary" onclick={next1}>{downloadBytes ? `Download ${formatBytes(downloadBytes)} & continue` : "Continue"}<Icon name="arrowRight" size={16} /></button>
         <button class="btn ghost" aria-disabled="true" aria-describedby="imp-n"><Icon name="upload" size={16} />Import Offline Pack (.ttpack)…</button>
       </div>
-      <p class="caption" id="imp-n">Your choice is saved. Downloads and pack import arrive with the model catalogue.</p>
+      <p class="caption" id="imp-n">Offline pack import is unavailable.</p>
     </section>
   {:else if step === 2}
     <section class="card stack" aria-labelledby="h2">

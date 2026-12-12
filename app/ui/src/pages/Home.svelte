@@ -10,8 +10,8 @@
   const s = $derived(app.settings);
   const running = $derived(app.session.kind !== "idle");
   const translating = $derived(s.mode === "translation");
-  const installed = $derived(new Set(app.models.flatMap((m) => [m.id, ...m.packs])));
-  const need = $derived(missingPacks(requiredPacks(s.mode, s.sourceLang, translating ? s.targetLang : null), installed));
+  const script = $derived(s.mandarinScript === "system" ? app.platform.defaultMandarinScript : s.mandarinScript);
+  const need = $derived(missingPacks(requiredPacks(app.models, s.mode, s.sourceLang, translating ? s.targetLang : null, script)));
   const stateLabel = $derived(
     {
       idle: "Ready",

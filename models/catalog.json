@@ -1,0 +1,698 @@
+{
+  "schema": 1,
+  "packs": {
+    "core": "Core shared pack",
+    "asr-en": "English speech",
+    "asr-bn": "Bengali speech",
+    "asr-es": "Spanish speech",
+    "asr-zh": "Mandarin speech",
+    "asr-yue": "Cantonese speech",
+    "mt-en-es": "English → Spanish",
+    "mt-es-en": "Spanish → English",
+    "mt-en-bn": "English → Bengali",
+    "mt-bn-en": "Bengali → English",
+    "mt-en-zh-Hans": "English → Mandarin (Simplified)",
+    "mt-zh-Hans-en": "Mandarin (Simplified) → English",
+    "mt-en-zh-Hant": "English → Mandarin (Traditional)",
+    "mt-zh-Hant-en": "Mandarin (Traditional) → English"
+  },
+  "artifacts": [
+    {
+      "id": "silero-vad",
+      "version": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+      "name": "Voice activity detection",
+      "pack": "core",
+      "licence": "MIT",
+      "attribution": "Silero Team",
+      "ledger": "silero-vad",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "silero_vad.onnx",
+          "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+          "size": 643854,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+        }
+      ]
+    },
+    {
+      "id": "punct47",
+      "version": "1b9d51fc7989ebc61e844d407d9dadd08ff4ba28",
+      "name": "Multilingual punctuation",
+      "pack": "core",
+      "licence": "Apache-2.0",
+      "attribution": "1-800-BAD-CODE",
+      "ledger": "punct47",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "model.int8.onnx",
+          "sha256": "d926302fffd0d52b52a12f37c0098b331d7d57f3fd19e014cd54231ebd30e543",
+          "size": 58702685,
+          "hosted": false,
+          "url": "https://github.com/SakibulHaqueSakib/talktype/releases/download/models-v1/model.int8.onnx"
+        },
+        {
+          "name": "vocab.tsv",
+          "sha256": "21a3fc4113365709d41f0c2a27ea210ba2f393000c8d3e499ede80578b9a8bc6",
+          "size": 2310731,
+          "hosted": false,
+          "url": "https://github.com/SakibulHaqueSakib/talktype/releases/download/models-v1/vocab.tsv"
+        }
+      ],
+      "legacyPath": "punct47",
+      "reason": "pending upload"
+    },
+    {
+      "id": "sherpa-onnx-online-punct-en-2024-08-06",
+      "version": "2024-08-06",
+      "name": "English punctuation (development alternative)",
+      "pack": "core",
+      "licence": "Apache-2.0",
+      "attribution": "k2-fsa and Edge-Punct-Casing contributors",
+      "ledger": "sherpa-onnx-online-punct-en-2024-08-06",
+      "available": true,
+      "required": false,
+      "files": [
+        {
+          "name": "bpe.vocab",
+          "sha256": "e118b7ad88c54db562517df49e1cffd4836d166c34fb190fd311d7f34eb238f5",
+          "size": 149430,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-online-punct-en-2024-08-06.tar.bz2",
+          "member": "sherpa-onnx-online-punct-en-2024-08-06/bpe.vocab"
+        },
+        {
+          "name": "model.int8.onnx",
+          "sha256": "9d611f445fe4a46186080fe161be6059d87d72eb88d3a8cb00c1a06e83a6067e",
+          "size": 7490500,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-online-punct-en-2024-08-06.tar.bz2",
+          "member": "sherpa-onnx-online-punct-en-2024-08-06/model.int8.onnx"
+        }
+      ],
+      "legacyPath": "sherpa-onnx-online-punct-en-2024-08-06"
+    },
+    {
+      "id": "sherpa-onnx-streaming-zipformer-en-2023-06-21",
+      "version": "2023-06-21",
+      "name": "English speech",
+      "pack": "asr-en",
+      "licence": "Apache-2.0",
+      "attribution": "k2-fsa sherpa-onnx contributors",
+      "ledger": "sherpa-onnx-streaming-zipformer-en-2023-06-21",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "tokens.txt",
+          "sha256": "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
+          "size": 5048,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-21.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-en-2023-06-21/tokens.txt"
+        },
+        {
+          "name": "encoder-epoch-99-avg-1.int8.onnx",
+          "sha256": "32c98281c7bd8b63e3e142d007251b37f120572e8fdea9a4f5a79ce22b10ec4f",
+          "size": 187823992,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-21.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-en-2023-06-21/encoder-epoch-99-avg-1.int8.onnx"
+        },
+        {
+          "name": "decoder-epoch-99-avg-1.onnx",
+          "sha256": "9da02b77cb08826756ec6a88635f35a40374e4164e7c6359121a9145958a6ceb",
+          "size": 2092566,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-21.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-en-2023-06-21/decoder-epoch-99-avg-1.onnx"
+        },
+        {
+          "name": "joiner-epoch-99-avg-1.int8.onnx",
+          "sha256": "831477d390e59a61f1b6a6f763b9903e6c6366ff6034f1ddba613be82637122f",
+          "size": 259335,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-21.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-en-2023-06-21/joiner-epoch-99-avg-1.int8.onnx"
+        }
+      ],
+      "legacyPath": "sherpa-onnx-streaming-zipformer-en-2023-06-21"
+    },
+    {
+      "id": "sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09",
+      "version": "2026-02-09",
+      "name": "Bengali speech",
+      "pack": "asr-bn",
+      "licence": "Apache-2.0",
+      "attribution": "k2-fsa sherpa-onnx contributors",
+      "ledger": "sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "tokens.txt",
+          "sha256": "6f3a4d64d7da07e7dd7f3fd679e07607be3ec149d1b807726dbb8bbcc80a9fe1",
+          "size": 6252,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09/tokens.txt"
+        },
+        {
+          "name": "encoder.onnx",
+          "sha256": "779f2412d6fa56f76be9fe71349cdf3edd10434ae9b1fc5e49834fb904320516",
+          "size": 90994145,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09/encoder.onnx"
+        },
+        {
+          "name": "decoder.onnx",
+          "sha256": "fc03e8ca154593b95748198a56de115d4e6048d97c41692f93dfefb05f3693b4",
+          "size": 2093080,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09/decoder.onnx"
+        },
+        {
+          "name": "joiner.onnx",
+          "sha256": "1df7319f4f9c36d7130cacaf629e1d52e904070e7a14bca9d4f209edeb162da6",
+          "size": 1026462,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09/joiner.onnx"
+        }
+      ],
+      "legacyPath": "sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09"
+    },
+    {
+      "id": "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8",
+      "version": "180m-flash",
+      "name": "Spanish speech",
+      "pack": "asr-es",
+      "licence": "CC-BY-4.0",
+      "attribution": "NVIDIA (Canary), k2-fsa (sherpa-onnx conversion)",
+      "ledger": "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "tokens.txt",
+          "sha256": "2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77",
+          "size": 53555,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8.tar.bz2",
+          "member": "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8/tokens.txt"
+        },
+        {
+          "name": "encoder.int8.onnx",
+          "sha256": "7a75b4e2a5857a6dcc0819503bbe3fad66943db4a3ccf21d3f27c633667d303f",
+          "size": 132678643,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8.tar.bz2",
+          "member": "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8/encoder.int8.onnx"
+        },
+        {
+          "name": "decoder.int8.onnx",
+          "sha256": "e41a2ab9c0c2fe81a1e8ade5a45fb02a74bc4db7d1f91b89a54a25e2cf79cba2",
+          "size": 74437848,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8.tar.bz2",
+          "member": "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8/decoder.int8.onnx"
+        }
+      ],
+      "legacyPath": "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8"
+    },
+    {
+      "id": "zipformer-30m-es-rioplatense-streaming",
+      "version": "6a6d7bfe214ae13c634bd6c5d6aea75ca4650754",
+      "name": "Spanish speech (development alternative)",
+      "pack": "asr-es",
+      "licence": "Apache-2.0",
+      "attribution": "Surus AI",
+      "ledger": "zipformer-30m-es-rioplatense-streaming",
+      "available": true,
+      "required": false,
+      "files": [
+        {
+          "name": "tokens.txt",
+          "sha256": "8a66d52395bf6758b7236d684b602ab1f78fdfe0e8f82b53fbff656881a12026",
+          "size": 5212,
+          "hosted": true,
+          "url": "https://huggingface.co/surus-ai/zipformer-30m-es-rioplatense-streaming/resolve/6a6d7bfe214ae13c634bd6c5d6aea75ca4650754/tokens.txt"
+        },
+        {
+          "name": "encoder.int8.onnx",
+          "sha256": "e8210ffd60304d36ada64edad06bdf84034d9e50ef4db0a57957d936b37f1825",
+          "size": 36069310,
+          "hosted": true,
+          "url": "https://huggingface.co/surus-ai/zipformer-30m-es-rioplatense-streaming/resolve/6a6d7bfe214ae13c634bd6c5d6aea75ca4650754/encoder.int8.onnx"
+        },
+        {
+          "name": "decoder.int8.onnx",
+          "sha256": "6d5bddd89178d8bc7fdb0445c2cc6de1d38280cba5f64beaff30f142d2c171cd",
+          "size": 540688,
+          "hosted": true,
+          "url": "https://huggingface.co/surus-ai/zipformer-30m-es-rioplatense-streaming/resolve/6a6d7bfe214ae13c634bd6c5d6aea75ca4650754/decoder.int8.onnx"
+        },
+        {
+          "name": "joiner.int8.onnx",
+          "sha256": "c75462936fdacc6432d1c8a1df7f3b38ebc477aafec4cfbe61b9458cc98e2a0e",
+          "size": 259417,
+          "hosted": true,
+          "url": "https://huggingface.co/surus-ai/zipformer-30m-es-rioplatense-streaming/resolve/6a6d7bfe214ae13c634bd6c5d6aea75ca4650754/joiner.int8.onnx"
+        }
+      ],
+      "legacyPath": "zipformer-30m-es-rioplatense-streaming"
+    },
+    {
+      "id": "sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12",
+      "version": "2023-12-12",
+      "name": "Mandarin speech",
+      "pack": "asr-zh",
+      "licence": "Apache-2.0",
+      "attribution": "k2-fsa sherpa-onnx contributors",
+      "ledger": "sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "tokens.txt",
+          "sha256": "6722bd1585f46f84456b29c3550a343a3cc375b971645773c02ed8e0b4e2405c",
+          "size": 18626,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12/tokens.txt"
+        },
+        {
+          "name": "encoder-epoch-20-avg-1-chunk-16-left-128.int8.onnx",
+          "sha256": "1870fad66d2d7b0d9ea8045859ddd32621d505d363b3242a9de13183809751cb",
+          "size": 70109350,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12/encoder-epoch-20-avg-1-chunk-16-left-128.int8.onnx"
+        },
+        {
+          "name": "decoder-epoch-20-avg-1-chunk-16-left-128.onnx",
+          "sha256": "67d37eedeb20aca87ea41682849649c174601b45e3dbdf16c2170de7f3b4b89d",
+          "size": 5165083,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12/decoder-epoch-20-avg-1-chunk-16-left-128.onnx"
+        },
+        {
+          "name": "joiner-epoch-20-avg-1-chunk-16-left-128.int8.onnx",
+          "sha256": "7c00afc5450290d0e0df2bda461a20c6891110b9f111291396ed57559db8b4e9",
+          "size": 1033416,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12/joiner-epoch-20-avg-1-chunk-16-left-128.int8.onnx"
+        }
+      ],
+      "legacyPath": "sherpa-onnx-streaming-zipformer-multi-zh-hans-2023-12-12"
+    },
+    {
+      "id": "sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16",
+      "version": "2023-02-16",
+      "name": "Mandarin speech (development alternative)",
+      "pack": "asr-zh",
+      "licence": "Apache-2.0",
+      "attribution": "k2-fsa sherpa-onnx contributors",
+      "ledger": "sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16",
+      "available": true,
+      "required": false,
+      "files": [
+        {
+          "name": "tokens.txt",
+          "sha256": "a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3",
+          "size": 56317,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16/tokens.txt"
+        },
+        {
+          "name": "encoder-epoch-99-avg-1.int8.onnx",
+          "sha256": "db6f51551762e40e549166fe041ea3e45464370b595e9ad23f06478ec3794fbb",
+          "size": 42980793,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16/encoder-epoch-99-avg-1.int8.onnx"
+        },
+        {
+          "name": "decoder-epoch-99-avg-1.onnx",
+          "sha256": "89be509a83175261695bdef5fd1c7b9ab1129a663d1284e7ba9f8507b21e0906",
+          "size": 13877276,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16/decoder-epoch-99-avg-1.onnx"
+        },
+        {
+          "name": "joiner-epoch-99-avg-1.int8.onnx",
+          "sha256": "bdda356d6f9b8c2d7cee9ee0e26075fa537490f7fd06520be408d287073667b9",
+          "size": 3228485,
+          "hosted": true,
+          "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2",
+          "member": "sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16/joiner-epoch-99-avg-1.int8.onnx"
+        }
+      ],
+      "legacyPath": "sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16"
+    },
+    {
+      "id": "sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en",
+      "version": "86931b152d37c908528b44d30b431c24a19770da",
+      "name": "Cantonese speech",
+      "pack": "asr-yue",
+      "licence": "Unstated",
+      "attribution": "csukuangfj sherpa-onnx conversion (upstream rights unconfirmed)",
+      "ledger": "sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en",
+      "available": false,
+      "required": true,
+      "files": [
+        {
+          "name": "tokens.txt",
+          "sha256": "45b31504211675dd52aa88f998a6f6161703a2834e86760c1cda645a22538085",
+          "size": 81289,
+          "hosted": false
+        },
+        {
+          "name": "encoder.int8.onnx",
+          "sha256": "6047a644b41b236d9d8e89e3b94ef39d1b7037daab028131b722ca52e10b0357",
+          "size": 166362800,
+          "hosted": false
+        },
+        {
+          "name": "decoder.int8.onnx",
+          "sha256": "545427acf508452b7d89969be082c8128c681e3432ff43aef09f6159f4b61a7e",
+          "size": 72062549,
+          "hosted": false
+        }
+      ],
+      "legacyPath": "sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en",
+      "reason": "licence not confirmed, gate G4"
+    },
+    {
+      "id": "mt-en-es",
+      "version": "2.1",
+      "name": "English → Spanish",
+      "pack": "mt-en-es",
+      "licence": "MPL-2.0",
+      "attribution": "Mozilla and Firefox Translations contributors",
+      "ledger": "mt-en-es",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "lex.50.50.enes.s2t.bin",
+          "sha256": "7d51237c0a07027dcd61643cfbbb0f8c48597d19907ef53d2cae9d6bec2cf25c",
+          "size": 4198436,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/1834a61e-0331-4c4a-bbc0-dda02afa8188.bin"
+        },
+        {
+          "name": "model.enes.intgemm.alphas.bin",
+          "sha256": "3b1c399511c01c84c36fae5c0524df44096288efdc8236e182b5c97d7ad2244c",
+          "size": 31561787,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/a4ba0e94-16de-4058-9a44-5bbbbb3c8640.bin"
+        },
+        {
+          "name": "vocab.enes.spm",
+          "sha256": "5ae254fa9b15aa182e70fd2a6186b1333c63a29a48043a9224c6aa4fcac058ad",
+          "size": 816054,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/170634fd-511a-4a28-b723-0a1025c67feb.spm"
+        }
+      ],
+      "legacyPath": "mt/en_es"
+    },
+    {
+      "id": "mt-es-en",
+      "version": "2.0",
+      "name": "Spanish → English",
+      "pack": "mt-es-en",
+      "licence": "MPL-2.0",
+      "attribution": "Mozilla and Firefox Translations contributors",
+      "ledger": "mt-es-en",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "lex.50.50.esen.s2t.bin",
+          "sha256": "e2610211d3b9577d012638fe7e7e74ed7b4b708ce96b9e792e67c282a6492daa",
+          "size": 4636248,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/a55a9cf2-8a8c-4942-a528-91e93d081746.bin"
+        },
+        {
+          "name": "model.esen.intgemm.alphas.bin",
+          "sha256": "4aed7734152ae0045d1a69ae49c86cfda18f53c61f90e95e1d1de1c7c7c3b033",
+          "size": 31561787,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/d7256ea9-7731-4f15-866c-62998eef93b9.bin"
+        },
+        {
+          "name": "vocab.esen.spm",
+          "sha256": "5ae254fa9b15aa182e70fd2a6186b1333c63a29a48043a9224c6aa4fcac058ad",
+          "size": 816054,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/8695cc3d-7897-4c29-808b-bc983a93d1cd.spm"
+        }
+      ],
+      "legacyPath": "mt/es_en"
+    },
+    {
+      "id": "mt-en-bn",
+      "version": "1.0",
+      "name": "English → Bengali",
+      "pack": "mt-en-bn",
+      "licence": "MPL-2.0",
+      "attribution": "Mozilla and Firefox Translations contributors",
+      "ledger": "mt-en-bn",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "lex.50.50.enbn.s2t.bin",
+          "sha256": "74ad4234a0a9cf57b21d99b34fefc14f7c731d7e76da7940eb0155c13a234b5e",
+          "size": 3207488,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/e9b2433f-8399-4384-a6e6-6fd503486072.bin"
+        },
+        {
+          "name": "model.enbn.intgemm.alphas.bin",
+          "sha256": "b63c8d5f8fdc1fcb8bbb2d20c751faab94af67ee1822427665119c93a11f6596",
+          "size": 17141051,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/9a2075cf-632f-4ecb-80ab-3d35a0e400d3.bin"
+        },
+        {
+          "name": "vocab.enbn.spm",
+          "sha256": "8895bebb290adc2a5ef46710d81be13d341883a8c6c233e0c060f968df0deef4",
+          "size": 981226,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/63327f5f-9489-4757-a90a-a0f2b43f78e1.spm"
+        }
+      ],
+      "legacyPath": "mt/en_bn"
+    },
+    {
+      "id": "mt-bn-en",
+      "version": "1.0",
+      "name": "Bengali → English",
+      "pack": "mt-bn-en",
+      "licence": "MPL-2.0",
+      "attribution": "Mozilla and Firefox Translations contributors",
+      "ledger": "mt-bn-en",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "lex.50.50.bnen.s2t.bin",
+          "sha256": "aea901a6bd8722962551c0349b8570af684444028b62bbff465be9931e6e9800",
+          "size": 4793596,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/884d5a04-b0ff-4dc0-ba3d-efc1c57d1765.bin"
+        },
+        {
+          "name": "model.bnen.intgemm.alphas.bin",
+          "sha256": "14c1d9e92918e8d04cb0ed351ae386c3b5d5c62a6dc601d9515f4c7e6c2a3a56",
+          "size": 17141051,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/6c82adc9-494b-4224-89c5-ef33c10ea569.bin"
+        },
+        {
+          "name": "vocab.bnen.spm",
+          "sha256": "8a6a4de992ccd47bae4227ec6420866374137d6cc88ed6e8b2f16b36322a9d37",
+          "size": 981300,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/06c324a2-85e3-40ac-a03c-77cdb486a19c.spm"
+        }
+      ],
+      "legacyPath": "mt/bn_en"
+    },
+    {
+      "id": "mt-en-zh-Hans",
+      "version": "2.2",
+      "name": "English → Mandarin (Simplified)",
+      "pack": "mt-en-zh-Hans",
+      "licence": "MPL-2.0",
+      "attribution": "Mozilla and Firefox Translations contributors",
+      "ledger": "mt-en-zh-Hans",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "lex.50.50.enzh.s2t.bin",
+          "sha256": "4a5e5827788060f1d718a8132b69440929387514a045796e9b77f935db68c055",
+          "size": 6506248,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/da8fccc0-31df-4665-9703-96d36606e019.bin"
+        },
+        {
+          "name": "model.enzh.intgemm.alphas.bin",
+          "sha256": "4e5accc141373565ddc8fa1565bceaa8d0c3482a82cab8131c719ebcc6c2157c",
+          "size": 43849787,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/a7ff7d5e-e67e-406c-a34b-a7edea35b10e.bin"
+        },
+        {
+          "name": "srcvocab.enzh.spm",
+          "sha256": "bd9b65504acc6d9726dd281f7defc2adb7c2c22d0688fe2f84697de25197c8c5",
+          "size": 806952,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/ea98c52c-58dc-45d5-af23-38f2b029d020.spm"
+        },
+        {
+          "name": "trgvocab.enzh.spm",
+          "sha256": "aded6993c36e440284d11cec3f6b8aef9c0e43188a772d80be342a713adf223d",
+          "size": 772004,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/bddbda68-d4d2-4317-a0a1-119caa47525e.spm"
+        }
+      ],
+      "legacyPath": "mt/en_zh-Hans"
+    },
+    {
+      "id": "mt-zh-Hans-en",
+      "version": "2.0",
+      "name": "Mandarin (Simplified) → English",
+      "pack": "mt-zh-Hans-en",
+      "licence": "MPL-2.0",
+      "attribution": "Mozilla and Firefox Translations contributors",
+      "ledger": "mt-zh-Hans-en",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "lex.50.50.zhen.s2t.bin",
+          "sha256": "cdcad3592dc2bc4676c34c4d37203f7649ee989195cf083cbb60f1ea011f976b",
+          "size": 9220016,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/645c720c-6920-470d-9bb7-3f9a6b0a9cae.bin"
+        },
+        {
+          "name": "model.zhen.intgemm.alphas.bin",
+          "sha256": "3535442962ec8f4a553cc19b206befcac689ee9cddaea44fa91e21527fc30ac2",
+          "size": 59504955,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/052699bf-6f88-4c74-bb14-e49a943b4f59.bin"
+        },
+        {
+          "name": "vocab.zhen.spm",
+          "sha256": "dff594318ab7d8b7b60b844ab98ebe6b932ae8045fab15235404c787715965b3",
+          "size": 1359697,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/88a4925d-ff4a-4c76-8813-95e2ac600b14.spm"
+        }
+      ],
+      "legacyPath": "mt/zh-Hans_en"
+    },
+    {
+      "id": "mt-en-zh-Hant",
+      "version": "2.0",
+      "name": "English → Mandarin (Traditional)",
+      "pack": "mt-en-zh-Hant",
+      "licence": "MPL-2.0",
+      "attribution": "Mozilla and Firefox Translations contributors",
+      "ledger": "mt-en-zh-Hant",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "lex.50.50.enzh.s2t.bin",
+          "sha256": "d891404d1436a7334df12539fe30a26f9e9f2b80bd42fdb8b5f8849e8a1e942b",
+          "size": 4057188,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522194159--13a8d548-8d6a-46f6-ab8d-ea19098b7fe8--6cf4bdcb-dbe5-4e2d-af40-a02b440fdcc9.bin"
+        },
+        {
+          "name": "model.enzh.intgemm.alphas.bin",
+          "sha256": "559ab90d723a58c1f1e2ab7cc12137bc667af5ba3e325e3eb30b5cdc930db520",
+          "size": 43849787,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522194155--76d2a34e-7ef2-4829-ac1a-a1319b852dc5--72be7771-db83-4218-bec5-44f021cbf00b.bin"
+        },
+        {
+          "name": "srcvocab.enzh.spm",
+          "sha256": "2266df70492162a249ab1c0154f929bd6098b246544c666c1a0d5a24dde7d2ea",
+          "size": 803694,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522194144--b93467f8-2c0b-43f4-a662-19cae5c7f899--ae44a945-6ed0-44d2-88ac-d4b9c25f6c3a.spm"
+        },
+        {
+          "name": "trgvocab.enzh.spm",
+          "sha256": "22b91a4436d70b91ab8777c677252ab5fae2bc284d71f977df5206c110e3444c",
+          "size": 751671,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522194157--52f509a0-ac8b-48bf-ba9f-0c61a064a00a--85418cc0-208e-440b-ac6f-c56d242ca430.spm"
+        }
+      ],
+      "legacyPath": "mt/en_zh-Hant"
+    },
+    {
+      "id": "mt-zh-Hant-en",
+      "version": "2.0",
+      "name": "Mandarin (Traditional) → English",
+      "pack": "mt-zh-Hant-en",
+      "licence": "MPL-2.0",
+      "attribution": "Mozilla and Firefox Translations contributors",
+      "ledger": "mt-zh-Hant-en",
+      "available": true,
+      "required": true,
+      "files": [
+        {
+          "name": "lex.50.50.zhen.s2t.bin",
+          "sha256": "aa7daf6cfc85c0cd2c10e2944d66f6da55497c9c6408789f3adfded4074c2fb1",
+          "size": 6385944,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522194215--6c386193-432a-422f-be5f-3cad0977e52b--a52e4a54-5f80-43ce-b873-1bc792ec1483.bin"
+        },
+        {
+          "name": "model.zhen.intgemm.alphas.bin",
+          "sha256": "0aee91790894458f5d367551f6edcd4c9cb97852c34f221bcbf9f4701ebcf0cd",
+          "size": 43849787,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522194230--6ca6db97-6bce-4110-981f-350e15965675--8323efd2-43e9-4886-9f60-35870d1744ea.bin"
+        },
+        {
+          "name": "srcvocab.zhen.spm",
+          "sha256": "5cc6a76611dbf86219f109141533606b15ecb34eee83673bb86b2c16b14734db",
+          "size": 769669,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522194213--ad6a9ed2-06ed-4c72-b6ba-aa4492bd582f--72fab356-41da-4bd6-a22c-aa5456ba3ea1.spm"
+        },
+        {
+          "name": "trgvocab.zhen.spm",
+          "sha256": "7bf002db37c10d3b114cc5588d7fdcb16c57d0fd1e2c34354c22cc9f0b6c3c29",
+          "size": 812572,
+          "hosted": true,
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522194217--5e1d7df1-80a8-4142-ae9d-0ff51b8c2fbc--5e39a274-9805-4d87-a950-39b3d95aac93.spm"
+        }
+      ],
+      "legacyPath": "mt/zh-Hant_en"
+    }
+  ]
+}

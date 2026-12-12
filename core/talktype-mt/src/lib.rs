@@ -126,6 +126,15 @@ pub struct Translator(Vec<Loaded>);
 impl Translator {
     /// `models` holds one directory per Bergamot direction, such as `en_es`.
     pub fn load(models: &Path, from: Lang, to: Lang) -> Result<Self> {
+        Self::load_from(from, to, |from, to| models.join(format!("{from}_{to}")))
+    }
+
+    /// Resolve each direction independently, including both legs of a pivot.
+    pub fn load_from(
+        from: Lang,
+        to: Lang,
+        directory: impl Fn(&str, &str) -> std::path::PathBuf,
+    ) -> Result<Self> {
         route(from, to)
             .into_iter()
             .map(|step| {
@@ -133,7 +142,7 @@ impl Translator {
                     Step::Script(config) => Loaded::Script(OpenCc::open(config)?),
                     Step::Lexicon => Loaded::Lexicon,
                     Step::Model(from, to) => {
-                        let dir = models.join(format!("{}_{}", from.code(), to.code()));
+                        let dir = directory(from.code(), to.code());
                         Loaded::Model(ffi::Model::load(&config(&dir)?)?)
                     }
                 })

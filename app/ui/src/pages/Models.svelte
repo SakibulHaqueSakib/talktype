@@ -1,74 +1,92 @@
 <script lang="ts">
-  import { app, refreshModels, toast } from "../lib/app.svelte";
+  import { app, deleteModels, downloadModels, refreshModels, toast } from "../lib/app.svelte";
   import Icon from "../lib/Icon.svelte";
   import { copyText, formatBytes } from "../lib/util";
 
-  const used = $derived(app.models.reduce((a, m) => a + m.sizeBytes, 0));
+  const used = $derived(app.models.reduce((a, m) => a + m.installedBytes, 0));
   const free = $derived(app.storage.freeBytes);
-  const pct = $derived(free === null ? 0 : Math.max(2, Math.round((used / (used + free)) * 100)));
+  const pct = $derived(free && used ? Math.max(2, Math.round((used / (used + free)) * 100)) : 0);
+  const groups = [
+    { name: "Shared models", prefix: "core" },
+    { name: "Speech recognition", prefix: "asr-" },
+    { name: "Translation", prefix: "mt-" },
+  ];
   let scanning = $state(false);
   async function rescan() {
     scanning = true;
+    app.modelError = "";
     await refreshModels();
     scanning = false;
-    toast("Models folder scanned.");
   }
 </script>
 
 <div class="between">
   <h1 class="page-title" tabindex="-1">Models</h1>
-  <button class="btn" onclick={rescan} disabled={scanning}><Icon name="spinner" size={16} spin={scanning} />Rescan</button>
+  <button class="btn" onclick={rescan} disabled={scanning || !!app.modelOperation}><Icon name="spinner" size={16} spin={scanning} />Rescan</button>
 </div>
 
 <section class="card stack-sm" aria-labelledby="stor">
   <h2 class="section" id="stor">Storage</h2>
-  <div class="bar" role="img" aria-label="TalkType packs {formatBytes(used)}{free === null ? '' : `, free space ${formatBytes(free)}`}">
-    <i style:width="{pct}%"></i>
-  </div>
+  {#if free !== null}
+    <div class="bar" role="img" aria-label="{formatBytes(used)} in TalkType packs, {formatBytes(free)} free">
+      <i style:width="{pct}%"></i>
+    </div>
+  {/if}
   <div class="between caption">
-    <span><span class="mono">{formatBytes(used)}</span> TalkType packs installed</span>
+    <span><span class="mono">{formatBytes(used)}</span> in TalkType packs</span>
     {#if free !== null}<span><span class="mono">{formatBytes(free)}</span> free on this device</span>{/if}
   </div>
-  <p class="caption">Downloads fetch static signed model packs. Once installed, all speech recognition and translation run 100% offline on your device.</p>
+  <p class="caption">TalkType verifies model downloads and processes speech on your device.</p>
   <div class="cluster">
-    <button class="btn" aria-disabled="true" aria-describedby="imp"><Icon name="upload" size={16} />Import Offline Pack (.ttpack)…</button>
-    <span class="caption" id="imp">Pack import arrives with the pack format.</span>
+    <code class="mono path">{app.platform.modelsDir}</code>
+    <button class="btn sm" onclick={async () => toast((await copyText(app.platform.modelsDir)) ? "Folder path copied." : "Couldn't copy the path.")}>
+      <Icon name="copy" size={16} />Copy path
+    </button>
   </div>
 </section>
 
-<section class="stack-sm" aria-labelledby="inst">
-  <h2 class="section" id="inst">On this device</h2>
-  {#if app.models.length}
+{#if app.modelError}<p class="banner" role="alert">{app.modelError}</p>{/if}
+
+{#each groups as group (group.prefix)}
+  <section class="stack-sm" aria-labelledby={"packs-" + group.prefix}>
+    <h2 class="section" id={"packs-" + group.prefix}>{group.name}</h2>
     <ul class="rows">
-      {#each app.models as m (m.id)}
+      {#each app.models.filter((p) => p.id.startsWith(group.prefix)) as pack (pack.id)}
+        {@const operation = app.modelOperation?.id === pack.id ? app.modelOperation : null}
         <li class="row">
           <div class="grow">
-            <span class="mono id">{m.id}</span>
-            <span class="caption">{m.versions.length ? m.versions.map((v) => `v${v}`).join(", ") : "no version folder"}</span>
+            <strong>{pack.label}</strong>
+            <span class="caption">{formatBytes(pack.sizeBytes)} · {pack.installed ? "Installed" : pack.installedBytes ? "Partly installed" : "Not installed"}</span>
+            {#each pack.unavailable as reason}<span class="caption">{reason}</span>{/each}
+            <details class="caption">
+              <summary>Licences and attribution</summary>
+              {#each pack.licences as licence}<div>{licence}</div>{/each}
+            </details>
+            {#if operation && !operation.deleting}
+              <label class="caption">Downloading {pack.label}
+                <progress value={operation.progress?.completedBytes} max={operation.progress?.totalBytes ?? 1}></progress>
+              </label>
+            {/if}
           </div>
-          <span class="badge tint-success"><Icon name="check" size={12} />Installed</span>
-          <span class="mono">{formatBytes(m.sizeBytes)}</span>
+          {#if pack.downloadBytes}
+            <button class="btn sm" disabled={!!app.modelOperation} onclick={() => downloadModels([pack])}>
+              <Icon name="download" size={16} />Download {formatBytes(pack.downloadBytes)}
+            </button>
+          {/if}
+          {#if pack.deletable}
+            <button class="btn sm" disabled={!!app.modelOperation} onclick={() => deleteModels(pack.id)}>
+              {operation?.deleting ? "Deleting…" : "Delete"}
+            </button>
+          {/if}
         </li>
       {/each}
     </ul>
-  {:else}
-    <div class="card empty">
-      <Icon name="pack" size={24} />
-      <strong>No models installed yet</strong>
-      <span class="caption">TalkType looks for packs in this folder, one <span class="mono">&lt;id&gt;/&lt;version&gt;/</span> folder each:</span>
-      <div class="cluster">
-        <code class="mono path">{app.platform.modelsDir}</code>
-        <button class="btn sm" onclick={async () => toast((await copyText(app.platform.modelsDir)) ? "Folder path copied." : "Couldn't copy the path.")}><Icon name="copy" size={16} />Copy path</button>
-      </div>
-    </div>
-  {/if}
-  <p class="caption">The downloadable catalogue (Core pack, five speech packs, translation pairs) arrives with the model task. This list shows what is on disk now.</p>
-</section>
+  </section>
+{/each}
 
 <style>
   .bar { height: 12px; border-radius: var(--radius-pill); background: var(--color-bg-recessed); border: var(--border-width-default) solid var(--color-border-control); overflow: hidden; }
   .bar i { display: block; height: 100%; background: var(--color-accent-translate); }
-  .id { font-weight: var(--type-badge-mono-weight); }
-  .empty { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); }
   .path { overflow-wrap: anywhere; padding: var(--space-1) var(--space-2); background: var(--color-bg-recessed); border-radius: var(--radius-xs); font-size: var(--type-caption-size); }
+  progress { display: block; width: 100%; accent-color: var(--color-accent-translate); }
 </style>

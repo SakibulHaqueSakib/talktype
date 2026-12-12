@@ -132,6 +132,8 @@ pub struct Options {
     pub lang: Lang,
     pub script: Script,
     pub punct: punct::Backend,
+    /// Optional checkout cache for companion development.
+    pub dev_models: Option<&'static Path>,
     /// None types what was said.
     #[cfg(feature = "native")]
     pub translate_to: Option<talktype_mt::Lang>,
@@ -152,6 +154,7 @@ impl Options {
             lang,
             script,
             punct: punct::Backend::Multi,
+            dev_models: None,
             #[cfg(feature = "native")]
             translate_to: None,
             #[cfg(feature = "native")]
@@ -241,14 +244,26 @@ impl Models {
         if lang.punctuates_itself() {
             punct::unload();
         } else {
-            punct::load(options.punct, cache)?;
+            punct::load_from(options.punct, cache, options.dev_models)?;
         }
-        let asr_dir = asr_dir.map_or_else(|| cache.join(lang.model()), Path::to_path_buf);
+        let resolve = |id: &str, legacy: &Path| {
+            talktype_models::model_dir(cache, options.dev_models, id, legacy)
+        };
+        let asr_dir = asr_dir.map_or_else(
+            || resolve(lang.model(), Path::new(lang.model())),
+            Path::to_path_buf,
+        );
         let models = Self {
             lang,
             recognizer: Recognizer::load(lang, &asr_dir, options.pause_s)?,
             vad: gated
-                .then(|| vad::load(&cache.join(VAD_MODEL), lang == Lang::Es, options.pause_s))
+                .then(|| {
+                    vad::load(
+                        &resolve("silero-vad", Path::new("")).join(VAD_MODEL),
+                        lang == Lang::Es,
+                        options.pause_s,
+                    )
+                })
                 .transpose()?,
             #[cfg(feature = "native")]
             opencc: lang.opencc(options.script).map(OpenCc::open).transpose()?,
@@ -258,7 +273,9 @@ impl Models {
             commands: Commands::plain(lang.core()),
             #[cfg(feature = "native")]
             translation: direction
-                .map(|(from, to)| translate::start(cache, from, to, listener.clone()))
+                .map(|(from, to)| {
+                    translate::start_from(cache, options.dev_models, from, to, listener.clone())
+                })
                 .transpose()?,
             plain: options.plain,
             type_at_pause_only: options.type_at_pause_only,

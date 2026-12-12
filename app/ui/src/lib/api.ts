@@ -1,5 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
-import type { HistoryEntry, KeyboardState, LaunchArgs, LocalModel, PlatformInfo, Settings, StorageInfo, Word } from "./types";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import type { HistoryEntry, KeyboardState, LaunchArgs, ModelPack, ModelProgress, PlatformInfo, Settings, StorageInfo, Word } from "./types";
 
 export const api = {
   launchArgs: () => invoke<LaunchArgs>("launch_args"),
@@ -14,7 +14,12 @@ export const api = {
   historyList: () => invoke<HistoryEntry[]>("history_list"),
   historyDelete: (id: number) => invoke<void>("history_delete", { id }),
   historyClear: () => invoke<void>("history_clear"),
-  modelsList: () => invoke<LocalModel[]>("models_list"),
+  modelsList: () => invoke<ModelPack[]>("models_list"),
+  modelsDownload: (pack: string, onProgress: (progress: ModelProgress) => void) => {
+    const progress = new Channel<ModelProgress>(onProgress);
+    return invoke<void>("models_download", { pack, progress });
+  },
+  modelsDelete: (pack: string) => invoke<void>("models_delete", { pack }),
   storageInfo: () => invoke<StorageInfo>("storage_info"),
   dictationToggle: () => invoke<void>("dictation_toggle"),
   commandKey: (down: boolean) => invoke<void>("dictation_command_key", { down }),

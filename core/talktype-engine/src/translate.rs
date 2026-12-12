@@ -55,7 +55,21 @@ pub struct Running {
 /// Load the models for one direction and start the thread. Drop any earlier
 /// `Running` first.
 pub fn start(cache: &Path, from: Lang, to: Lang, listener: Listener) -> Result<Running> {
-    let translator = Translator::load(&cache.join("mt"), from, to)?;
+    start_from(cache, None, from, to, listener)
+}
+
+pub(crate) fn start_from(
+    cache: &Path,
+    fallback: Option<&Path>,
+    from: Lang,
+    to: Lang,
+    listener: Listener,
+) -> Result<Running> {
+    let translator = Translator::load_from(from, to, |from, to| {
+        let id = format!("mt-{from}-{to}");
+        let legacy = Path::new("mt").join(format!("{from}_{to}"));
+        talktype_models::model_dir(cache, fallback, &id, &legacy)
+    })?;
     // The first translation sets up the model's backend: do it now, not on
     // the first thing the user says.
     translator.translate("Hello.")?;

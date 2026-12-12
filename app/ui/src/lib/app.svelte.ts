@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { applyTheme } from "./theme";
-import type { DictationEvent, HistoryEntry, KeyboardState, LaunchArgs, LocalModel, PlatformInfo, SessionState, Settings, StorageInfo, Word } from "./types";
+import type { DictationEvent, HistoryEntry, KeyboardState, LaunchArgs, ModelPack, ModelProgress, PlatformInfo, SessionState, Settings, StorageInfo, Word } from "./types";
 
 export const ROUTES = ["home", "models", "history", "words", "settings"] as const;
 export type Route = (typeof ROUTES)[number] | "onboarding";
@@ -12,9 +12,11 @@ export const app = $state({
   settings: {} as Settings,
   words: [] as Word[],
   history: [] as HistoryEntry[],
-  models: [] as LocalModel[],
+  models: [] as ModelPack[],
+  modelOperation: null as { id: string; progress: ModelProgress | null; deleting: boolean } | null,
+  modelError: "",
   storage: { freeBytes: null, totalBytes: null } as StorageInfo,
-  platform: { os: "", session: "other", desktop: "", dataDir: "", modelsDir: "" } as PlatformInfo,
+  platform: { os: "", session: "other", desktop: "", dataDir: "", modelsDir: "", defaultMandarinScript: "traditional" } as PlatformInfo,
   launch: { demo: false, demoState: null, page: null, hideMain: false } as LaunchArgs,
   session: { kind: "idle" } as SessionState,
   /** Text a target window rejected, kept for Copy (plan-ui §4.2 rescue). */
@@ -104,7 +106,43 @@ export async function saveSettings(patch: Partial<Settings>) {
 export const refreshWords = async () => void (app.words = await api.wordsList());
 export const refreshHistory = async () => void (app.history = await api.historyList());
 export async function refreshModels() {
-  [app.models, app.storage] = await Promise.all([api.modelsList(), api.storageInfo()]);
+  try {
+    [app.models, app.storage] = await Promise.all([api.modelsList(), api.storageInfo()]);
+  } catch (error) {
+    app.modelError = String(error);
+  }
+}
+
+export async function downloadModels(packs: ModelPack[]) {
+  if (app.modelOperation) return;
+  app.modelError = "";
+  for (const pack of packs.filter((p) => p.downloadBytes > 0)) {
+    app.modelOperation = { id: pack.id, progress: null, deleting: false };
+    try {
+      await api.modelsDownload(pack.id, (progress) => {
+        if (app.modelOperation?.id === pack.id) app.modelOperation.progress = progress;
+      });
+    } catch (error) {
+      app.modelError = String(error);
+      break;
+    }
+  }
+  await refreshModels();
+  app.modelOperation = null;
+}
+
+export async function deleteModels(id: string) {
+  if (app.modelOperation) return;
+  app.modelError = "";
+  app.modelOperation = { id, progress: null, deleting: true };
+  try {
+    await api.modelsDelete(id);
+  } catch (error) {
+    app.modelError = String(error);
+  } finally {
+    await refreshModels();
+    app.modelOperation = null;
+  }
 }
 
 function onDictation(e: DictationEvent) {
