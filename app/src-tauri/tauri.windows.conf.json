@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "version": "0.1.2",
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "bundled-windows/models/**/*": "models/",
+      "bundled-windows/opencc/**/*": "opencc/",
+      "bundled-windows/talktype_bergamot.dll": "talktype_bergamot.dll"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

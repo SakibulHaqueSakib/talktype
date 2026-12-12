@@ -2096,6 +2096,8 @@ dependencies = [
  "talktype-core",
  "talktype-engine",
  "talktype-mt",
+ "windows",
+ "windows-core",
  "x11rb",
 ]
 

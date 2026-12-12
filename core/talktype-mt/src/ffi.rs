@@ -98,6 +98,10 @@ unsafe impl Send for OpenCc {}
 impl OpenCc {
     /// `config` is one of OpenCC's installed files, such as `s2t.json`.
     pub fn open(config: &str) -> Result<Self> {
+        #[cfg(windows)]
+        let resolved = resolve_opencc_config(config);
+        #[cfg(windows)]
+        let config = resolved.as_deref().unwrap_or(config);
         let name = CString::new(config).map_err(|_| "NUL in OpenCC config name")?;
         // SAFETY: a NUL-terminated name.
         let handle = unsafe { opencc_open(name.as_ptr()) };
@@ -128,4 +132,31 @@ impl Drop for OpenCc {
         // SAFETY: from opencc_open, closed once.
         unsafe { opencc_close(self.0.as_ptr()) };
     }
+}
+
+#[cfg(windows)]
+fn resolve_opencc_config(config: &str) -> Option<String> {
+    use std::path::{Path, PathBuf};
+
+    let path = Path::new(config);
+    if path.is_absolute() || path.is_file() {
+        return None;
+    }
+    let mut dirs = Vec::<PathBuf>::new();
+    if let Some(dir) = std::env::var_os("OPENCC_DATA_DIR") {
+        dirs.push(PathBuf::from(dir));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.push(parent.join("opencc"));
+        dirs.push(parent.join("resources").join("opencc"));
+    }
+    if let Some(dir) = option_env!("TALKTYPE_OPENCC_DATA_DIR") {
+        dirs.push(PathBuf::from(dir));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join(config))
+        .find(|candidate| candidate.is_file())
+        .and_then(|candidate| candidate.to_str().map(str::to_owned))
 }

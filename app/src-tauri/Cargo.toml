@@ -23,8 +23,17 @@ talktype-models = { path = "../../core/talktype-models" }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 gdk = "0.18"
-# The X11 dictation service (microphone, hotkeys, typing, erasing) and the engine under it.
+# The Linux dictation service (microphone, hotkeys, typing, erasing) and the engine under it.
 talktype-desktop = { path = "../../core/talktype-desktop" }
+
+[target.'cfg(windows)'.dependencies]
+talktype-desktop = { path = "../../core/talktype-desktop" }
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

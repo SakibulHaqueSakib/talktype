@@ -3,4 +3,5 @@ ui/dist/
 ui/src/fonts/
 src-tauri/target/
 src-tauri/gen/schemas/
+src-tauri/bundled-windows/
 __pycache__/

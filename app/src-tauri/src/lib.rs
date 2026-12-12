@@ -2,7 +2,7 @@
 //! the JSON data files and the dictation event channel. The real pipeline (core) plugs in later.
 
 mod demo;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod dictation;
 mod events;
 mod overlay;
@@ -60,8 +60,8 @@ struct Session {
     listening: bool,
 }
 
-/// No dictation engine off Linux yet: the window, tray and overlay run on the placeholders.
-#[cfg(not(target_os = "linux"))]
+/// No dictation engine off Linux/Windows yet: the window, tray and overlay run on the placeholders.
+#[cfg(not(any(target_os = "linux", windows)))]
 mod dictation {
     pub struct Dictation;
     impl Dictation {
@@ -181,12 +181,12 @@ fn platform_info(ctx: State<Ctx>) -> PlatformInfo {
         _ if std::env::var("DISPLAY").is_ok() => "x11",
         _ => "other",
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let script = match talktype_desktop::engine::Script::from_locale() {
         talktype_desktop::engine::Script::Hans => "simplified",
         talktype_desktop::engine::Script::Hant => "traditional",
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let script = "traditional";
     PlatformInfo {
         default_mandarin_script: script,
@@ -294,14 +294,14 @@ async fn models_download(
         catalogue.download_pack(&paths.models, dev_models(), &pack, |update| {
             let _ = progress.send(DownloadProgress::from(update));
         }).map_err(|error| error.to_string())?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let ctx = app.state::<Ctx>();
             if let Some(dictation) = ctx.dictation.lock().unwrap().as_ref() {
                 dictation.models_changed(&store::settings_get(&paths));
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = app;
         Ok(())
     }).await.map_err(|error| error.to_string())?
@@ -324,7 +324,7 @@ impl From<talktype_models::Progress<'_>> for DownloadProgress {
 async fn models_delete(app: AppHandle, pack: String) -> Result<(), String> {
     let ctx = app.state::<Ctx>();
     let paths = ctx.paths.clone();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if ctx.dictation.lock().unwrap().is_some() {
         if ctx.session.lock().unwrap().listening {
             return Err("Stop dictation before deleting model packs.".into());
@@ -442,11 +442,20 @@ fn data_paths(app: &tauri::App) -> Paths {
     Paths { data, models }
 }
 
+static BUNDLED_MODELS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
 fn dev_models() -> Option<&'static std::path::Path> {
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("TALKTYPE_MODELS_DIR").is_none() {
-        return Some(std::path::Path::new(talktype_desktop::MODELS));
+    if std::env::var_os("TALKTYPE_MODELS_DIR").is_some() {
+        return None;
     }
+    if let Some(Some(bundled)) = BUNDLED_MODELS.get() {
+        return Some(bundled.as_path());
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        Some(std::path::Path::new(talktype_desktop::MODELS))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     None
 }
 
@@ -486,6 +495,13 @@ pub fn run() {
             quit_app,
         ])
         .setup(move |app| {
+            let bundled = app
+                .path()
+                .resource_dir()
+                .ok()
+                .map(|dir| dir.join("models"))
+                .filter(|dir| dir.is_dir());
+            let _ = BUNDLED_MODELS.set(bundled);
             let paths = data_paths(app);
             let settings = store::settings_get(&paths);
             let hide_main = args.hide_main;
@@ -501,11 +517,11 @@ pub fn run() {
             });
             let handle = app.handle().clone();
             // After `manage`: the engine's thread emits events (and so reads `Ctx`) at once.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if engine_wanted {
                 *app.state::<Ctx>().dictation.lock().unwrap() = Some(dictation::start(&handle, &engine_paths, &settings, test_feed));
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             let _ = (engine_wanted, engine_paths, test_feed);
             overlay::init(&handle);
             let tray_ok = tray::init(&handle, &settings.mode);

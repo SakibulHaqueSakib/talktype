@@ -1,0 +1,11 @@
+LIBRARY talktype_bergamot
+EXPORTS
+    tt_load
+    tt_translate
+    tt_free
+    tt_string_free
+    opencc_open
+    opencc_close
+    opencc_convert_utf8
+    opencc_convert_utf8_free
+    opencc_error

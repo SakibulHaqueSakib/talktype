@@ -1,10 +1,18 @@
-//! The Linux shell around the dictation engine. Uses IBus on GNOME Wayland
-//! and XTest with AT-SPI on X11. The CLI and desktop app both run [`serve`].
+//! The desktop shell around the dictation engine. On Linux it uses IBus on
+//! GNOME Wayland and XTest with AT-SPI on X11; on Windows it uses `SendInput`
+//! with UI Automation. The CLI and desktop app both run [`serve`].
 
+#[cfg(target_os = "linux")]
 mod a11y;
 mod audio;
+#[cfg(target_os = "linux")]
 #[path = "../../../linux-im/ibus-engine/sink.rs"]
 mod ibus;
+#[cfg(windows)]
+mod uia;
+#[cfg(windows)]
+mod windows;
+#[cfg(target_os = "linux")]
 mod x11;
 
 use std::io::BufRead as _;
@@ -21,10 +29,43 @@ pub use talktype_engine as engine;
 use talktype_engine::{Fault, Listener, Mark, Models, Options, Session, Sink, State, Status};
 
 use audio::Mic;
+#[cfg(target_os = "linux")]
 use ibus::Ibus;
-use x11::{Hotkey, KeyEvent, X11};
+#[cfg(target_os = "linux")]
+use x11::X11;
 
 pub type Result<T> = talktype_engine::Result<T>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hotkey {
+    /// Ctrl+Shift+Space: start or stop dictation.
+    Toggle,
+    /// IBus toggle received in this focus generation.
+    ToggleIn(u64),
+    /// Ctrl+Shift+L: switch to the next language.
+    NextLanguage,
+}
+
+/// What the keyboard did that this program cares about. Times are on this
+/// machine's monotonic clock so they can be placed among audio samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEvent {
+    Hotkey(Hotkey),
+    /// Right Ctrl went down: the command key (plan §3.8). With the editor that
+    /// had focus when the event was received.
+    CmdDown(Instant, u64),
+    /// Right Ctrl came up. `used` means another key or a button was pressed
+    /// while it was held, so it was a shortcut and not a command.
+    CmdUp {
+        used: bool,
+        at: Instant,
+        /// The editor that had focus when the event was received.
+        editor: u64,
+    },
+    /// What the keyboard did while Right Ctrl was held can't be known (its
+    /// release never came): no command.
+    CmdCancel,
+}
 
 /// The models folder of a checkout (what `talktype-dictate` uses).
 pub const MODELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/cache");
@@ -133,6 +174,7 @@ trait Route: Sink {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Route for X11 {
     fn keys(&mut self) -> Result<Vec<KeyEvent>> {
         X11::keys(self)
@@ -159,6 +201,7 @@ impl Route for X11 {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wayland() -> bool {
     match std::env::var("XDG_SESSION_TYPE").as_deref() {
         Ok("wayland") => true,
@@ -167,6 +210,7 @@ fn wayland() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn gnome() -> bool {
     std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
         desktop
@@ -176,6 +220,7 @@ fn gnome() -> bool {
 }
 
 /// Load, then dictate with the hotkeys (and `control`) until `quit` is set.
+#[cfg(target_os = "linux")]
 pub fn serve(
     setup: Setup,
     control: Option<&Receiver<Control>>,
@@ -211,8 +256,34 @@ pub fn serve(
     serve_on(setup, models, x, control, quit, listener)
 }
 
+/// Load, then dictate with the hotkeys (and `control`) until `quit` is set.
+#[cfg(windows)]
+pub fn serve(
+    setup: Setup,
+    control: Option<&Receiver<Control>>,
+    quit: &AtomicBool,
+    listener: &Listener,
+) -> Result<()> {
+    let models = Models::load(
+        setup.options,
+        setup.models,
+        setup.asr_dir,
+        true,
+        listener.clone(),
+    )?;
+    let route = windows::Windows::connect(setup.language_hotkey)?;
+    if !route.has_uia() {
+        note(
+            listener,
+            "no UI Automation connection: typed text can't be read back, so nothing can be erased",
+        );
+    }
+    serve_on(setup, models, route, control, quit, listener)
+}
+
 /// Entry point for the IBus component's Exec command. --test-feed also
 /// exercises the same path under a private IBus daemon on Xvfb.
+#[cfg(target_os = "linux")]
 pub fn serve_ibus(
     setup: Setup,
     control: Option<&Receiver<Control>>,
@@ -235,6 +306,16 @@ pub fn serve_ibus(
         "IBus route: select TalkType and focus a text field",
     );
     serve_on(setup, models, route, control, quit, listener)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn serve_ibus(
+    _setup: Setup,
+    _control: Option<&Receiver<Control>>,
+    _quit: &AtomicBool,
+    _listener: &Listener,
+) -> Result<()> {
+    Err("IBus is only supported on Linux".into())
 }
 
 fn serve_on(
@@ -521,6 +602,7 @@ fn stop(
 }
 
 /// Type `text` into the focused window and return.
+#[cfg(target_os = "linux")]
 pub fn type_once(text: &str) -> Result<()> {
     if wayland() {
         return Err("use the active TalkType IBus engine to type on Wayland".into());
@@ -529,4 +611,10 @@ pub fn type_once(text: &str) -> Result<()> {
     let window = x.focused();
     x.type_text(window, text)
         .map_err(|(typed, reason)| format!("typed {typed} bytes, then: {reason}").into())
+}
+
+/// Type `text` into the focused window and return.
+#[cfg(windows)]
+pub fn type_once(text: &str) -> Result<()> {
+    windows::type_once(text)
 }
