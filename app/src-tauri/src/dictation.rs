@@ -4,7 +4,6 @@
 
 use crate::events::{CommandOutcome as C, DictationEvent as E, ErrorKind, Mode, SessionState as S};
 use crate::store::{self, HistoryEntry, Paths, Settings};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use talktype_desktop::engine::{Fault, Lang, Listener, Options, Script, State, Status, Target};
@@ -48,6 +47,7 @@ fn options(s: &Settings) -> (Options, Key, View) {
         other => other.to_owned(),
     });
     let mut o = Options::new(lang, script);
+    o.dev_models = crate::dev_models();
     o.translate_to = target.as_deref().and_then(|t| t.parse::<Target>().ok());
     // The tray and the picker can pick a pair the engine refuses (Cantonese): let it say so.
     o.allow_unvalidated = false;
@@ -60,16 +60,6 @@ fn options(s: &Settings) -> (Options, Key, View) {
     (o, key, view)
 }
 
-/// The folder the engine reads: the app's own models if it has them, else the one
-/// `talktype-dictate` uses (a checkout's `models/cache`).
-pub fn models_dir(own: PathBuf) -> PathBuf {
-    if own.join("silero_vad.onnx").is_file() {
-        own
-    } else {
-        PathBuf::from(talktype_desktop::MODELS)
-    }
-}
-
 /// Start the service. Models load on its thread: the overlay shows "Loading…" meanwhile.
 pub fn start(app: &AppHandle, paths: &Paths, s: &Settings, feed: Option<String>) -> Dictation {
     let (o, key, view) = options(s);
@@ -78,14 +68,32 @@ pub fn start(app: &AppHandle, paths: &Paths, s: &Settings, feed: Option<String>)
     let view = Arc::new(Mutex::new(view));
     let mapper = Mapper { app: app.clone(), paths: paths.clone(), view: view.clone(), inner: Mutex::default() };
     let listener: Listener = Arc::new(move |status| mapper.handle(status));
-    let (models, flag, app) = (paths.models.clone(), quit.clone(), app.clone());
+    let (models, flag) = (paths.models.clone(), quit.clone());
     let spawned = std::thread::Builder::new().name("dictation".into()).spawn(move || {
-        let feed = feed.and_then(|path| Feed::open(path.into()).map_err(|e| eprintln!("talktype: --test-feed: {e}")).ok());
-        let setup = Setup { options: o, models: &models, asr_dir: None, feed, language_hotkey: false };
-        if let Err(e) = serve(setup, Some(&rx), &flag, &listener) {
-            listener(Status::Error { fault: Fault::Other, message: format!("Dictation is not available: {e}") });
-            // The window and tray still work; there is just no engine behind them.
-            let _ = app;
+        let mut options = o;
+        while !flag.load(Ordering::Relaxed) {
+            let feed = feed.as_ref().and_then(|path| Feed::open(path.into()).map_err(|e| eprintln!("talktype: --test-feed: {e}")).ok());
+            let setup = Setup { options, models: &models, asr_dir: None, feed, language_hotkey: false };
+            match serve(setup, Some(&rx), &flag, &listener) {
+                Ok(()) => return,
+                Err(e) => {
+                    listener(Status::State(State::Idle));
+                    listener(Status::Error { fault: Fault::Other, message: format!("Dictation is not available: {e}") });
+                }
+            }
+            // A fresh install can start with an empty models folder. Keep
+            // receiving configuration so downloads can make dictation ready.
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                    Ok(Control::Configure(next)) => {
+                        options = next;
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    _ if flag.load(Ordering::Relaxed) => return,
+                    _ => {}
+                }
+            }
         }
     });
     if let Err(e) = spawned {
@@ -109,9 +117,17 @@ impl Dictation {
     }
     /// Language, mode, script, pause or punctuation changed: reload the models for it.
     pub fn settings_changed(&self, s: &Settings) {
+        self.configure(s, false);
+    }
+
+    pub fn models_changed(&self, s: &Settings) {
+        self.configure(s, true);
+    }
+
+    fn configure(&self, s: &Settings, reload: bool) {
         let (o, key, view) = options(s);
         let mut applied = self.applied.lock().unwrap();
-        if *applied != key {
+        if reload || *applied != key {
             *applied = key;
             *self.view.lock().unwrap() = view;
             let _ = self.tx.send(Control::Configure(o));

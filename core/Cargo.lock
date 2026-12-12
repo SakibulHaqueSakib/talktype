@@ -2104,6 +2104,7 @@ dependencies = [
  "ort",
  "sherpa-onnx",
  "talktype-core",
+ "talktype-models",
  "talktype-mt",
 ]
 
@@ -2114,6 +2115,20 @@ dependencies = [
  "talktype-core",
  "talktype-engine",
  "uniffi",
+]
+
+[[package]]
+name = "talktype-models"
+version = "0.1.0"
+dependencies = [
+ "bzip2 0.6.1",
+ "hex",
+ "ring",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

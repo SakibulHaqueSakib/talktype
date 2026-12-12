@@ -19,7 +19,7 @@ use events::{DictationEvent, Mode, SessionState, EVENT_NAME};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use store::{HistoryEntry, LocalModel, Paths, Settings, StorageInfo, Word};
+use store::{HistoryEntry, Paths, Settings, StorageInfo, Word};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Command-line flags (screenshots and demos).
@@ -163,6 +163,7 @@ struct PlatformInfo {
     desktop: String,
     data_dir: String,
     models_dir: String,
+    default_mandarin_script: &'static str,
 }
 
 #[tauri::command]
@@ -180,7 +181,15 @@ fn platform_info(ctx: State<Ctx>) -> PlatformInfo {
         _ if std::env::var("DISPLAY").is_ok() => "x11",
         _ => "other",
     };
+    #[cfg(target_os = "linux")]
+    let script = match talktype_desktop::engine::Script::from_locale() {
+        talktype_desktop::engine::Script::Hans => "simplified",
+        talktype_desktop::engine::Script::Hant => "traditional",
+    };
+    #[cfg(not(target_os = "linux"))]
+    let script = "traditional";
     PlatformInfo {
+        default_mandarin_script: script,
         os: std::env::consts::OS,
         session: session.into(),
         desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
@@ -261,8 +270,74 @@ fn history_clear(ctx: State<Ctx>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn models_list(ctx: State<Ctx>) -> Vec<LocalModel> {
-    store::models_list(&ctx.paths)
+fn models_list(ctx: State<Ctx>) -> Result<Vec<talktype_models::Pack>, String> {
+    let catalogue = talktype_models::embedded().map_err(|error| error.to_string())?;
+    Ok(catalogue.packs(&ctx.paths.models, dev_models()))
+}
+
+#[tauri::command]
+async fn models_download(
+    app: AppHandle,
+    pack: String,
+    progress: tauri::ipc::Channel<DownloadProgress>,
+) -> Result<(), String> {
+    let paths = app.state::<Ctx>().paths.clone();
+    // ponytail: hand Android transfers to DownloadManager for background
+    // downloads and Wi-Fi-only scheduling.
+    tauri::async_runtime::spawn_blocking(move || {
+        let catalogue = talktype_models::embedded().map_err(|error| error.to_string())?;
+        let size = catalogue.packs(&paths.models, dev_models()).into_iter()
+            .find(|entry| entry.id == pack).map_or(0, |entry| entry.download_bytes);
+        if store::storage_info(&paths).free_bytes.is_some_and(|free| free < size.saturating_mul(2)) {
+            return Err("Free up at least twice the pack size before downloading.".to_owned());
+        }
+        catalogue.download_pack(&paths.models, dev_models(), &pack, |update| {
+            let _ = progress.send(DownloadProgress::from(update));
+        }).map_err(|error| error.to_string())?;
+        #[cfg(target_os = "linux")]
+        {
+            let ctx = app.state::<Ctx>();
+            if let Some(dictation) = ctx.dictation.lock().unwrap().as_ref() {
+                dictation.models_changed(&store::settings_get(&paths));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = app;
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadProgress {
+    completed_bytes: u64,
+    total_bytes: u64,
+}
+
+impl From<talktype_models::Progress<'_>> for DownloadProgress {
+    fn from(update: talktype_models::Progress<'_>) -> Self {
+        Self { completed_bytes: update.completed_bytes, total_bytes: update.total_bytes }
+    }
+}
+
+#[tauri::command]
+async fn models_delete(app: AppHandle, pack: String) -> Result<(), String> {
+    let ctx = app.state::<Ctx>();
+    let paths = ctx.paths.clone();
+    #[cfg(target_os = "linux")]
+    if ctx.dictation.lock().unwrap().is_some() {
+        if ctx.session.lock().unwrap().listening {
+            return Err("Stop dictation before deleting model packs.".into());
+        }
+        let settings = store::settings_get(&paths);
+        if pack == format!("asr-{}", settings.source_lang) {
+            return Err("Switch the dictation language before deleting this pack.".into());
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let catalogue = talktype_models::embedded().map_err(|error| error.to_string())?;
+        catalogue.delete_pack(&paths.models, &pack).map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
 }
 #[tauri::command]
 fn storage_info(ctx: State<Ctx>) -> StorageInfo {
@@ -354,13 +429,25 @@ fn data_paths(app: &tauri::App) -> Paths {
         .map(PathBuf::from)
         .or_else(|| app.path().app_data_dir().ok())
         .unwrap_or_else(|| PathBuf::from("talktype-data"));
-    // The app's own models, else (Linux) the folder `talktype-dictate` uses.
-    let own = data.join("models");
-    #[cfg(target_os = "linux")]
-    let own = dictation::models_dir(own);
-    let models = std::env::var_os("TALKTYPE_MODELS_DIR").map(PathBuf::from).unwrap_or(own);
+    #[cfg(target_os = "android")]
+    let models = app.path().app_data_dir()
+        .expect("Android application data directory")
+        .join("files")
+        .join("models");
+    #[cfg(not(target_os = "android"))]
+    let models = std::env::var_os("TALKTYPE_MODELS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data.join("models"));
     let _ = std::fs::create_dir_all(&data);
     Paths { data, models }
+}
+
+fn dev_models() -> Option<&'static std::path::Path> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("TALKTYPE_MODELS_DIR").is_none() {
+        return Some(std::path::Path::new(talktype_desktop::MODELS));
+    }
+    None
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -386,6 +473,8 @@ pub fn run() {
             history_delete,
             history_clear,
             models_list,
+            models_download,
+            models_delete,
             storage_info,
             dictation_toggle,
             dictation_command_key,

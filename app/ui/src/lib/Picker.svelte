@@ -1,14 +1,15 @@
 <!-- Language & Mode picker (plan-ui §4.4): a modal <dialog>, so Esc closes it and focus stays inside. -->
 <script lang="ts">
-  import { app, saveSettings, setPicker } from "./app.svelte";
+  import { app, downloadModels, saveSettings, setPicker } from "./app.svelte";
   import Icon from "./Icon.svelte";
   import { LANGS, lang, missingPacks, requiredPacks, translationAvailable, type Lang } from "./langs";
+  import { formatBytes } from "./util";
   import type { Mode } from "./types";
 
   let dlg: HTMLDialogElement;
   const s = $derived(app.settings);
   const translating = $derived(s.mode === "translation");
-  const installed = $derived(new Set(app.models.flatMap((m) => [m.id, ...m.packs])));
+  const script = $derived(s.mandarinScript === "system" ? app.platform.defaultMandarinScript : s.mandarinScript);
 
   $effect(() => {
     if (app.pickerOpen && !dlg.open) {
@@ -19,10 +20,10 @@
   });
 
   const dst = $derived(translating ? s.targetLang : null);
-  const need = $derived(missingPacks(requiredPacks(s.mode, s.sourceLang, dst), installed));
-  const needMb = $derived(need.reduce((a, p) => a + p.mb, 0));
+  const need = $derived(missingPacks(requiredPacks(app.models, s.mode, s.sourceLang, dst, script)));
+  const downloadBytes = $derived(need.reduce((a, p) => a + p.downloadBytes, 0));
   const reverseNeed = $derived(
-    translating ? missingPacks(requiredPacks("translation", s.targetLang, s.sourceLang), installed).reduce((a, p) => a + p.mb, 0) : 0,
+    translating ? missingPacks(requiredPacks(app.models, "translation", s.targetLang, s.sourceLang, script)).reduce((a, p) => a + p.sizeBytes - p.installedBytes, 0) : 0,
   );
   const canSwap = $derived(translating && translationAvailable(s.sourceLang) && translationAvailable(s.targetLang));
 
@@ -40,7 +41,8 @@
     if (translating && s.targetLang === code) patch.targetLang = LANGS.find((l) => l.code !== code && l.code !== "yue")!.code;
     void saveSettings(patch);
   }
-  const srcDisabled = (l: Lang) => translating && !translationAvailable(l.code);
+  const speechUnavailable = (l: Lang) => app.models.some((p) => p.id === `asr-${l.code}` && !p.installed && !p.downloadBytes && p.unavailable.length);
+  const srcDisabled = (l: Lang) => speechUnavailable(l) || (translating && !translationAvailable(l.code));
   const dstDisabled = (l: Lang) => !translationAvailable(l.code) || l.code === s.sourceLang;
   const favLabel = (f: { src: string; dst: string | null }) => (f.dst ? `${lang(f.src).iso} → ${lang(f.dst).iso}` : lang(f.src).iso);
   const isFav = $derived(s.favourites?.some((f) => f.src === s.sourceLang && f.dst === dst));
@@ -85,7 +87,7 @@
             <input type="radio" name="src" value={l.code} checked={s.sourceLang === l.code} disabled={off} onchange={() => setSource(l.code)} />
             <span class="badge">{l.iso}</span>
             <span lang={l.tag}>{l.endonym}</span>
-            <span class="caption">({l.name}){off ? " — unavailable until validated" : ""}</span>
+            <span class="caption">({l.name}){speechUnavailable(l) ? " · unavailable for download" : off ? " · translation unavailable" : ""}</span>
           </label>
         {/each}
       </fieldset>
@@ -109,15 +111,21 @@
       <p class="caption">Cantonese translation is off until it passes accuracy validation. Translating into Cantonese will produce <span lang="yue-Hant-HK">書面語</span> (Standard Written Chinese, HK), not colloquial Cantonese.</p>
     {/if}
 
+    {#if app.modelError}<p role="alert" class="caption">{app.modelError}</p>{/if}
+
     {#if need.length}
       <div class="banner">
         <Icon name="download" />
         <div class="body">
-          <span><strong>Missing for {lang(s.sourceLang).iso}{translating ? ` → ${lang(s.targetLang).iso}` : ""}:</strong> {need.map((p) => p.label).join(" + ")} (~{needMb} MB)</span>
-          <div class="actions">
-            <button class="btn" aria-disabled="true" aria-describedby="dl-note">Download ~{needMb} MB</button>
-            <span class="caption" id="dl-note">Downloads arrive with the model catalogue.</span>
-          </div>
+          <span><strong>Missing for {lang(s.sourceLang).iso}{translating ? ` → ${lang(s.targetLang).iso}` : ""}:</strong> {need.map((p) => p.label).join(" + ")}</span>
+          {#each need.flatMap((p) => p.unavailable) as reason}<span class="caption">{reason}</span>{/each}
+          {#if downloadBytes}
+            <div class="actions">
+              <button class="btn" disabled={!!app.modelOperation} onclick={() => downloadModels(need)}>
+                {app.modelOperation ? "Downloading…" : `Download ${formatBytes(downloadBytes)}`}
+              </button>
+            </div>
+          {/if}
         </div>
       </div>
     {:else}
@@ -127,7 +135,7 @@
     {#if translating}
       <div class="cluster">
         <button class="btn" disabled={!canSwap} onclick={() => saveSettings({ sourceLang: s.targetLang, targetLang: s.sourceLang })}>
-          <Icon name="swap" size={16} /> Swap{reverseNeed ? ` ↓ Need ~${reverseNeed} MB` : ""}
+          <Icon name="swap" size={16} /> Swap{reverseNeed ? ` ↓ Needs ${formatBytes(reverseNeed)}` : ""}
         </button>
         {#if reverseNeed}<span class="caption">The reverse direction needs its own speech and translation packs.</span>{/if}
       </div>

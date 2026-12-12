@@ -40,14 +40,19 @@ pub fn unload() {
 
 /// Does nothing if a model is loaded already.
 pub fn load(backend: Backend, cache: &Path) -> Result<()> {
+    load_from(backend, cache, None)
+}
+
+pub(crate) fn load_from(backend: Backend, cache: &Path, fallback: Option<&Path>) -> Result<()> {
+    let resolve = |id: &str| talktype_models::model_dir(cache, fallback, id, Path::new(id));
     let mut loaded = MODEL.write().unwrap_or_else(PoisonError::into_inner);
     if loaded.is_some() {
         return Ok(());
     }
     let model = match backend {
-        Backend::Multi => Model::Multi(Punct47::load(&cache.join("punct47"))?),
+        Backend::Multi => Model::Multi(Punct47::load(&resolve("punct47"))?),
         Backend::English => {
-            let dir = cache.join("sherpa-onnx-online-punct-en-2024-08-06");
+            let dir = resolve("sherpa-onnx-online-punct-en-2024-08-06");
             let file = |name: &str| -> Result<Option<String>> {
                 let path = dir.join(name);
                 if !path.is_file() {

@@ -1,4 +1,4 @@
-import type { Mode } from "./types";
+import type { ModelPack, Mode } from "./types";
 
 export type LangCode = "en" | "bn" | "es" | "zh" | "yue";
 
@@ -24,28 +24,21 @@ export const lang = (code: string): Lang => LANGS.find((l) => l.code === code) ?
 /** Cantonese translation stays off until it passes validation (plan-ui §4.4). */
 export const translationAvailable = (code: string) => code !== "yue";
 
-// Planning estimates from plan-ui §4.4/§4.5 until the signed catalogue exists.
-export const CORE_MB = 70;
-export const ASR_MB = 200;
-export const LEG_MB = 20;
-
-export interface Pack {
-  id: string;
-  label: string;
-  mb: number;
-}
-
-/** Packs a configuration needs, with `en` as the pivot for pairs that don't include English (plan-ui §4.4). */
-export function requiredPacks(mode: Mode, src: string, dst: string | null): Pack[] {
-  const packs: Pack[] = [
-    { id: "core", label: "Core shared pack", mb: CORE_MB },
-    { id: `asr-${src}`, label: `${lang(src).name} speech`, mb: ASR_MB },
-  ];
+/** Match the engine's direct routes and English-pivot legs in the signed catalogue. */
+export function requiredPacks(
+  catalogue: ModelPack[],
+  mode: Mode,
+  src: string,
+  dst: string | null,
+  mandarin: "simplified" | "traditional",
+): ModelPack[] {
+  const ids = ["core", `asr-${src}`];
+  const code = (lang: string) => lang === "zh" ? (mandarin === "simplified" ? "zh-Hans" : "zh-Hant") : lang;
   if (mode === "translation" && dst && dst !== src) {
-    if (src !== "en") packs.push({ id: `mt-${src}-en`, label: `${lang(src).name}→English`, mb: LEG_MB });
-    if (dst !== "en") packs.push({ id: `mt-en-${dst}`, label: `English→${lang(dst).name}`, mb: LEG_MB });
+    if (src !== "en") ids.push(`mt-${code(src)}-en`);
+    if (dst !== "en") ids.push(`mt-en-${code(dst)}`);
   }
-  return packs;
+  return ids.flatMap((id) => catalogue.find((pack) => pack.id === id) ?? []);
 }
 
-export const missingPacks = (packs: Pack[], installed: Set<string>) => packs.filter((p) => !installed.has(p.id));
+export const missingPacks = (packs: ModelPack[]) => packs.filter((pack) => !pack.installed);

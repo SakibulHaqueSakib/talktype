@@ -84,12 +84,21 @@ export interface HistoryEntry {
   undeliveredText: string | null;
 }
 
-export interface LocalModel {
+export interface ModelPack {
   id: string;
-  versions: string[];
+  label: string;
   sizeBytes: number;
-  /** Pack ids (`core`, `asr-en`, `mt-es-en`…) this folder provides. */
-  packs: string[];
+  installedBytes: number;
+  downloadBytes: number;
+  installed: boolean;
+  deletable: boolean;
+  unavailable: string[];
+  licences: string[];
+}
+
+export interface ModelProgress {
+  completedBytes: number;
+  totalBytes: number;
 }
 
 export interface StorageInfo {
@@ -110,6 +119,7 @@ export interface PlatformInfo {
   desktop: string;
   dataDir: string;
   modelsDir: string;
+  defaultMandarinScript: "simplified" | "traditional";
 }
 
 export interface LaunchArgs {
