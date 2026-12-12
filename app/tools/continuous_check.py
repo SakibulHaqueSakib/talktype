@@ -11,7 +11,8 @@ desktop recogniser (`talktype-dictate --transcribe`) hears from the very same au
 
 Needs a debuggable build installed (`cargo tauri android build --debug --target x86_64 --apk`, `adb install -r -g`), the English
 models pushed with `app/tools/android-push.sh`, and TalkType selected as the input method. Exit status 1 if any trial
-stops by itself, delivers under `--min-delivered` of the desktop words, or the command recogniser got under 95% of a hold.
+stops by itself, types under 99% of the words the engine committed (or more than one extra), agrees with the desktop words under
+`--min-delivered` (decoder variance: the phone decodes 20 ms chunks), or the command recogniser got under 95% of a hold.
 """
 from __future__ import annotations
 
@@ -265,7 +266,7 @@ def main() -> int:
     ap.add_argument("--translate", default="", help="translation mode into this language code (es, bn, ...): the reference is the "
                     "desktop's `--translate-to`, and the spoken-word WER is not meaningful")
     ap.add_argument("--hold-lag-ms", type=int, default=0, help="deliver each HOLD edge this late, as a busy main thread would")
-    ap.add_argument("--min-delivered", type=float, default=0.95)
+    ap.add_argument("--min-delivered", type=float, default=0.90)
     ap.add_argument("--out", type=Path, default=None, help="keep the per-trial logs and audio here")
     args = ap.parse_args()
     dev = Device(args.serial)
