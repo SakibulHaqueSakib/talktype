@@ -14,6 +14,18 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val phonetestKeystore = File(
+    System.getenv("TALKTYPE_TEST_KEYSTORE")
+        ?: "${System.getProperty("user.home")}/.talktype-env/keys/talktype-test.jks"
+)
+val phonetestPassword: String? = System.getenv("TALKTYPE_TEST_KEYSTORE_PASSWORD")
+    ?: File(phonetestKeystore.parentFile, "README.txt").takeIf { it.isFile }
+        ?.readLines()
+        ?.firstNotNullOfOrNull { line ->
+            line.takeIf { it.startsWith("Password:") }?.substringAfter("Password:")?.trim()
+        }
+val phonetestAssetsDir = file("build/generated/phonetestAssets")
+
 android {
     compileSdk = 37
     namespace = "org.talktype.app"
@@ -24,6 +36,16 @@ android {
         targetSdk = 37
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+    }
+    signingConfigs {
+        if (phonetestKeystore.isFile && !phonetestPassword.isNullOrEmpty()) {
+            create("phonetest") {
+                storeFile = phonetestKeystore
+                storePassword = phonetestPassword
+                keyAlias = "talktype-test"
+                keyPassword = phonetestPassword
+            }
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -49,6 +71,23 @@ android {
                 }.files.toTypedArray()
             )
         }
+        create("phonetest") {
+            initWith(getByName("release"))
+            matchingFallbacks += listOf("release")
+            applicationIdSuffix = ".phonetest"
+            versionNameSuffix = "-phonetest"
+            isShrinkResources = true
+            signingConfig = signingConfigs.findByName("phonetest")
+            packaging {
+                // Compress native libraries in the one-file test APK to save space.
+                jniLibs.useLegacyPackaging = true
+            }
+        }
+    }
+    sourceSets {
+        getByName("phonetest") {
+            assets.directories.add(phonetestAssetsDir.path)
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
@@ -56,6 +95,18 @@ android {
     }
     buildFeatures {
         buildConfig = true
+    }
+}
+
+val stagePhonetestModels = tasks.register<Exec>("stagePhonetestModels") {
+    commandLine("python3", "$rootDir/../../../tools/stage-phonetest-models.py", phonetestAssetsDir.absolutePath)
+}
+
+tasks.configureEach {
+    when (name) {
+        "mergeArm64PhonetestAssets",
+        "mergeX86_64PhonetestAssets",
+        "mergeUniversalPhonetestAssets" -> dependsOn(stagePhonetestModels)
     }
 }
 

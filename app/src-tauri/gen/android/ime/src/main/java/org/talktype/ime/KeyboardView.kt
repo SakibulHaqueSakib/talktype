@@ -2,18 +2,20 @@ package org.talktype.ime
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.text.style.ForegroundColorSpan
-import android.text.style.UnderlineSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -22,14 +24,19 @@ enum class Layer { VOICE, QWERTY, SYMBOLS, PHONE }
 enum class MicState { IDLE, LOADING, LISTENING, COMMAND, NEEDS_PERMISSION, ERROR }
 
 /**
- * The keyboard, drawn with plain Views (it must render instantly every time it appears). Layout follows
- * docs/plan-ui.md §4.1: Layer 1 is the voice console (4 bars), Layer 2 the basic typing layer (QWERTY, 123,
- * phone pad). It owns no logic: everything goes out through [Listener].
+ * The keyboard, drawn with plain Views (it must render instantly every time it appears).
+ *
+ * Supports two presentation modes for the voice layer:
+ *  - Floating (default): transparent full-screen [FloatingOverlayView] with a 56 dp draggable mic bubble and
+ *    expandable compact card; reports zero content insets and touchable region via [computeInsets].
+ *  - Docked: the 4-bar voice console (plan-ui §4.1) with an Unpin button to return to floating mode.
+ *
+ * Password, phone/number, and basic typing layers (QWERTY / 123) always use docked mode.
  */
 class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(ctx) {
     interface Listener {
         fun onMicTap()
-        fun onCommand(down: Boolean)
+        fun onCommand(edge: CommandEdge, atNs: Long)
         fun onChar(s: String)
         fun onBackspace()
         fun onEnter()
@@ -37,6 +44,9 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
         fun onSwitchKeyboard()
         fun onLayer(l: Layer)
     }
+
+    private val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private var docked = prefs.getBoolean(PREF_DOCKED, false)
 
     private var look = Look("light", Tokens.light)
     var layer = Layer.VOICE
@@ -52,29 +62,181 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
     private var level = 0f
     private var shift = 0 // 0 off, 1 once, 2 caps lock
 
+    private val safeInsets = Rect()
+    private var floatingView: FloatingOverlayView? = null
     private var vu: VuMeter? = null
     private var preview: TextView? = null
     private var micPad: View? = null
+    private var commandPad: LinearLayout? = null
+    private var commandTouch: CommandPadTouch? = null
+    private var dockedLookPending = false
     private val handler = Handler(Looper.getMainLooper())
 
-    fun setLook(l: Look) { look = l; rebuild() }
-    fun setLayer(l: Layer) { layer = l; rebuild() }
+    /** True when currently displaying the floating bubble/card instead of a docked bottom panel. */
+    val isFloating: Boolean
+        get() = FloatingGeometry.shouldFloat(docked, secure, layer)
 
-    fun setMicState(s: MicState, label: String = "") { micState = s; micLabel = label; rebuild() }
-
-    fun setPreview(committedText: String, tentativeText: String) {
-        committed = committedText; tentative = tentativeText
-        preview?.let { renderPreview(it) }
+    fun setLook(l: Look) {
+        look = l
+        if (isFloating && floatingView != null) {
+            floatingView?.setLook(l)
+        } else if (commandTouch?.active == true) {
+            dockedLookPending = true
+        } else {
+            rebuild()
+        }
     }
 
-    fun setLevel(v: Float) { level = v; vu?.level = v }
+    fun setLayer(l: Layer) {
+        val wasFloating = isFloating
+        layer = l
+        if (isFloating && wasFloating && floatingView != null) {
+            floatingView?.collapse(immediate = true)
+            floatingView?.setMeta(langChip, enterLabel)
+            floatingView?.setMicState(micState, micLabel)
+            floatingView?.setPreview(committed, tentative)
+            requestLayout()
+        } else {
+            rebuild()
+        }
+    }
+
+    fun setDocked(value: Boolean) {
+        if (docked == value) return
+        docked = value
+        prefs.edit().putBoolean(PREF_DOCKED, value).apply()
+        rebuild()
+    }
+
+    fun setMicState(s: MicState, label: String = "") {
+        if (micState == s && micLabel == label) return
+        micState = s
+        micLabel = label
+        if (isFloating && floatingView != null) {
+            floatingView?.setMicState(s, label)
+            return
+        }
+        commandPad?.let(::renderCommandPad)
+        val previous = micPad ?: return
+        val row = previous.parent as? LinearLayout ?: return
+        // Update the sibling mic pad without detaching the command touch target.
+        val params = previous.layoutParams
+        row.removeView(previous)
+        vu = null
+        row.addView(micPadView(), params)
+    }
+
+    fun setPreview(committedText: String, tentativeText: String) {
+        committed = committedText
+        tentative = tentativeText
+        if (isFloating && floatingView != null) {
+            floatingView?.setPreview(committedText, tentativeText)
+        } else {
+            preview?.let { renderPreview(it) }
+        }
+    }
+
+    fun setLevel(v: Float) {
+        level = v
+        if (isFloating && floatingView != null) {
+            floatingView?.setLevel(v)
+        } else {
+            vu?.level = v
+        }
+    }
+
+    fun applySystemInsets(insets: WindowInsets) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val sys = insets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            safeInsets.set(sys.left, sys.top, sys.right, sys.bottom)
+        } else {
+            @Suppress("DEPRECATION")
+            safeInsets.set(
+                insets.systemWindowInsetLeft,
+                insets.systemWindowInsetTop,
+                insets.systemWindowInsetRight,
+                insets.systemWindowInsetBottom,
+            )
+        }
+        applyPaddingForMode()
+        floatingView?.setSafeInsets(safeInsets)
+    }
+
+    fun computeInsets(outInsets: InputMethodService.Insets, decorView: View?) {
+        if (isFloating) {
+            floatingView?.fillInsets(outInsets, decorView)
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (isFloating) {
+            val h = when (MeasureSpec.getMode(heightMeasureSpec)) {
+                MeasureSpec.EXACTLY -> MeasureSpec.getSize(heightMeasureSpec)
+                MeasureSpec.AT_MOST -> minOf(screenHeightPx(), MeasureSpec.getSize(heightMeasureSpec))
+                else -> screenHeightPx()
+            }
+            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
+        } else {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        floatingView?.onOrientationChanged(newConfig.orientation)
+    }
+
+    private fun screenHeightPx(): Int = if (Build.VERSION.SDK_INT >= 30) {
+        context.getSystemService(WindowManager::class.java).currentWindowMetrics.bounds.height()
+    } else {
+        resources.displayMetrics.heightPixels
+    }
+
+    private fun applyPaddingForMode() {
+        if (isFloating) {
+            setPadding(0, 0, 0, 0)
+        } else {
+            // Android 15+ draws the docked keyboard under the navigation bar: keep the keys above it.
+            setPadding(safeInsets.left, 0, safeInsets.right, safeInsets.bottom)
+        }
+    }
 
     private fun d(v: Float) = context.dp(v)
 
     private fun rebuild() {
-        val p = look.p
         removeAllViews()
         vu = null; preview = null; micPad = null
+        commandPad = null
+        commandTouch = null
+        dockedLookPending = false
+        applyPaddingForMode()
+
+        if (isFloating) {
+            setBackgroundColor(Color.TRANSPARENT)
+            val fv = FloatingOverlayView(
+                ctx = context,
+                prefs = prefs,
+                listener = listener,
+                onPin = { setDocked(true) },
+                onInsetsChanged = { requestLayout() },
+            ).apply {
+                setSafeInsets(safeInsets)
+                setLook(look)
+                setMeta(langChip, enterLabel)
+                setMicState(micState, micLabel)
+                setLevel(level)
+                setPreview(committed, tentative)
+            }
+            floatingView = fv
+            addView(fv, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            requestLayout()
+            return
+        }
+
+        floatingView = null
+        val p = look.p
         setBackgroundColor(p.bgCanvas)
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -86,6 +248,7 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
             else -> typingLayer(col)
         }
         addView(col, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        requestLayout()
     }
 
     // ---------------------------------------------------------------- Layer 1
@@ -117,6 +280,7 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
         })
         bar1.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, d(Tokens.TOUCH_MIN.toFloat())).apply { marginEnd = d(4f) })
         bar1.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+        bar1.addView(unpinKey(), LinearLayout.LayoutParams(d(48f), d(48f)).apply { marginEnd = d(4f) })
         bar1.addView(gearKey(), LinearLayout.LayoutParams(d(48f), d(48f)).apply { marginEnd = d(4f) })
         bar1.addView(utilKey("⌨︎", "Switch keyboard") { listener.onSwitchKeyboard() }, LinearLayout.LayoutParams(d(48f), d(48f)))
 
@@ -149,6 +313,12 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
 
         // Bar 4: ABC . , ? Space BS Enter
         bar4(col)
+    }
+
+    /** Unpin from docked bottom panel back to the floating mic bubble. */
+    private fun unpinKey(): View = FrameLayout(context).apply {
+        addView(utilKey("", "Unpin to floating bubble") { setDocked(false) }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(PinGlyph(context, look.p.textPrimary, unpin = true), LayoutParams(d(22f), d(22f), Gravity.CENTER))
     }
 
     /** The keycap with a drawn gear on top (the system fonts have no good gear glyph). */
@@ -190,38 +360,43 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
     }
 
     private fun commandPad(): View {
-        val p = look.p
-        val active = micState == MicState.COMMAND
-        val enabled = micState == MicState.LISTENING || active
-        val outline = if (active) p.accentCommand else if (enabled) p.borderControl else p.borderDisabled
         val pad = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            background = keycap(context, look, if (active) p.bgActive else p.bgSurface, outline, if (active) look.borderCommand else look.border)
-            contentDescription = "Hold for voice command"
-            isClickable = true
         }
         pad.addView(TextView(context).apply {
             text = "⚡︎ HOLD CMD"; textSize = Tokens.TYPE_BODY_SP - 1
-            setTextColor(if (enabled) (if (active) p.accentCommand else p.textPrimary) else p.textDisabled)
             setTypeface(typeface, Typeface.BOLD); includeFontPadding = false; gravity = Gravity.CENTER
         })
         pad.addView(TextView(context).apply {
             gravity = Gravity.CENTER
-            text = if (active) "release to run" else "Voice Command"; textSize = Tokens.TYPE_CAPTION_SP - 1
-            setTextColor(if (enabled) p.textSecondary else p.textDisabled); includeFontPadding = false
+            textSize = Tokens.TYPE_CAPTION_SP - 1
+            includeFontPadding = false
         })
-        @SuppressLint("ClickableViewAccessibility")
-        val t = OnTouchListener { v, e ->
-            if (!enabled && micState != MicState.COMMAND) return@OnTouchListener true
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { v.isPressed = true; listener.onCommand(true) }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { v.isPressed = false; listener.onCommand(false) }
+        commandPad = pad
+        renderCommandPad(pad)
+        commandTouch = CommandPadTouch(pad) { edge, atNs ->
+            listener.onCommand(edge, atNs)
+            if (edge != CommandEdge.DOWN && dockedLookPending) {
+                post {
+                    if (dockedLookPending && commandTouch?.active != true) rebuild()
+                }
             }
-            true
         }
-        pad.setOnTouchListener(t)
         return pad
+    }
+
+    private fun renderCommandPad(pad: LinearLayout) {
+        val p = look.p
+        val active = micState == MicState.COMMAND
+        val outline = if (active) p.accentCommand else p.borderControl
+        pad.background = keycap(context, look, if (active) p.bgActive else p.bgSurface, outline, if (active) look.borderCommand else look.border)
+        pad.contentDescription = if (active) "Release or activate to run voice command" else "Hold or long-press for voice command"
+        (pad.getChildAt(0) as TextView).setTextColor(if (active) p.accentCommand else p.textPrimary)
+        (pad.getChildAt(1) as TextView).apply {
+            text = if (active) "release to run" else "Voice Command"
+            setTextColor(p.textSecondary)
+        }
     }
 
     private fun micPadView(): View {
@@ -282,31 +457,7 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
     }
 
     private fun renderPreview(tv: TextView) {
-        val p = look.p
-        val sb = SpannableStringBuilder()
-        if (committed.isEmpty() && tentative.isEmpty()) {
-            val hint = when (micState) {
-                MicState.NEEDS_PERMISSION -> "Microphone permission needed"
-                MicState.LISTENING -> "Listening…"
-                else -> "Tap to Speak · $langChip"
-            }
-            sb.append(hint)
-            sb.setSpan(ForegroundColorSpan(p.textSecondary), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        } else {
-            // keep the tail, cut at a word boundary so no half word shows
-            fun tail(x: String) = if (x.length <= 100) x else "…" + x.takeLast(100).substringAfter(' ', x.takeLast(100))
-            val c = tail(committed)
-            val t = tail(tentative)
-            sb.append(c)
-            sb.setSpan(ForegroundColorSpan(p.textPrimary), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            if (t.isNotEmpty()) {
-                val s = sb.length
-                sb.append(t)
-                sb.setSpan(ForegroundColorSpan(p.textTentative), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                sb.setSpan(UnderlineSpan(), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) // ponytail: solid underline; dotted needs a custom span
-            }
-        }
-        tv.text = sb
+        tv.text = formatPreviewText(look, committed, tentative, micState, langChip)
     }
 
     // ---------------------------------------------------------------- Layer 2
@@ -388,5 +539,9 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
         }
     }
 
-    private companion object { val BENGALI = Regex("[ঀ-৿]") }
+    private companion object {
+        val BENGALI = Regex("[ঀ-৿]")
+        const val PREFS_NAME = "talktype_ime_prefs"
+        const val PREF_DOCKED = "float_docked"
+    }
 }

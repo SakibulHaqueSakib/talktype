@@ -13,14 +13,22 @@
 //! the Kotlin side hops to the main thread, where the `InputConnection` is.
 //! Everything else the shell shows comes through [`StatusListener`].
 
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+mod affinity;
+mod audio_clock;
+#[cfg(target_os = "android")]
+mod perf;
+
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
+#[cfg(target_os = "android")]
+use std::time::Instant;
 
-use talktype_core::{Key, SinkAck, TextOp, TextOpKind};
+use talktype_core::{CommitPolicy, Key, SinkAck, TextOp, TextOpKind};
 use talktype_engine::{Fault, Lang, Mark, Models, Options, Script, Session, Sink, State, Status};
 
 uniffi::setup_scaffolding!();
@@ -84,6 +92,7 @@ pub enum OpAck {
     Ok {
         seq: i64,
         delivered: String,
+        composing: bool,
     },
     Fail {
         seq: i64,
@@ -231,6 +240,8 @@ struct FfiSink {
     /// was erased): the next session there goes on from it (spacing, capitals).
     editor: u64,
     typed: String,
+    #[cfg(target_os = "android")]
+    perf: perf::Session,
 }
 
 impl Sink for FfiSink {
@@ -256,6 +267,11 @@ impl Sink for FfiSink {
             .read_back(editor as i64, ledger.to_owned(), typed.to_owned())
     }
 
+    fn utterance_ended(&mut self) {
+        #[cfg(target_os = "android")]
+        self.perf.endpoint();
+    }
+
     fn apply(&mut self, op: &TextOp) -> Option<SinkAck> {
         let kind = match &op.kind {
             TextOpKind::Tentative(text) => OpKind::Tentative { text: text.clone() },
@@ -273,14 +289,30 @@ impl Sink for FfiSink {
             },
             TextOpKind::Key(Key::ShiftEnter) => OpKind::ShiftEnter,
         };
-        let ack = self.shell.apply(Op {
-            seq: op.seq as i64,
-            editor: op.editor as i64,
-            kind,
+        let ack = talktype_engine::perf::measure(talktype_engine::perf::Stage::TextOps, || {
+            self.shell.apply(Op {
+                seq: op.seq as i64,
+                editor: op.editor as i64,
+                kind,
+            })
         });
+        #[cfg(target_os = "android")]
+        if let OpAck::Ok {
+            delivered,
+            composing,
+            ..
+        } = &ack
+        {
+            if *composing {
+                self.perf.tentative();
+            }
+            if matches!(op.kind, TextOpKind::Commit { .. }) && !delivered.is_empty() {
+                self.perf.commit();
+            }
+        }
         let typed = &mut self.typed;
         Some(match ack {
-            OpAck::Ok { seq, delivered } => {
+            OpAck::Ok { seq, delivered, .. } => {
                 match &op.kind {
                     TextOpKind::Commit { .. } => typed.push_str(&delivered),
                     TextOpKind::Erase { expected, .. } => {
@@ -315,13 +347,56 @@ impl Sink for FfiSink {
     }
 }
 
+struct AudioFrame {
+    samples: Vec<f32>,
+    pending: Arc<AtomicUsize>,
+    captured_ns: u64,
+    #[cfg(target_os = "android")]
+    queued: Instant,
+    #[cfg(target_os = "android")]
+    capture_age: Duration,
+}
+
+impl Drop for AudioFrame {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
+pub enum CommandAction {
+    Down,
+    Up,
+    Cancel,
+}
+
+struct TimedKey {
+    action: CommandAction,
+    at_ns: u64,
+    editor: u64,
+    said: Option<String>,
+}
+
+impl TimedKey {
+    fn mark(self) -> Mark {
+        match self.action {
+            CommandAction::Down => Mark::Down {
+                cancel: None,
+                editor: self.editor,
+            },
+            CommandAction::Up => key_up(self.editor, self.said),
+            CommandAction::Cancel => Mark::Cancel,
+        }
+    }
+}
+
 enum Cmd {
     Load(Sender<Result<(), String>>),
     Unload,
-    Start(i64, Sender<Result<(), String>>),
+    Start(i64, bool, Sender<Result<(), String>>),
     AwaitAudio(Sender<Result<(), String>>),
-    Push(Vec<f32>),
-    Key { down: bool, editor: u64 },
+    Push(AudioFrame),
+    Key(TimedKey),
     TestCommand { editor: u64, said: String },
     Undo,
     Stop,
@@ -333,6 +408,7 @@ pub struct Engine {
     commands: Sender<Cmd>,
     shell: Arc<dyn EditorSink>,
     loaded: Arc<AtomicBool>,
+    audio_pending: Arc<AtomicUsize>,
 }
 
 #[uniffi::export]
@@ -345,6 +421,7 @@ impl Engine {
         language: String,
         sink: Arc<dyn EditorSink>,
         listener: Arc<dyn StatusListener>,
+        capture_chunk: u32,
     ) -> Result<Arc<Self>, EngineError> {
         if language != "en" {
             return Err(failed(format!(
@@ -358,12 +435,19 @@ impl Engine {
         let worker_loaded = loaded.clone();
         thread::Builder::new()
             .name("tt-engine".into())
-            .spawn(move || worker(&queue, options, &dir, &shell, &listener, &worker_loaded))
+            .spawn(move || {
+                #[cfg(target_os = "android")]
+                log_configuration(capture_chunk);
+                #[cfg(not(target_os = "android"))]
+                let _ = capture_chunk;
+                worker(&queue, options, &dir, &shell, &listener, &worker_loaded);
+            })
             .map_err(failed)?;
         Ok(Arc::new(Self {
             commands,
             shell: sink,
             loaded,
+            audio_pending: Arc::new(AtomicUsize::new(0)),
         }))
     }
 
@@ -384,8 +468,8 @@ impl Engine {
     }
 
     /// Start dictating into the focused editor. The models must be loaded.
-    pub fn start(&self, editor: i64) -> Result<(), EngineError> {
-        self.ask(|reply| Cmd::Start(editor, reply))
+    pub fn start(&self, editor: i64, command_only: bool) -> Result<(), EngineError> {
+        self.ask(|reply| Cmd::Start(editor, command_only, reply))
     }
 
     /// Wait for queued frames to be processed. Used by the debug clip feeder.
@@ -394,17 +478,36 @@ impl Engine {
     }
 
     /// 16 kHz mono samples, in order, as captured. Never blocks.
-    pub fn push(&self, samples: Vec<f32>) {
-        self.send(Cmd::Push(samples));
+    pub fn push(&self, samples: Vec<f32>, captured_ns: u64, capture_age_ns: u64) {
+        #[cfg(not(target_os = "android"))]
+        let _ = capture_age_ns;
+        self.audio_pending.fetch_add(1, Ordering::Relaxed);
+        self.send(Cmd::Push(AudioFrame {
+            samples,
+            pending: self.audio_pending.clone(),
+            captured_ns,
+            #[cfg(target_os = "android")]
+            queued: Instant::now(),
+            #[cfg(target_os = "android")]
+            capture_age: Duration::from_nanos(capture_age_ns),
+        }));
     }
 
-    /// The command key (HOLD CMD) went down or up, between the samples pushed
-    /// so far and the next ones.
-    pub fn command_key(&self, down: bool) {
-        self.send(Cmd::Key {
-            down,
+    /// Reprint the last completed Android session's timing summary.
+    pub fn perf_report(&self) {
+        #[cfg(target_os = "android")]
+        perf::report();
+    }
+
+    /// Place a key edge at its monotonic capture time. Only the debug receiver
+    /// supplies text at release, as an alternative to recognising the audio.
+    pub fn command_key(&self, action: CommandAction, at_ns: u64, said: Option<String>) {
+        self.send(Cmd::Key(TimedKey {
+            action,
+            at_ns,
             editor: self.shell.focused().max(0) as u64,
-        });
+            said,
+        }));
     }
 
     /// For tests, as `talktype-dictate --test-feed` has it: hold and release
@@ -444,6 +547,24 @@ impl Engine {
     }
 }
 
+#[cfg(target_os = "android")]
+fn log_configuration(capture_chunk: u32) {
+    use std::sync::Once;
+    static CONFIG: Once = Once::new();
+    let cores = thread::available_parallelism().map_or(0, usize::from);
+    #[cfg(target_arch = "aarch64")]
+    let (abi, affinity) = ("arm64-v8a", affinity::pin_big_pair());
+    #[cfg(not(target_arch = "aarch64"))]
+    let (abi, affinity) = (std::env::consts::ARCH, None::<[usize; 2]>);
+    CONFIG.call_once(|| {
+        let cpus = affinity.map_or_else(|| "scheduler".into(), |[a, b]| format!("{a},{b}"));
+        talktype_engine::perf::log(&format!(
+            "config abi={abi} cores={cores} capture_chunk_samples={capture_chunk} engine_chunk_samples={} sherpa_asr_threads={} sherpa_vad_threads={} ort_punct_intra_threads={} decode_cpus={cpus}",
+            talktype_engine::CHUNK, talktype_engine::ASR_THREADS, talktype_engine::VAD_THREADS, talktype_engine::PUNCT_THREADS,
+        ));
+    });
+}
+
 fn worker(
     queue: &Receiver<Cmd>,
     options: Options,
@@ -454,6 +575,8 @@ fn worker(
 ) {
     let foreign = foreign.clone();
     let listener: talktype_engine::Listener = Arc::new(move |status| {
+        #[cfg(target_os = "android")]
+        perf::command_outcome(&status);
         if let Some(event) = convert(status) {
             foreign.on_status(event);
         }
@@ -462,8 +585,11 @@ fn worker(
         shell: shell.clone(),
         editor: 0,
         typed: String::new(),
+        #[cfg(target_os = "android")]
+        perf: perf::Session::default(),
     };
     let mut models: Option<Models> = None;
+    let mut policy: Option<CommitPolicy> = None;
     while let Ok(command) = queue.recv() {
         match command {
             Cmd::Load(reply) => {
@@ -488,7 +614,7 @@ fn worker(
                 talktype_engine::punct::unload();
                 loaded.store(false, Ordering::Release);
             }
-            Cmd::Start(editor, reply) => {
+            Cmd::Start(editor, command_only, reply) => {
                 let Some(models) = &models else {
                     let _ = reply.send(Err("the models are not loaded".into()));
                     continue;
@@ -500,12 +626,13 @@ fn worker(
                 if sink.editor != editor as u64 {
                     sink.editor = editor as u64;
                     sink.typed.clear();
+                    policy = None;
                 }
                 let _ = reply.send(Ok(()));
-                dictate(models, queue, &mut sink);
+                policy = dictate(models, queue, &mut sink, policy, command_only);
             }
             // Audio, keys and stop after a session ended, or before it began.
-            Cmd::Push(_) | Cmd::Key { .. } | Cmd::TestCommand { .. } | Cmd::Undo | Cmd::Stop => {}
+            Cmd::Push(_) | Cmd::Key(_) | Cmd::TestCommand { .. } | Cmd::Undo | Cmd::Stop => {}
             Cmd::AwaitAudio(reply) => {
                 let _ = reply.send(Err("no active session".into()));
             }
@@ -516,27 +643,75 @@ fn worker(
 }
 
 /// One session, until `Stop`, a `stop` command, or typing failing.
-fn dictate(models: &Models, queue: &Receiver<Cmd>, sink: &mut FfiSink) {
-    let mut session = Session::new(models, sink.editor, sink);
-    let mut at = 0;
+fn dictate(
+    models: &Models,
+    queue: &Receiver<Cmd>,
+    sink: &mut FfiSink,
+    policy: Option<CommitPolicy>,
+    command_only: bool,
+) -> Option<CommitPolicy> {
+    #[cfg(target_os = "android")]
+    {
+        sink.perf = perf::Session::default();
+        talktype_engine::perf::take();
+    }
+    let mut session = Session::resume(models, sink.editor, sink, policy, command_only);
+    let mut clock = audio_clock::CaptureClock::default();
+    if command_only {
+        #[cfg(target_os = "android")]
+        talktype_engine::perf::log("edge=Down sample=0 mode=command_only");
+        session.push_marked(
+            sink,
+            Vec::new(),
+            0,
+            vec![(
+                0,
+                Mark::Down {
+                    cancel: None,
+                    editor: sink.editor,
+                },
+            )],
+        );
+    }
     while let Ok(command) = queue.recv() {
         match command {
-            Cmd::Push(samples) if sink.focused() != 0 => {
-                at += samples.len() as i64;
-                session.push_marked(sink, samples, 0, Vec::new());
-            }
-            Cmd::Key { down, editor } if sink.focused() != 0 => {
-                let mark = if down {
-                    Mark::Down {
-                        cancel: None,
-                        editor,
+            Cmd::Push(mut frame) if sink.focused() != 0 => {
+                let count = frame.samples.len();
+                let marks = clock.frame(count, frame.captured_ns);
+                let released = command_only
+                    && marks
+                        .iter()
+                        .any(|(_, mark)| matches!(mark, Mark::Up { .. } | Mark::Cancel));
+                #[cfg(target_os = "android")]
+                let (queued, depth) = {
+                    let capture = frame
+                        .queued
+                        .checked_sub(frame.capture_age)
+                        .unwrap_or(frame.queued);
+                    let queued = frame.queued.elapsed();
+                    let depth = frame.pending.load(Ordering::Relaxed).saturating_sub(1);
+                    if !command_only && !session.command_held() {
+                        sink.perf.capture(&frame.samples, capture);
                     }
-                } else {
-                    key_up(editor, None)
+                    (queued, depth)
                 };
-                session.push_marked(sink, Vec::new(), 0, vec![(at, mark)]);
+                session.push_marked(sink, std::mem::take(&mut frame.samples), 0, marks);
+                #[cfg(target_os = "android")]
+                sink.perf.chunk(count, frame.capture_age, queued, depth);
+                if released {
+                    break;
+                }
             }
-            Cmd::TestCommand { editor, said } if sink.focused() != 0 => {
+            Cmd::Key(key) if sink.focused() != 0 => {
+                if let Some(mark) = clock.key(key) {
+                    let released = command_only && matches!(mark.1, Mark::Up { .. } | Mark::Cancel);
+                    session.push_marked(sink, Vec::new(), 0, vec![mark]);
+                    if released {
+                        break;
+                    }
+                }
+            }
+            Cmd::TestCommand { editor, said } if !command_only && sink.focused() != 0 => {
                 let down = Mark::Down {
                     cancel: None,
                     editor,
@@ -545,7 +720,10 @@ fn dictate(models: &Models, queue: &Receiver<Cmd>, sink: &mut FfiSink) {
                     sink,
                     Vec::new(),
                     0,
-                    vec![(at, down), (at, key_up(editor, Some(said)))],
+                    vec![
+                        (clock.position, down),
+                        (clock.position, key_up(editor, Some(said))),
+                    ],
                 );
             }
             Cmd::Undo if sink.focused() != 0 => session.undo(sink),
@@ -553,16 +731,19 @@ fn dictate(models: &Models, queue: &Receiver<Cmd>, sink: &mut FfiSink) {
             Cmd::Load(reply) | Cmd::AwaitAudio(reply) => {
                 let _ = reply.send(Ok(()));
             }
-            Cmd::Start(_, reply) => {
+            Cmd::Start(_, _, reply) => {
                 let _ = reply.send(Err("already dictating".into()));
             }
-            Cmd::Push(_) | Cmd::Key { .. } | Cmd::TestCommand { .. } | Cmd::Undo | Cmd::Unload => {}
+            Cmd::Push(_) | Cmd::Key(_) | Cmd::TestCommand { .. } | Cmd::Undo | Cmd::Unload => {}
         }
         if session.stopping() || session.failed() {
             break;
         }
     }
-    session.stop(sink, Vec::new(), 0);
+    let policy = session.park(sink);
+    #[cfg(target_os = "android")]
+    sink.perf.finish();
+    policy
 }
 
 fn key_up(editor: u64, said: Option<String>) -> Mark {

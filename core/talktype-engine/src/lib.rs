@@ -14,6 +14,7 @@
 
 mod asr;
 pub mod lang;
+pub mod perf;
 pub mod punct;
 mod punct47;
 #[cfg(feature = "native")]
@@ -45,7 +46,15 @@ use vad::{Gate, Vad};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub const SAMPLE_RATE: u32 = 16_000;
-const CHUNK: usize = SAMPLE_RATE as usize / 10;
+pub const ASR_THREADS: i32 = asr::THREADS;
+pub const VAD_THREADS: i32 = vad::THREADS;
+pub const PUNCT_THREADS: usize = punct47::THREADS;
+// Shorter reads on Android let the streaming recognizer run as soon as its
+// next encoder window is available.
+#[cfg(target_os = "android")]
+pub const CHUNK: usize = SAMPLE_RATE as usize / 50;
+#[cfg(not(target_os = "android"))]
+pub const CHUNK: usize = SAMPLE_RATE as usize / 10;
 const VAD_MODEL: &str = "silero_vad.onnx";
 /// Why a verified edit can't be done here: what a sink that has none says.
 pub const UNSUPPORTED: &str = "Can't erase in this app; use the app's Undo";
@@ -196,6 +205,8 @@ pub trait Sink {
     fn apply(&mut self, _op: &TextOp) -> Option<SinkAck> {
         None
     }
+    /// Called after processing the end of a speech utterance.
+    fn utterance_ended(&mut self) {}
 }
 
 /// The loaded models of one language (and one translation direction).
@@ -338,6 +349,7 @@ pub struct Session<'a> {
     timeline: Timeline,
     /// A command asked to stop.
     stopping: bool,
+    command_only: bool,
     /// Samples since the last level was told, and their sum of squares.
     meter: (usize, f32),
 }
@@ -490,11 +502,15 @@ impl<S: Sink> Router for Driver<'_, '_, S> {
                 editor,
             } => {
                 self.session.command_up(self.sink, used, said, slow, editor);
-                self.session.emit(Status::State(State::Listening));
+                if !self.session.command_only {
+                    self.session.emit(Status::State(State::Listening));
+                }
             }
             Mark::Cancel => {
                 self.session.command_cancel(self.sink);
-                self.session.emit(Status::State(State::Listening));
+                if !self.session.command_only {
+                    self.session.emit(Status::State(State::Listening));
+                }
             }
         }
     }
@@ -550,6 +566,18 @@ impl CommandKey {
 impl<'a> Session<'a> {
     /// Start dictating into `editor` (the sink's focused editor, or 0).
     pub fn new(models: &'a Models, editor: u64, sink: &impl Sink) -> Self {
+        Self::resume(models, editor, sink, None, false)
+    }
+
+    /// Start a new capture while retaining the verified edits of the same editor.
+    /// Command-only capture discards audio outside the held key.
+    pub fn resume(
+        models: &'a Models,
+        editor: u64,
+        sink: &impl Sink,
+        policy: Option<CommitPolicy>,
+        command_only: bool,
+    ) -> Self {
         let config = Config {
             type_at_pause_only: models.type_at_pause_only,
             language: models.lang.core(),
@@ -561,15 +589,21 @@ impl<'a> Session<'a> {
             }),
             ..Config::default()
         };
-        let mut policy = CommitPolicy::new(editor, config);
-        policy.seed_ledger(sink.typed_before(editor));
-        (models.listener)(Status::State(State::Listening));
+        let policy = policy.unwrap_or_else(|| {
+            let mut policy = CommitPolicy::new(editor, config);
+            policy.seed_ledger(sink.typed_before(editor));
+            policy
+        });
+        let generation = policy.capture().generation;
+        if !command_only {
+            (models.listener)(Status::State(State::Listening));
+        }
         Self {
             models,
             gate: models.vad.as_ref().map(Gate::new),
             agc: Agc::default(),
             utterance: models.recognizer.start(),
-            generation: 0,
+            generation,
             policy,
             editor,
             audio: Vec::new(),
@@ -578,6 +612,7 @@ impl<'a> Session<'a> {
             command: None,
             timeline: Timeline::default(),
             stopping: false,
+            command_only,
             meter: (0, 0.0),
         }
     }
@@ -595,6 +630,11 @@ impl<'a> Session<'a> {
     /// A command asked to stop dictation.
     pub fn stopping(&self) -> bool {
         self.stopping
+    }
+
+    /// Whether incoming samples are being collected for the command parser.
+    pub fn command_held(&self) -> bool {
+        self.command.is_some()
     }
 
     /// Typing has failed: the session is over.
@@ -648,6 +688,9 @@ impl<'a> Session<'a> {
             command.listen(samples);
             return;
         }
+        if self.command_only {
+            return;
+        }
         let moved = self.focus_change(sink);
         self.deliver(sink, moved);
         #[cfg(feature = "native")]
@@ -696,6 +739,7 @@ impl<'a> Session<'a> {
             self.generation = self.policy.capture().generation;
             self.reset_level();
             self.deliver(sink, op);
+            sink.utterance_ended();
         }
     }
 
@@ -718,6 +762,7 @@ impl<'a> Session<'a> {
             self.decode(sink, true);
             let op = self.policy.handle(Event::Endpoint(self.generation));
             self.deliver(sink, op);
+            sink.utterance_ended();
         }
         self.new_utterance();
         self.reset_level();
@@ -761,6 +806,17 @@ impl<'a> Session<'a> {
 
     /// Flush the remaining audio, ending with `last`, and type everything left.
     pub fn stop(mut self, sink: &mut impl Sink, last: Vec<f32>, lost: u64) {
+        self.finish(sink, last, lost, Event::Stop);
+    }
+
+    /// Close the current utterance but keep the same editor's verified edit
+    /// history for a later hold or mic start.
+    pub fn park(mut self, sink: &mut impl Sink) -> Option<CommitPolicy> {
+        self.finish(sink, Vec::new(), 0, Event::Poll);
+        self.policy.failure().is_none().then_some(self.policy)
+    }
+
+    fn finish(&mut self, sink: &mut impl Sink, last: Vec<f32>, lost: u64, action: Event) {
         self.emit(Status::State(State::Finishing));
         // What was captured while the command key was held is not dictation,
         // stopping or not.
@@ -776,7 +832,7 @@ impl<'a> Session<'a> {
         if self.gate.as_ref().is_none_or(Gate::is_open) {
             self.end_utterance(sink);
         }
-        let op = self.policy.handle(Event::Stop);
+        let op = self.policy.handle(action);
         self.deliver(sink, op);
         #[cfg(feature = "native")]
         self.poll_translation(sink, true);
@@ -961,6 +1017,12 @@ impl<'a> Session<'a> {
             return;
         }
         sleep(slow);
+        #[cfg(target_os = "android")]
+        perf::log(&format!(
+            "command samples={} text_fixture={}",
+            command.audio.len(),
+            said.is_some()
+        ));
         let heard = said.unwrap_or_else(|| self.hear(&command.audio));
         self.emit(Status::Heard(heard.clone()));
         // Nothing is typed: the words were for us, not the document.
