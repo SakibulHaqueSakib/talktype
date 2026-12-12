@@ -275,7 +275,13 @@ fn history_clear(ctx: State<Ctx>) -> Result<(), String> {
 #[tauri::command]
 fn models_list(ctx: State<Ctx>) -> Result<Vec<talktype_models::Pack>, String> {
     let catalogue = talktype_models::embedded().map_err(|error| error.to_string())?;
-    Ok(catalogue.packs(&ctx.paths.models, model_fallback()))
+    #[allow(unused_mut)]
+    let mut packs = catalogue.packs(&ctx.paths.models, model_fallback());
+    // The phone dictates English and translates it into the other languages: only the English-to-X
+    // translation packs can be used there (Bergamot only; OpenCC and the other sources are desktop).
+    #[cfg(target_os = "android")]
+    packs.retain(|pack| !pack.id.starts_with("mt-") || pack.id.starts_with("mt-en-"));
+    Ok(packs)
 }
 
 #[tauri::command]

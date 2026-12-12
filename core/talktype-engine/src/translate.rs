@@ -108,6 +108,39 @@ pub(crate) fn start_from(
     })
 }
 
+/// Measurement: load `from` to `to` (through English when neither is), translate `text` and say how long
+/// the load and each of three translations took, and the process's PSS in KiB (0 if unreadable) with the
+/// models still loaded. Not used by dictation.
+pub fn probe(cache: &Path, from: Lang, to: Lang, text: &str) -> Result<(String, Vec<u128>, u64)> {
+    check(from, to, false)?;
+    let start = Instant::now();
+    let translator = Translator::load_from(from, to, |from, to| {
+        let id = format!("mt-{from}-{to}");
+        talktype_models::model_dir(
+            cache,
+            None,
+            &id,
+            &Path::new("mt").join(format!("{from}_{to}")),
+        )
+    })?;
+    crate::give_back_memory();
+    let mut times = vec![start.elapsed().as_millis()];
+    let mut out = String::new();
+    for _ in 0..3 {
+        let start = Instant::now();
+        out = translator.translate(text)?;
+        times.push(start.elapsed().as_millis());
+    }
+    let pss = std::fs::read_to_string("/proc/self/smaps_rollup")
+        .ok()
+        .and_then(|text| {
+            let line = text.lines().find(|line| line.starts_with("Pss:"))?;
+            line.split_whitespace().nth(1)?.parse().ok()
+        })
+        .unwrap_or(0);
+    Ok((out, times, pss))
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         let worker = lock().take();

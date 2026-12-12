@@ -9,6 +9,8 @@
   let dlg: HTMLDialogElement;
   const s = $derived(app.settings);
   const translating = $derived(s.mode === "translation");
+  // The phone speaks English and translates out of it (the keyboard has no other recogniser yet).
+  const phone = $derived(app.platform.os === "android");
   const script = $derived(s.mandarinScript === "system" ? app.platform.defaultMandarinScript : s.mandarinScript);
 
   $effect(() => {
@@ -30,7 +32,7 @@
   function setMode(mode: Mode) {
     const patch: Partial<typeof s> = { mode };
     if (mode === "translation") {
-      if (s.sourceLang === "yue") patch.sourceLang = "en";
+      if (s.sourceLang === "yue" || phone) patch.sourceLang = "en";
       const src = patch.sourceLang ?? s.sourceLang;
       if (s.targetLang === src || s.targetLang === "yue") patch.targetLang = LANGS.find((l) => l.code !== src && l.code !== "yue")!.code;
     }
@@ -42,7 +44,7 @@
     void saveSettings(patch);
   }
   const speechUnavailable = (l: Lang) => app.models.some((p) => p.id === `asr-${l.code}` && !p.installed && !p.downloadBytes && p.unavailable.length);
-  const srcDisabled = (l: Lang) => speechUnavailable(l) || (translating && !translationAvailable(l.code));
+  const srcDisabled = (l: Lang) => speechUnavailable(l) || (translating && (!translationAvailable(l.code) || (phone && l.code !== "en")));
   const dstDisabled = (l: Lang) => !translationAvailable(l.code) || l.code === s.sourceLang;
   const favLabel = (f: { src: string; dst: string | null }) => (f.dst ? `${lang(f.src).iso} → ${lang(f.dst).iso}` : lang(f.src).iso);
   const isFav = $derived(s.favourites?.some((f) => f.src === s.sourceLang && f.dst === dst));
@@ -87,7 +89,7 @@
             <input type="radio" name="src" value={l.code} checked={s.sourceLang === l.code} disabled={off} onchange={() => setSource(l.code)} />
             <span class="badge">{l.iso}</span>
             <span lang={l.tag}>{l.endonym}</span>
-            <span class="caption">({l.name}){speechUnavailable(l) ? " · unavailable for download" : off ? " · translation unavailable" : ""}</span>
+            <span class="caption">({l.name}){speechUnavailable(l) ? " · unavailable for download" : off ? (phone && translating ? " · translates from English only on the phone" : " · translation unavailable") : ""}</span>
           </label>
         {/each}
       </fieldset>

@@ -26,6 +26,10 @@ import uniffi.talktype_ffi.EngineFault
 import uniffi.talktype_ffi.EngineState
 import uniffi.talktype_ffi.StatusEvent
 import uniffi.talktype_ffi.StatusListener
+import uniffi.talktype_ffi.translateProbe
+import uniffi.talktype_ffi.translationPacks
+import android.os.Debug
+import android.widget.PopupMenu
 
 /**
  * The TalkType keyboard service. Owns the keyboard view, the [TextOpsApplier] for the focused editor and the
@@ -43,6 +47,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     private var secure = false
     private var themeOverride: String? = null
     private var committedPreview = ""
+    private var tr = TranslationState()
     private lateinit var engine: Engine
     private lateinit var sink: EngineSink
     private var mic: MicCapture? = null
@@ -68,6 +73,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     override fun onCreate() {
         super.onCreate()
         if (debuggable()) registerDebugReceiver()
+        tr = TranslationSettings.read(applicationInfo.dataDir)
         sink = EngineSink(applier, main) { op, ack ->
             if (debuggable()) Log.i(TAG, "$op -> $ack field=\"${currentInputConnection?.getTextBeforeCursor(160, 0)}\"")
         }
@@ -147,8 +153,9 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         }
         kb.setMicState(if (hasMic()) MicState.IDLE else MicState.NEEDS_PERMISSION)
         kb.setLayer(pendingLayer)
+        // The companion may have changed the mode or target, or downloaded a pack, since the keyboard last opened.
+        refreshTranslation(reload = true)
         // Warm-up (plan §1.5): the models load now, so the mic pad answers at once; 5 minutes idle unloads them.
-        if (!secure) warmUp()
         scheduleUnload()
     }
 
@@ -228,12 +235,45 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         }
     }
 
+    /** The engine's translation target for `state`, or null for plain dictation (also while its pack is missing). */
+    private fun engineTarget(state: TranslationState) = if (state.on && !state.missing) state.target.code else null
+
+    /**
+     * Re-reads the companion's choice (`reload`) and which packs are downloaded, tells the keyboard, and
+     * (re)loads the engine for it. Off the main thread: the pack check verifies the catalogue.
+     */
+    private fun refreshTranslation(reload: Boolean = false) {
+        val dir = applicationInfo.dataDir
+        val saved = if (reload) TranslationSettings.read(dir) else tr
+        bg.execute {
+            val installed = translationPacks(modelsDir().path).filter { it.installed }.map { it.code }.toSet()
+            main.post {
+                if (destroyed || !::kb.isInitialized) return@post
+                val before = tr
+                tr = saved.copy(installed = installed)
+                kb.setTranslation(tr)
+                if (tr.on != before.on || tr.target != before.target) { stopDictation(); committedPreview = ""; original = ""; kb.setPreview("", "") }
+                if (!secure) warmUp()
+            }
+        }
+    }
+
+    private var original = ""
+
+    private fun saveTranslation() {
+        val state = tr
+        bg.execute { runCatching { TranslationSettings.write(applicationInfo.dataDir, state) } }
+    }
+
     private fun warmUp() {
-        if (engine.isLoaded()) return
+        if (engine.isLoaded() && engineTarget(tr) == loadedTarget) return
+        val target = engineTarget(tr)
         bg.execute {
             val t = System.currentTimeMillis()
             try {
                 ensureBundledModels()
+                engine.setTranslation(target)
+                loadedTarget = target
                 engine.load()
                 Log.i(TAG, "models loaded in ${System.currentTimeMillis() - t} ms")
             } catch (e: Exception) {
@@ -241,6 +281,9 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             }
         }
     }
+
+    /** The target the engine was last told, so a changed one reloads. Only touched on [bg]/main in order. */
+    @Volatile private var loadedTarget: String? = null
 
     private fun flash(text: String, committed: String = committedPreview) {
         kb.setPreview(committed, text)
@@ -281,6 +324,8 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             }
             is StatusEvent.Tentative -> kb.setPreview(committedPreview, e.text)
             is StatusEvent.Commit -> { committedPreview += e.text; kb.setPreview(committedPreview, "") }
+            is StatusEvent.Original -> { original = e.source; kb.setOriginal(e.source) }
+            is StatusEvent.TranslationFailed -> { original = e.source; kb.setOriginal(e.source); flash("Translation failed: nothing typed (${e.error})") }
             is StatusEvent.Erased -> { committedPreview = committedPreview.removeSuffix(e.text); flash("Erased") }
             is StatusEvent.PutBack -> { committedPreview += e.text; flash("Put back") }
             is StatusEvent.LineBreak -> { committedPreview += "\n"; flash("Line break") }
@@ -292,7 +337,9 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             is StatusEvent.Error -> {
                 Log.w(TAG, "engine error ${e.fault}: ${e.message}")
                 when (e.fault) {
-                    EngineFault.MODEL_MISSING -> kb.setMicState(MicState.ERROR, "Model not installed")
+                    EngineFault.MODEL_MISSING ->
+                        if (tr.on) { tr = tr.copy(installed = (tr.installed ?: emptySet()) - tr.target.code); kb.setTranslation(tr); kb.setMicState(MicState.IDLE) }
+                        else kb.setMicState(MicState.ERROR, "Model not installed")
                     EngineFault.DELIVERY -> { flash("Typing stopped"); stopDictation() }
                     else -> flash(e.message)
                 }
@@ -305,7 +352,9 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     /** Loads (if needed) and starts a session on the engine thread, then `onReady` runs on the main thread. */
     private fun startDictation(command: Boolean = false, onReady: () -> Unit): Boolean {
         if (secure || sessionPending || sink.editor == 0L || !::kb.isInitialized) return false
+        if (tr.missing) { announceMissingPack(); return false }
         val editor = sink.editor
+        val target = engineTarget(tr)
         sessionEditor = editor
         sessionPending = true
         dictating = true
@@ -314,6 +363,8 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         bg.execute {
             try {
                 ensureBundledModels()
+                engine.setTranslation(target)
+                loadedTarget = target
                 engine.load()
                 engine.start(editor, command)
                 main.post { if (!destroyed && dictating && sink.editor == editor) onReady() }
@@ -331,6 +382,14 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             }
         }
         return true
+    }
+
+    /** Translation is on but its pack is not downloaded: say so, type nothing. The preview strip says it too. */
+    private fun announceMissingPack() {
+        Log.i(TAG, "translation pack missing: ${tr.target.code}")
+        kb.setPreview("", "")
+        kb.setTranslation(tr)
+        kb.setMicState(MicState.IDLE)
     }
 
     private fun startMic(deferFrames: Boolean = false, commandDownNs: Long = 0): Boolean {
@@ -391,6 +450,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             requestMicPermission()
             return
         }
+        if (tr.missing) { announceMissingPack(); return }
         if (startDictation { startMic() } && !engine.isLoaded()) {
             kb.setMicState(MicState.LOADING, "Loading English model")
         }
@@ -493,6 +553,43 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         if (!ok) (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
     }
 
+    override fun onTranslateToggle() {
+        stopDictation()
+        tr = tr.copy(on = !tr.on)
+        committedPreview = ""
+        original = ""
+        kb.setPreview("", "")
+        kb.setTranslation(tr)
+        saveTranslation()
+        refreshTranslation()
+    }
+
+    override fun onTranslateTarget(anchor: View) {
+        val menu = PopupMenu(this, anchor)
+        TARGETS.forEachIndexed { i, t ->
+            menu.menu.add(0, i, i, if (tr.installed?.contains(t.code) != false) t.name else "${t.name} ↓").apply { isCheckable = true; isChecked = t == tr.target }
+        }
+        menu.setOnMenuItemClickListener { item ->
+            setTarget(TARGETS[item.itemId])
+            true
+        }
+        runCatching { menu.show() }.onFailure {
+            // No popup window in this host: step to the next target instead.
+            setTarget(TARGETS[(TARGETS.indexOf(tr.target) + 1) % TARGETS.size])
+        }
+    }
+
+    private fun setTarget(target: Target) {
+        stopDictation()
+        tr = tr.copy(target = target)
+        committedPreview = ""
+        original = ""
+        kb.setPreview("", "")
+        kb.setTranslation(tr)
+        saveTranslation()
+        refreshTranslation()
+    }
+
     override fun onLayer(l: Layer) {
         stopDictation()
         kb.setLayer(l)
@@ -535,6 +632,18 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             }
             if (i.hasExtra("stop")) stopDictation()
             if (i.hasExtra("idle_ms")) { idleUnloadMs = i.getLongExtra("idle_ms", IDLE_UNLOAD_MS); scheduleUnload() }
+            i.getStringExtra("translate")?.let { code ->
+                tr = tr.copy(on = code != "off", target = targetByCode(code) ?: tr.target)
+                kb.setTranslation(tr)
+                saveTranslation()
+                refreshTranslation()
+            }
+            i.getStringExtra("probe")?.let { spec ->
+                // from|to|text: translate with freshly loaded packs and log the times (TTPerf) and the result.
+                val (from, to, text) = spec.split("|", limit = 3)
+                bg.execute { Log.i(TAG, "probe $from->$to: ${runCatching { translateProbe(modelsDir().path, from, to, text) }}") }
+            }
+            if (i.hasExtra("pss")) Log.i(TAG, "pss_kb=${Debug.getPss()} loaded=${engine.isLoaded()} target=$loadedTarget")
             if (i.hasExtra("unload")) bg.execute { engine.unload() }
             if (i.hasExtra("load")) warmUp()
         }

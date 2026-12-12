@@ -29,7 +29,7 @@
   const heading = (node: HTMLElement) => node.focus();
 
   async function next1() {
-    await saveSettings(target ? { mode: "translation", targetLang: target } : { mode: "dictation" });
+    await saveSettings(target ? { mode: "translation", targetLang: target, ...(onAndroid() ? { sourceLang: "en" } : {}) } : { mode: "dictation" });
     if (downloadBytes) void downloadModels(todo);
     go(2);
   }
@@ -71,7 +71,7 @@
         <legend>I speak</legend>
         <div class="seg wrapseg">
           {#each LANGS as l}
-            <label><input type="radio" name="spoken" checked={s.sourceLang === l.code} disabled={speechUnavailable(l.code)} onchange={() => { saveSettings({ sourceLang: l.code }); if (target === l.code) target = ""; }} /><span><span class="mono">{l.iso}</span>&nbsp;<span lang={l.tag}>{l.endonym}</span>{#if speechUnavailable(l.code)} · unavailable{/if}</span></label>
+            <label><input type="radio" name="spoken" checked={s.sourceLang === l.code} disabled={speechUnavailable(l.code) || (onAndroid() && !!target && l.code !== "en")} onchange={() => { saveSettings({ sourceLang: l.code }); if (target === l.code) target = ""; }} /><span><span class="mono">{l.iso}</span>&nbsp;<span lang={l.tag}>{l.endonym}</span>{#if speechUnavailable(l.code)} · unavailable{:else if onAndroid() && target && l.code !== "en"} · not with translation on the phone{/if}</span></label>
           {/each}
         </div>
       </fieldset>
@@ -83,7 +83,7 @@
         </select>
         {#if !translationAvailable(s.sourceLang)}<span class="caption">Cantonese translation is unavailable until validated.</span>{/if}
       </label>
-      {#if target}
+      {#if target && !onAndroid()}
         <label class="cluster"><input type="checkbox" bind:checked={reverse} /> <span>Also install reverse direction ({lang(target).iso} → {lang(s.sourceLang).iso})</span></label>
       {/if}
 

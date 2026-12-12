@@ -315,11 +315,7 @@ impl Models {
         };
         // Loading leaves much freed memory resident (Bergamot reads each model
         // and then copies it, and a switch drops a whole set): hand it back.
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        // SAFETY: glibc's malloc_trim is safe to call at any time.
-        unsafe {
-            malloc_trim(0)
-        };
+        give_back_memory();
         listener(Status::State(State::Idle));
         Ok(models)
     }
@@ -372,6 +368,26 @@ fn commands(lang: Lang) -> Result<Commands> {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 unsafe extern "C" {
     fn malloc_trim(pad: usize) -> i32;
+}
+
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    fn mallopt(param: i32, value: i32) -> i32;
+}
+
+/// Hand freed heap back to the system (after loading models, which reads and copies them).
+pub(crate) fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: glibc's malloc_trim is safe to call at any time.
+    unsafe {
+        malloc_trim(0)
+    };
+    #[cfg(target_os = "android")]
+    // SAFETY: mallopt with M_PURGE / M_PURGE_ALL only releases free memory; an unknown option returns 0.
+    unsafe {
+        mallopt(-101, 0);
+        mallopt(-104, 0);
+    }
 }
 
 /// One dictation, from hotkey to hotkey.
