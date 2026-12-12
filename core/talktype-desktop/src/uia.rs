@@ -441,6 +441,13 @@ impl Uia {
             }
             ok
         };
+        if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
+            eprintln!(
+                "uia: read_back waited_ok={} still_quiet={still_quiet} typed={:?}",
+                waited.is_ok(),
+                typed_norm
+            );
+        }
         let Ok(seen) = waited else {
             return String::new();
         };
@@ -492,6 +499,9 @@ impl Uia {
         // §4.5 "use the app's Undo" message even before any record check.
         let before = self.request_snapshot(&runtime_id, true)?;
         let Some(owned) = owned else {
+            if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
+                eprintln!("uia: no owned record");
+            }
             return Err(CHANGED.into());
         };
         let expected_norm = normalize_newlines(expected);
@@ -503,6 +513,23 @@ impl Uia {
                     .focused
                     .is_some_and(|at| state.elements.get(at) == Some(&runtime_id))
         };
+        if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
+            eprintln!(
+                "uia: erase check gen_ok={generation_ok} rid_eq={} chars={}/{} sel={} bh={} bl={}/{} ah={} al={}/{} ends={} before_tail={:?}",
+                owned.runtime_id == runtime_id,
+                expected_chars,
+                owned.chars,
+                before.has_selection,
+                before.before_hash == owned.before_hash,
+                before.before_len,
+                owned.before_len,
+                before.after_hash == owned.after_hash,
+                before.after_len,
+                owned.after_len,
+                before.before.ends_with(&expected_norm),
+                before.before.chars().rev().take(30).collect::<String>()
+            );
+        }
         if !generation_ok
             || owned.runtime_id != runtime_id
             || expected_norm.is_empty()
@@ -1070,11 +1097,11 @@ fn select_and_verify(
     let (_elem, pattern) = focused_text_pattern(automation, expected_rid, true)?;
     let caret = single_selection(&pattern)?;
     if snapshot_at(&pattern, &caret)? != *before {
-        return Err(CHANGED.to_owned());
+        return Err(chg(line!()));
     }
 
     // Build the candidate suffix range ending at `caret`.
-    let target = unsafe { caret.Clone() }.map_err(|_| CHANGED.to_owned())?;
+    let target = unsafe { caret.Clone() }.map_err(|_| chg(line!()))?;
     let initial_units =
         i32::try_from(expected_norm.encode_utf16().count()).map_err(|_| UNSUPPORTED)?;
     unsafe {
@@ -1084,7 +1111,7 @@ fn select_and_verify(
             -initial_units,
         )
     }
-    .map_err(|_| CHANGED.to_owned())?;
+    .map_err(|_| chg(line!()))?;
 
     // Fine-tune Start to handle providers whose TextUnit_Character counts
     // UTF-16 code units vs code points vs CRLF pairs.
@@ -1092,7 +1119,7 @@ fn select_and_verify(
     for _ in 0..=MAX_ADJUST {
         let got = normalize_newlines(
             &unsafe { target.GetText(-1) }
-                .map_err(|_| CHANGED.to_owned())?
+                .map_err(|_| chg(line!()))?
                 .to_string(),
         );
         if got == expected_norm {
@@ -1107,13 +1134,13 @@ fn select_and_verify(
         let moved = unsafe {
             target.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, step)
         }
-        .map_err(|_| CHANGED.to_owned())?;
+        .map_err(|_| chg(line!()))?;
         if moved == 0 {
             break;
         }
     }
     if !matched {
-        return Err(CHANGED.to_owned());
+        return Err(chg(line!()));
     }
     let end_matches_caret = unsafe {
         target.CompareEndpoints(
@@ -1122,21 +1149,21 @@ fn select_and_verify(
             TextPatternRangeEndpoint_Start,
         )
     }
-    .map_err(|_| CHANGED.to_owned())?
+    .map_err(|_| chg(line!()))?
         == 0;
     if !end_matches_caret {
-        return Err(CHANGED.to_owned());
+        return Err(chg(line!()));
     }
 
     // Select the range via TextPattern, then read back and verify the selection.
     unsafe { target.Select() }.map_err(|_| UNSUPPORTED.to_owned())?;
     let actual = single_selection(&pattern)?;
     let same_range = unsafe { actual.Compare(&target) }
-        .map_err(|_| CHANGED.to_owned())?
+        .map_err(|_| chg(line!()))?
         .as_bool();
     let actual_text = normalize_newlines(
         &unsafe { actual.GetText(-1) }
-            .map_err(|_| CHANGED.to_owned())?
+            .map_err(|_| chg(line!()))?
             .to_string(),
     );
     let selected = snapshot_at(&pattern, &actual)?;
@@ -1146,10 +1173,18 @@ fn select_and_verify(
         || before.before.strip_suffix(expected_norm) != Some(selected.before.as_str())
         || before.after != selected.after
     {
-        return Err(CHANGED.to_owned());
+        return Err(chg(line!()));
     }
     focused_text_pattern(automation, expected_rid, true)?;
     Ok(())
+}
+
+/// Diagnostic: with TALKTYPE_DEBUG_UIA set, say which UIA step refused.
+fn chg(line: u32) -> String {
+    if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
+        eprintln!("uia: refused at uia.rs:{line}");
+    }
+    CHANGED.to_owned()
 }
 
 fn single_selection(pattern: &IUIAutomationTextPattern) -> Result<IUIAutomationTextRange, String> {

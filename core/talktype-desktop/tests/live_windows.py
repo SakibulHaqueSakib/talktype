@@ -280,7 +280,7 @@ def start_dictate(feed_path: Path, log_path: Path) -> subprocess.Popen:
         [str(BIN), "--test-feed", str(feed_path)],
         stderr=log_f,
         stdout=subprocess.PIPE,
-        env=os.environ.copy(),
+        env={**os.environ, "TALKTYPE_DEBUG_UIA": "1"},
     )
     proc._talktype_log_file = log_f  # type: ignore[attr-defined]
     ok = wait_until(lambda: "ready:" in read_log(log_path) or proc.poll() is not None, timeout=60.0)
