@@ -61,6 +61,8 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     private var earlyRelease: Pair<Long, String?>? = null
     private var heldDebugText: String? = null
     private var destroyed = false
+    private var detached = false
+    private var detachNote = ""
     @Volatile private var feedThread: Thread? = null
     private val feedLock = Any()
     private var idleUnloadMs = IDLE_UNLOAD_MS
@@ -119,19 +121,35 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
-        val field = "${attribute?.packageName}/${attribute?.fieldId}/${attribute?.inputType}"
-        if (!restarting || field != lastField) {
-            stopDictation("new input field (restarting=$restarting)")
+        val type = attribute?.inputType ?: 0
+        val cls = type and android.text.InputType.TYPE_MASK_CLASS
+        val variation = type and android.text.InputType.TYPE_MASK_VARIATION
+        val secureNow = isPassword(cls, variation)
+        // The same field is the same package and field id (and name, hint, label), numeric or not. The input type
+        // and its flags (auto-correct, multi-line, even none) change between restarts in some editors (Docs, WhatsApp): still the same
+        // field, so a dictation in progress carries on. An app that drops and re-binds its connection (no
+        // `restarting`) is the same field too, if it comes back within the grace period.
+        val numeric = cls == android.text.InputType.TYPE_CLASS_PHONE || cls == android.text.InputType.TYPE_CLASS_NUMBER
+        val field = with(attribute) { "${this?.packageName}/${this?.fieldId}/${this?.fieldName}/${this?.hintText}/${this?.label}/$numeric" }
+        val sameField = field == lastField && (restarting || detached) && secureNow == secure
+        if (debuggable()) Log.i(TAG, "onStartInput restarting=$restarting sameField=$sameField dictating=$dictating type=$type")
+        if (sameField) {
+            rejoinSession()
+        } else {
+            stopDictation(
+                "new input field (restarting=$restarting)",
+                note = if (dictating) "field changed" else null,
+            )
             editorId++
             lastField = field
             committedPreview = ""
         }
-        val type = attribute?.inputType ?: 0
-        val cls = type and android.text.InputType.TYPE_MASK_CLASS
-        val variation = type and android.text.InputType.TYPE_MASK_VARIATION
-        secure = isPassword(cls, variation)
+        secure = secureNow
         sink.editor = if (secure) 0 else editorId
-        applier.attach(currentInputConnection?.let { IcLink(it) }, editorId, forceCommitOnly = type == android.text.InputType.TYPE_NULL)
+        val link = currentInputConnection?.let { IcLink(it) }
+        if (sameField) applier.rebind(link, forceCommitOnly = type == android.text.InputType.TYPE_NULL)
+        else applier.attach(link, editorId, forceCommitOnly = type == android.text.InputType.TYPE_NULL)
+        sink.attach()
         pendingLayer = when {
             secure -> Layer.QWERTY
             cls == android.text.InputType.TYPE_CLASS_PHONE || cls == android.text.InputType.TYPE_CLASS_NUMBER -> Layer.PHONE
@@ -145,13 +163,21 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        // The view came back (no new input start in between): the same field, so the session waiting for it goes on.
+        if (detached) { rejoinSession(); sink.attach() }
         kb.secure = secure
         kb.enterLabel = enterLabel
-        if (!restarting) {
+        if (!restarting && !dictating) {
             committedPreview = ""
             kb.setPreview("", "")
         }
-        kb.setMicState(if (hasMic()) MicState.IDLE else MicState.NEEDS_PERMISSION)
+        // The keyboard view is rebuilt on a restart: it must show what the mic is doing, not "idle".
+        kb.setMicState(when {
+            dictating && holdDown -> MicState.COMMAND
+            dictating && !commandOnly && sessionListening -> MicState.LISTENING
+            hasMic() -> MicState.IDLE
+            else -> MicState.NEEDS_PERMISSION
+        })
         kb.setLayer(pendingLayer)
         // The companion may have changed the mode or target, or downloaded a pack, since the keyboard last opened.
         refreshTranslation(reload = true)
@@ -160,15 +186,52 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
-        stopDictation("input view finished")
+        detachSession("keyboard closed")
         super.onFinishInputView(finishingInput)
     }
 
     override fun onFinishInput() {
-        stopDictation("input finished")
-        sink.editor = 0
-        applier.attach(null, editorId)
+        val live = detachSession("field closed")
+        if (live) {
+            applier.detach()
+        } else {
+            sink.editor = 0
+            applier.attach(null, editorId)
+        }
         super.onFinishInput()
+    }
+
+    /**
+     * The editor's connection or the keyboard view went away. A running dictation does not stop for that at once: apps
+     * re-bind their connection all the time without the user leaving the field. The mic keeps recording, the engine
+     * holds what it hears (see [EngineSink.detach]), and the session ends only if the same field is not back within
+     * [EngineSink.GRACE_MS]. Returns whether a session is waiting for that.
+     */
+    private fun detachSession(why: String): Boolean {
+        if (!(dictating || mic != null || feedThread != null) || commandOnly || holdDown) {
+            stopDictation(why, note = if (dictating) why else null)
+            return false
+        }
+        if (!detached) {
+            detached = true
+            detachNote = why
+            sink.detach()
+            main.postDelayed(graceExpired, EngineSink.GRACE_MS)
+        }
+        return true
+    }
+
+    private fun rejoinSession() {
+        detached = false
+        main.removeCallbacks(graceExpired)
+    }
+
+    private val graceExpired = Runnable {
+        if (detached) {
+            val why = detachNote
+            sink.editor = 0
+            stopDictation(why, note = why)
+        }
     }
 
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int, candidatesStart: Int, candidatesEnd: Int) {
@@ -285,10 +348,10 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     /** The target the engine was last told, so a changed one reloads. Only touched on [bg]/main in order. */
     @Volatile private var loadedTarget: String? = null
 
-    private fun flash(text: String, committed: String = committedPreview) {
+    private fun flash(text: String, committed: String = committedPreview, holdMs: Long = 2500) {
         kb.setPreview(committed, text)
         main.removeCallbacks(clearFlash)
-        main.postDelayed(clearFlash, 2500)
+        main.postDelayed(clearFlash, holdMs)
     }
 
     private val clearFlash = Runnable { if (::kb.isInitialized) kb.setPreview(committedPreview, "") }
@@ -302,10 +365,12 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                 is EngineState.Loading -> if (!commandOnly) kb.setMicState(MicState.LOADING, "Loading ${st.language} model")
                 is EngineState.Idle -> {
                     if (sessionListening) {
+                        // Idle while still dictating means the engine ended the session itself (typing failed).
+                        val byItself = dictating && !commandOnly
                         sessionListening = false
                         sessionPending = false
                         dictating = false
-                        stopDictation("engine idle")
+                        stopDictation("engine idle", note = if (byItself) "dictation ended" else null)
                     }
                     if (!sessionPending) {
                         kb.setMicState(if (hasMic()) MicState.IDLE else MicState.NEEDS_PERMISSION)
@@ -340,7 +405,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                     EngineFault.MODEL_MISSING ->
                         if (tr.on) { tr = tr.copy(installed = (tr.installed ?: emptySet()) - tr.target.code); kb.setTranslation(tr); kb.setMicState(MicState.IDLE) }
                         else kb.setMicState(MicState.ERROR, "Model not installed")
-                    EngineFault.DELIVERY -> { flash("Typing stopped"); stopDictation("delivery error: ${e.message}") }
+                    EngineFault.DELIVERY -> { stopDictation("delivery error: ${e.message}", note = if (e.message.contains("field-closed")) "field closed" else "typing failed, text kept for Copy") }
                     else -> flash(e.message)
                 }
             }
@@ -397,7 +462,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         capture = MicCapture(deferFrames, ::pushAudio) {
             main.post {
                 if (mic === capture) {
-                    stopDictation("microphone lost")
+                    stopDictation("microphone lost", note = "microphone unavailable")
                     kb.setMicState(MicState.ERROR, "Microphone unavailable")
                 }
             }
@@ -417,8 +482,15 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         engine.push(samples.asList(), capturedNs.toULong(), age.toULong())
     }
 
-    private fun stopDictation(why: String = "unspecified") {
+    /**
+     * Ends the session. `note` is why, when the user did not ask for it: the preview shows "Stopped: <note>" so a
+     * dictation that ended by itself never looks like one that is still listening.
+     */
+    private fun stopDictation(why: String = "unspecified", note: String? = null) {
         if (dictating || mic != null || feedThread != null) Log.i(TAG, "session end: $why")
+        detached = false
+        main.removeCallbacks(graceExpired)
+        sink.attach()
         holdDown = false
         commandOnly = false
         commandReady = false
@@ -435,7 +507,12 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             // Order stop after load/start even when the pad is tapped while loading.
             bg.execute { engine.stop() }
         }
-        if (::kb.isInitialized) scheduleUnload()
+        if (::kb.isInitialized) {
+            // The button follows the mic: it is not left on "listening" while the stop waits behind a model load.
+            kb.setMicState(if (hasMic()) MicState.IDLE else MicState.NEEDS_PERMISSION)
+            if (note != null) flash("Stopped: $note", holdMs = STOP_NOTE_MS)
+            scheduleUnload()
+        }
     }
 
     // ------------------------------------------------------------------ KeyboardView.Listener
@@ -621,7 +698,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             }
             if (i.hasExtra("level")) kb.setLevel(i.getFloatExtra("level", 0f))
             i.getStringExtra("feed")?.let {
-                feed(File(it), i.getFloatExtra("rt", 4f), i.getBooleanExtra("keep", false), parseHolds(i.getStringExtra("holds")))
+                feed(File(it), i.getFloatExtra("rt", 4f), i.getBooleanExtra("keep", false), parseHolds(i.getStringExtra("holds")), i.getLongExtra("hold_lag_ms", 0))
             }
             if (i.hasExtra("tap_mic")) onMicTap()
             if (i.hasExtra("cmd_down")) onCommand(CommandEdge.DOWN, System.nanoTime())
@@ -662,15 +739,15 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
      * Debug: plays a WAV into the engine as if it came from the mic (the `-no-audio` emulator has no host mic).
      * `speed` is the multiple of real time; 0 pushes it all at once (to measure the engine's own speed).
      */
-    private fun feed(wav: File, speed: Float, keep: Boolean, holds: List<Pair<Double, Double>> = emptyList()) {
+    private fun feed(wav: File, speed: Float, keep: Boolean, holds: List<Pair<Double, Double>> = emptyList(), lagMs: Long = 0) {
         if (secure) {
             Log.i(TAG, "clip refused in password field")
             return
         }
         if (feedThread != null || mic != null || commandOnly) return
         if (dictating && sessionListening) {
-            playClip(wav, speed, keep, holds)
-        } else if (startDictation { playClip(wav, speed, keep, holds) } && !engine.isLoaded()) {
+            playClip(wav, speed, keep, holds, lagMs)
+        } else if (startDictation { playClip(wav, speed, keep, holds, lagMs) } && !engine.isLoaded()) {
             kb.setMicState(MicState.LOADING, "Loading English model")
         }
     }
@@ -679,7 +756,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     private fun parseHolds(text: String?): List<Pair<Double, Double>> =
         text.orEmpty().split(",").filter { it.contains(":") }.map { it.substringBefore(":").toDouble() to it.substringAfter(":").toDouble() }
 
-    private fun playClip(wav: File, speed: Float, keep: Boolean, holds: List<Pair<Double, Double>> = emptyList()) {
+    private fun playClip(wav: File, speed: Float, keep: Boolean, holds: List<Pair<Double, Double>> = emptyList(), lagMs: Long = 0) {
         val thread = Thread({
             val current = Thread.currentThread()
             try {
@@ -697,7 +774,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                     while (edges.isNotEmpty() && edges.first().first * Wav.RATE <= end) {
                         val (at, edge) = edges.removeFirst()
                         val atNs = startNs + (at * 1e9 / speed.toDouble()).toLong()
-                        main.post { onCommand(edge, atNs) }
+                        main.postDelayed({ onCommand(edge, atNs) }, lagMs) // lagMs: a main thread that was busy when the pad was touched
                     }
                     val wait = captured - System.nanoTime()
                     if (wait > 0) Thread.sleep(wait / 1_000_000, (wait % 1_000_000).toInt())
@@ -737,6 +814,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     companion object {
         const val TAG = "TTIme"
         const val DEBUG_ACTION = "org.talktype.ime.DEBUG"
+        const val STOP_NOTE_MS = 8000L
         const val IDLE_UNLOAD_MS = 5 * 60 * 1000L // plan-app §1.5
     }
 }

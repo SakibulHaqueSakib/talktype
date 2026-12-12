@@ -67,9 +67,74 @@ class TextOpsApplier {
         link = newLink
         editor = newEditor
         owned = ""
+        earlier.clear()
         awaitingEcho = false
         lastSelStart = -1
         commitOnly = forceCommitOnly
+    }
+
+    /**
+     * The connection is gone for a moment but the editor is the same (the keyboard waits for it to come back): keep the
+     * owned span as it is, since the editor may have finished it as plain text and [rebind] has to find it.
+     */
+    fun detach() {
+        link = null
+        pendingRebind = false
+        awaitingEcho = false
+    }
+
+    /**
+     * The same editor again, on a new connection. An editor that restarts its input finishes the composing text: what
+     * the engine still owns is then plain text before the caret, and committing the words again would type them twice.
+     * So the owned span is put back as composing text, but only if that is exactly what the editor shows before the
+     * caret, with nothing selected (the verified-edit rule: nothing is touched on a guess). Otherwise it is forgotten.
+     */
+    fun rebind(newLink: EditorLink?, forceCommitOnly: Boolean = false) {
+        link = newLink
+        awaitingEcho = false
+        lastSelStart = -1
+        commitOnly = commitOnly || forceCommitOnly
+        val l = newLink
+        if (owned.isEmpty() || l == null) { earlier.clear(); pendingRebind = false; return }
+        try {
+            // A restarting editor often reports the new connection before it can be read: nothing is decided on a
+            // null read. The span is kept, and the next event of the restart ([onSelectionUpdate] too) asks again.
+            if (l.getTextBeforeCursor(1) == null) {
+                pendingRebind = true
+                return
+            }
+            pendingRebind = false
+            // The editor finished the composing text before our next update arrived: that update then went in after
+            // it. Plain text "earlier + owned" is what the editor shows; put the owned span alone back.
+            val twice = earlier.firstOrNull { it.isNotEmpty() && l.getTextBeforeCursor(it.length + owned.length)?.toString() == it + owned }
+            if (twice != null && l.getSelectedText().isNullOrEmpty()) {
+                l.beginBatchEdit()
+                try {
+                    l.deleteSurroundingText(twice.length + owned.length, 0)
+                    if (!l.setComposingText(owned, 1)) owned = ""
+                } finally {
+                    l.endBatchEdit()
+                }
+                awaitingEcho = owned.isNotEmpty()
+                earlier.clear()
+                return
+            }
+            val tail = l.getTextBeforeCursor(owned.length)?.toString()
+            if (tail == owned && l.getSelectedText().isNullOrEmpty()) {
+                l.beginBatchEdit()
+                try {
+                    l.deleteSurroundingText(owned.length, 0)
+                    if (!l.setComposingText(owned, 1)) owned = ""
+                } finally {
+                    l.endBatchEdit()
+                }
+                awaitingEcho = owned.isNotEmpty()
+            } else {
+                owned = ""
+            }
+        } catch (e: RuntimeException) {
+            owned = ""
+        }
     }
 
     fun apply(op: TextOp): Ack {
@@ -89,8 +154,17 @@ class TextOpsApplier {
         }
     }
 
+    // What the owned span was before each of its recent updates, newest first: if an editor finished the composing text
+    // behind our back, one of these is now plain text just before the current span ([rebind] looks for it).
+    private val earlier = ArrayDeque<String>()
+    private var pendingRebind = false
+
     private fun setOwned(l: EditorLink, text: String): Boolean {
         if (!l.setComposingText(text, 1)) return false
+        if (owned.isNotEmpty() && owned != text) {
+            earlier.addFirst(owned)
+            if (earlier.size > EARLIER) earlier.removeLast()
+        }
         owned = text
         awaitingEcho = text.isNotEmpty()
         return true
@@ -99,7 +173,10 @@ class TextOpsApplier {
     private fun tentative(l: EditorLink, op: TextOp.Tentative): Ack {
         if (commitOnly) return Ack.Ok(op.seq, "") // nothing is typed until it is stable
         if (op.text.isEmpty() && owned.isEmpty()) return Ack.Ok(op.seq, "")
-        return if (setOwned(l, op.text)) Ack.Ok(op.seq, "") else Ack.Fail(op.seq, "", "composing-rejected")
+        // Tentative text is only a preview: an editor that refuses it must not end the session. Nothing is lost,
+        // since the words stay with the engine until they are committed.
+        setOwned(l, op.text) // on a refusal the owned span stays what it was
+        return Ack.Ok(op.seq, "")
     }
 
     private fun commit(l: EditorLink, op: TextOp.Commit): Ack {
@@ -108,6 +185,7 @@ class TextOpsApplier {
             if (op.stable.isNotEmpty()) {
                 if (!l.commitText(op.stable, 1)) return Ack.Fail(op.seq, "", "commit-rejected")
                 owned = ""
+                earlier.clear()
                 awaitingEcho = false
             } else if (owned.isNotEmpty()) {
                 l.setComposingText("", 1)
@@ -195,6 +273,7 @@ class TextOpsApplier {
      */
     fun onSelectionUpdate(newSelStart: Int, candidatesStart: Int, candidatesEnd: Int) {
         val l = link
+        if (pendingRebind) rebind(l)
         val moved = newSelStart != lastSelStart
         lastSelStart = newSelStart
         if (!awaitingEcho || l == null) return
@@ -213,5 +292,6 @@ class TextOpsApplier {
 
     private companion object {
         const val CONTEXT = 16
+        const val EARLIER = 6
     }
 }

@@ -46,7 +46,7 @@ class FakeEditor(
     override fun finishComposingText(): Boolean { composing = null; return true }
     override fun deleteSurroundingText(before: Int, after: Int): Boolean {
         calls += "delete:$before"
-        if (deleteWorks) replace(cursor - before, cursor + after, "")
+        if (deleteWorks) { replace(cursor - before, cursor + after, ""); composing = null } // deleting composing text ends the region
         return true
     }
     override fun getTextBeforeCursor(n: Int): CharSequence? = text.substring(maxOf(0, cursor - n), cursor)
@@ -241,5 +241,67 @@ class TextOpsApplierTest {
         assertEquals("", applier.readBack("Hello ", "Hello "))
         applier.attach(null, ed)
         assertEquals("", applier.readBack("Hello ", "Hello "))
+    }
+
+    // --- the same editor on a new connection (an app that restarts its input; task 48) ---
+
+    @Test fun a_restart_that_finished_the_composing_text_does_not_make_it_typed_twice() {
+        applier.apply(TextOp.Tentative(++seq, ed, "hello wor"))
+        field.composing = null // the editor finished the composing text when it restarted input
+        applier.rebind(field)
+        assertEquals("hello wor", applier.owned)
+        assertEquals("hello wor", field.text)
+        applier.apply(TextOp.Commit(++seq, ed, "hello world", ""))
+        assertEquals("hello world", field.text)
+    }
+
+    @Test fun a_restart_that_kept_the_composing_text_leaves_one_copy() {
+        applier.apply(TextOp.Tentative(++seq, ed, "one two"))
+        applier.rebind(field)
+        assertEquals("one two", field.text)
+        applier.apply(TextOp.Commit(++seq, ed, "one two three", ""))
+        assertEquals("one two three", field.text)
+    }
+
+    @Test fun after_a_restart_text_that_is_not_the_owned_span_is_left_alone() {
+        applier.apply(TextOp.Tentative(++seq, ed, "maybe"))
+        field.composing = null
+        field.text = "something else"
+        field.cursor = field.text.length
+        applier.rebind(field)
+        assertEquals("", applier.owned)
+        assertEquals("something else", field.text)
+    }
+
+    @Test fun a_detached_applier_keeps_its_owned_span_for_the_rebind() {
+        applier.apply(TextOp.Tentative(++seq, ed, "keep me"))
+        applier.detach()
+        assertEquals("keep me", applier.owned)
+        assertEquals("no-connection", (applier.apply(TextOp.Commit(++seq, ed, "x", "")) as Ack.Fail).reason)
+        applier.rebind(field)
+        assertEquals("keep me", field.text)
+    }
+
+    @Test fun a_restart_between_two_updates_leaves_only_the_current_span() {
+        applier.apply(TextOp.Tentative(++seq, ed, "many people"))
+        field.composing = null // the editor finished it: the next update goes in after it
+        applier.apply(TextOp.Tentative(++seq, ed, "many people don't"))
+        assertEquals("many peoplemany people don't", field.text)
+        applier.rebind(field)
+        assertEquals("many people don't", field.text)
+        applier.apply(TextOp.Commit(++seq, ed, "Many people don't", ""))
+        assertEquals("Many people don't", field.text)
+    }
+
+    @Test fun a_connection_that_cannot_be_read_yet_keeps_the_owned_span_for_the_next_event() {
+        applier.apply(TextOp.Tentative(++seq, ed, "hello wor"))
+        field.composing = null
+        val unready = object : EditorLink by field { override fun getTextBeforeCursor(n: Int): CharSequence? = null }
+        applier.rebind(unready)
+        assertEquals("hello wor", applier.owned)
+        applier.onSelectionUpdate(field.text.length, -1, -1) // an event of the restart, now readable
+        applier.rebind(field)
+        assertEquals("hello wor", field.text)
+        assertEquals("hello wor", applier.owned)
     }
 }

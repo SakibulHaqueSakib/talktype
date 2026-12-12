@@ -49,43 +49,57 @@ class MicCapture(
         val buffered = ArrayDeque<Frame>()
         var read = 0L
         var finished = false
+        var reopened = 0
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            if (!running) return
-            val rec = openRecorder()
-            try {
-                if (!running || rec.state != AudioRecord.STATE_INITIALIZED) return
-                rec.startRecording()
-                if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) return
-                Log.i("TTPerf", "mic buffer_frames=${rec.bufferSizeInFrames} capture_chunk_samples=$CHUNK_SAMPLES")
+            // One capture for the whole session. The recorder is only reopened if the audio server drops it under us
+            // (a phone call, another app taking the mic and giving it back): ending the session for that is worse.
+            while (running && !finished) {
+                val rec = openRecorder()
+                var dropped = false
+                try {
+                    if (!running || rec.state != AudioRecord.STATE_INITIALIZED) return
+                    rec.startRecording()
+                    if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) return
+                    Log.i("TTPerf", "mic buffer_frames=${rec.bufferSizeInFrames} capture_chunk_samples=$CHUNK_SAMPLES reopened=$reopened")
 
-                while (running) {
-                    val n = rec.read(pcm, 0, pcm.size)
-                    if (n < 0) break
-                    if (n == 0 || !running) continue
-                    read += n
-                    val now = System.nanoTime()
-                    val captured = if (rec.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
-                        (stamp.nanoTime + (read - stamp.framePosition) * NS_PER_SAMPLE).coerceAtMost(now)
-                    } else now
-                    logFirstCommandAudio(captured, now)
-                    val frame = Frame(FloatArray(n) { pcm[it] / 32768f }, captured)
-                    if (ready.count == 0L) {
-                        while (running && buffered.isNotEmpty()) deliver(buffered.removeFirst())
-                        deliver(frame)
-                    } else if (read <= 15 * Wav.RATE) {
-                        buffered.addLast(frame)
-                    } else {
-                        break
+                    while (running) {
+                        val n = rec.read(pcm, 0, pcm.size)
+                        if (n < 0) {
+                            dropped = true
+                            break
+                        }
+                        if (n == 0 || !running) continue
+                        read += n
+                        val now = System.nanoTime()
+                        val captured = if (rec.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                            (stamp.nanoTime + (read - stamp.framePosition) * NS_PER_SAMPLE).coerceAtMost(now)
+                        } else now
+                        logFirstCommandAudio(captured, now)
+                        val frame = Frame(FloatArray(n) { pcm[it] / 32768f }, captured)
+                        if (ready.count == 0L) {
+                            while (running && buffered.isNotEmpty()) deliver(buffered.removeFirst())
+                            deliver(frame)
+                        } else if (read <= 15 * Wav.RATE) {
+                            buffered.addLast(frame)
+                        } else {
+                            return
+                        }
+                        if (captured >= finishNs) {
+                            finished = true
+                            break
+                        }
                     }
-                    if (captured >= finishNs) {
-                        finished = true
-                        break
-                    }
+                } finally {
+                    runCatching { rec.stop() }
+                    rec.release()
                 }
-            } finally {
-                runCatching { rec.stop() }
-                rec.release()
+                if (dropped) {
+                    if (!running || ++reopened > MAX_REOPENS) return
+                    Log.w(TalkTypeIme.TAG, "AudioRecord was dropped; reopening ($reopened)")
+                    // `read` is a sample count on the recorder's own clock: the new recorder starts at 0 again.
+                    read = 0
+                }
             }
             if (finished) {
                 // Cold model load can outlast the hold. Release the recorder
@@ -125,6 +139,7 @@ class MicCapture(
     }
 
     companion object {
+        private const val MAX_REOPENS = 3
         const val CHUNK_SAMPLES = Wav.RATE / 50
         const val NS_PER_SAMPLE = 1_000_000_000L / Wav.RATE
     }

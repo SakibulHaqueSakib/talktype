@@ -449,7 +449,13 @@ pub enum Mark {
 
 /// A key-down this far behind the audio is clock noise (the X server's time
 /// against the microphone's), not a key that came late: 50 ms of samples.
+#[cfg(not(target_os = "android"))]
 const SKEW: i64 = SAMPLE_RATE as i64 / 20;
+/// On a phone the touch often waits on a busy main thread (a slow editor's commit, a GC pause) before it reaches
+/// the engine. What was captured in that wait is still in the 400 ms command pre-roll, which the command falls
+/// back on, so a late press is a command and not a cancelled one whose words are lost: 300 ms of samples.
+#[cfg(target_os = "android")]
+const SKEW: i64 = SAMPLE_RATE as i64 * 3 / 10;
 
 /// What the timeline hands, in order, to whoever acts on the audio.
 trait Router {
