@@ -95,7 +95,9 @@ pub fn mark(words: &[String]) -> Option<Vec<String>> {
 /// Core's `format` hook: `before` is the text already typed, `stable` the raw
 /// words committing now, `after` the raw words heard after them.
 pub fn format(before: &str, stable: &str, after: &str) -> String {
-    format_with(mark, before, stable, after)
+    crate::perf::measure(crate::perf::Stage::Punctuation, || {
+        format_with(mark, before, stable, after)
+    })
 }
 
 fn format_with(

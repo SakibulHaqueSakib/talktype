@@ -29,7 +29,7 @@ enum class MicState { IDLE, LOADING, LISTENING, COMMAND, NEEDS_PERMISSION, ERROR
 class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(ctx) {
     interface Listener {
         fun onMicTap()
-        fun onCommand(down: Boolean)
+        fun onCommand(edge: CommandEdge, atNs: Long)
         fun onChar(s: String)
         fun onBackspace()
         fun onEnter()
@@ -55,12 +55,25 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
     private var vu: VuMeter? = null
     private var preview: TextView? = null
     private var micPad: View? = null
+    private var commandPad: LinearLayout? = null
     private val handler = Handler(Looper.getMainLooper())
 
     fun setLook(l: Look) { look = l; rebuild() }
     fun setLayer(l: Layer) { layer = l; rebuild() }
 
-    fun setMicState(s: MicState, label: String = "") { micState = s; micLabel = label; rebuild() }
+    fun setMicState(s: MicState, label: String = "") {
+        if (micState == s && micLabel == label) return
+        micState = s
+        micLabel = label
+        commandPad?.let(::renderCommandPad)
+        val previous = micPad ?: return
+        val row = previous.parent as? LinearLayout ?: return
+        // Keep the command pad and its touch target attached while its state changes.
+        val params = previous.layoutParams
+        row.removeView(previous)
+        vu = null
+        row.addView(micPadView(), params)
+    }
 
     fun setPreview(committedText: String, tentativeText: String) {
         committed = committedText; tentative = tentativeText
@@ -74,7 +87,7 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
     private fun rebuild() {
         val p = look.p
         removeAllViews()
-        vu = null; preview = null; micPad = null
+        vu = null; preview = null; micPad = null; commandPad = null
         setBackgroundColor(p.bgCanvas)
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -189,39 +202,84 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
         setOnClickListener { } // accessibility click
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun commandPad(): View {
-        val p = look.p
-        val active = micState == MicState.COMMAND
-        val enabled = micState == MicState.LISTENING || active
-        val outline = if (active) p.accentCommand else if (enabled) p.borderControl else p.borderDisabled
+        val gesture = CommandGesture()
         val pad = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            background = keycap(context, look, if (active) p.bgActive else p.bgSurface, outline, if (active) look.borderCommand else look.border)
-            contentDescription = "Hold for voice command"
             isClickable = true
+            isFocusable = true
         }
         pad.addView(TextView(context).apply {
             text = "⚡︎ HOLD CMD"; textSize = Tokens.TYPE_BODY_SP - 1
-            setTextColor(if (enabled) (if (active) p.accentCommand else p.textPrimary) else p.textDisabled)
             setTypeface(typeface, Typeface.BOLD); includeFontPadding = false; gravity = Gravity.CENTER
         })
         pad.addView(TextView(context).apply {
             gravity = Gravity.CENTER
-            text = if (active) "release to run" else "Voice Command"; textSize = Tokens.TYPE_CAPTION_SP - 1
-            setTextColor(if (enabled) p.textSecondary else p.textDisabled); includeFontPadding = false
+            textSize = Tokens.TYPE_CAPTION_SP - 1
+            includeFontPadding = false
         })
-        @SuppressLint("ClickableViewAccessibility")
-        val t = OnTouchListener { v, e ->
-            if (!enabled && micState != MicState.COMMAND) return@OnTouchListener true
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { v.isPressed = true; listener.onCommand(true) }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { v.isPressed = false; listener.onCommand(false) }
+        commandPad = pad
+        renderCommandPad(pad)
+
+        val accessibilityTimeout = Runnable {
+            gesture.cancel()?.let {
+                pad.isPressed = false
+                listener.onCommand(it, System.nanoTime())
             }
+        }
+        fun dispatch(edge: CommandEdge?, atNs: Long) {
+            if (edge == null) return
+            handler.removeCallbacks(accessibilityTimeout)
+            if (gesture.accessibilityActive) handler.postDelayed(accessibilityTimeout, 15_000)
+            pad.isPressed = edge == CommandEdge.DOWN
+            listener.onCommand(edge, atNs)
+        }
+        pad.setOnLongClickListener {
+            dispatch(gesture.accessibilityAction(), System.nanoTime())
             true
         }
-        pad.setOnTouchListener(t)
+        pad.setOnClickListener {
+            if (gesture.accessibilityActive) dispatch(gesture.accessibilityAction(), System.nanoTime())
+        }
+        pad.addOnAttachStateChangeListener(object : OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                dispatch(gesture.cancel(), System.nanoTime())
+            }
+        })
+        pad.setOnTouchListener { _, e ->
+            fun inside(i: Int) = i >= 0 && e.getX(i) >= 0 && e.getX(i) < pad.width &&
+                e.getY(i) >= 0 && e.getY(i) < pad.height
+            val edge = when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pad.parent.requestDisallowInterceptTouchEvent(true)
+                    gesture.down(e.getPointerId(e.actionIndex))
+                }
+                MotionEvent.ACTION_MOVE -> gesture.move { inside(e.findPointerIndex(it)) }
+                MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP ->
+                    gesture.up(e.getPointerId(e.actionIndex), inside(e.actionIndex))
+                MotionEvent.ACTION_CANCEL -> gesture.cancel()
+                else -> null
+            }
+            dispatch(edge, e.eventTime * 1_000_000)
+            true
+        }
         return pad
+    }
+
+    private fun renderCommandPad(pad: LinearLayout) {
+        val p = look.p
+        val active = micState == MicState.COMMAND
+        val outline = if (active) p.accentCommand else p.borderControl
+        pad.background = keycap(context, look, if (active) p.bgActive else p.bgSurface, outline, if (active) look.borderCommand else look.border)
+        pad.contentDescription = if (active) "Release or activate to run voice command" else "Hold or long-press for voice command"
+        (pad.getChildAt(0) as TextView).setTextColor(if (active) p.accentCommand else p.textPrimary)
+        (pad.getChildAt(1) as TextView).apply {
+            text = if (active) "release to run" else "Voice Command"
+            setTextColor(p.textSecondary)
+        }
     }
 
     private fun micPadView(): View {

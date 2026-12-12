@@ -20,8 +20,8 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import java.io.File
 import java.util.concurrent.Executors
+import uniffi.talktype_ffi.CommandAction
 import uniffi.talktype_ffi.Engine
-import uniffi.talktype_ffi.EngineException
 import uniffi.talktype_ffi.EngineFault
 import uniffi.talktype_ffi.EngineState
 import uniffi.talktype_ffi.StatusEvent
@@ -50,8 +50,14 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     private var sessionPending = false
     private var sessionListening = false
     private var sessionEditor = 0L
+    private var commandOnly = false
+    private var holdDown = false
+    private var commandReady = false
+    private var earlyRelease: Pair<Long, String?>? = null
+    private var heldDebugText: String? = null
     private var destroyed = false
     @Volatile private var feedThread: Thread? = null
+    private val feedLock = Any()
     private var idleUnloadMs = IDLE_UNLOAD_MS
     /** One thread for everything that waits on the engine (load, start): never the main thread. */
     private val bg = Executors.newSingleThreadExecutor { Thread(it, "tt-engine-call") }
@@ -67,7 +73,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         }
         engine = Engine(modelsDir().path, "en", sink, object : StatusListener {
             override fun onStatus(status: StatusEvent) { main.post { onEngineStatus(status) } }
-        })
+        }, MicCapture.CHUNK_SAMPLES.toUInt())
     }
 
     override fun onDestroy() {
@@ -209,7 +215,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         BundledModels.ensureInstalled(this) { done, total ->
             val pct = if (total > 0) (done * 100 / total).toInt() else 0
             main.post {
-                if (!destroyed && ::kb.isInitialized) {
+                if (!destroyed && ::kb.isInitialized && !commandOnly) {
                     kb.setMicState(MicState.LOADING, "Installing English models… $pct%")
                 }
             }
@@ -244,11 +250,12 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         when (e) {
             is StatusEvent.Level -> kb.setLevel(e.level)
             is StatusEvent.State -> when (val st = e.state) {
-                is EngineState.Loading -> kb.setMicState(MicState.LOADING, "Loading ${st.language} model")
+                is EngineState.Loading -> if (!commandOnly) kb.setMicState(MicState.LOADING, "Loading ${st.language} model")
                 is EngineState.Idle -> {
                     if (sessionListening) {
                         sessionListening = false
                         sessionPending = false
+                        dictating = false
                         stopDictation()
                     }
                     if (!sessionPending) {
@@ -258,20 +265,24 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                 }
                 is EngineState.Listening -> {
                     sessionListening = true
-                    if (dictating) kb.setMicState(MicState.LISTENING)
+                    if (dictating && !commandOnly) kb.setMicState(MicState.LISTENING)
                 }
-                is EngineState.Command -> if (dictating) kb.setMicState(MicState.COMMAND)
+                is EngineState.Command -> {
+                    sessionListening = true
+                    if (dictating) kb.setMicState(MicState.COMMAND)
+                }
                 is EngineState.Finishing -> {}
             }
             is StatusEvent.Tentative -> kb.setPreview(committedPreview, e.text)
             is StatusEvent.Commit -> { committedPreview += e.text; kb.setPreview(committedPreview, "") }
             is StatusEvent.Erased -> { committedPreview = committedPreview.removeSuffix(e.text); flash("Erased") }
             is StatusEvent.PutBack -> { committedPreview += e.text; flash("Put back") }
+            is StatusEvent.LineBreak -> { committedPreview += "\n"; flash("Line break") }
             is StatusEvent.Refused -> flash(e.reason)
             is StatusEvent.CommandCancelled -> flash("Command cancelled: ${e.reason}")
             is StatusEvent.NotACommand -> flash("Not a command")
             is StatusEvent.NotTyped -> flash("Not typed: ${e.text}")
-            is StatusEvent.Stopped -> stopDictation()
+            is StatusEvent.Stopped -> { flash("Stopped"); stopDictation() }
             is StatusEvent.Error -> {
                 Log.w(TAG, "engine error ${e.fault}: ${e.message}")
                 when (e.fault) {
@@ -286,18 +297,19 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     }
 
     /** Loads (if needed) and starts a session on the engine thread, then `onReady` runs on the main thread. */
-    private fun startDictation(onReady: () -> Unit): Boolean {
-        if (secure || sessionPending || sink.editor == 0L) return false
+    private fun startDictation(command: Boolean = false, onReady: () -> Unit): Boolean {
+        if (secure || sessionPending || sink.editor == 0L || !::kb.isInitialized) return false
         val editor = sink.editor
         sessionEditor = editor
         sessionPending = true
         dictating = true
+        commandOnly = command
         main.removeCallbacks(unload)
         bg.execute {
             try {
                 ensureBundledModels()
                 engine.load()
-                engine.start(editor)
+                engine.start(editor, command)
                 main.post { if (!destroyed && dictating && sink.editor == editor) onReady() }
             } catch (e: Exception) {
                 Log.w(TAG, "start failed: ${e.message}")
@@ -305,6 +317,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                     if (!destroyed) {
                         dictating = false
                         sessionPending = false
+                        stopDictation()
                         if (sink.editor == editor) kb.setMicState(MicState.ERROR, "Could not start dictation")
                         scheduleUnload()
                     }
@@ -314,19 +327,40 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         return true
     }
 
-    private fun startMic() {
-        val capture = MicCapture { engine.push(it.asList()) }
+    private fun startMic(deferFrames: Boolean = false): Boolean {
+        lateinit var capture: MicCapture
+        capture = MicCapture(deferFrames, ::pushAudio) {
+            main.post {
+                if (mic === capture) {
+                    stopDictation()
+                    kb.setMicState(MicState.ERROR, "Microphone unavailable")
+                }
+            }
+        }
         if (runCatching { capture.start(this) }.getOrDefault(false)) {
             mic = capture
-        } else {
-            stopDictation()
-            kb.setMicState(MicState.ERROR, "Microphone unavailable")
+            return true
         }
+        stopDictation()
+        kb.setMicState(MicState.ERROR, "Microphone unavailable")
+        return false
+    }
+
+    private fun pushAudio(samples: FloatArray, capturedNs: Long) {
+        val age = (System.nanoTime() - capturedNs).coerceAtLeast(0L)
+        engine.push(samples.asList(), capturedNs.toULong(), age.toULong())
     }
 
     private fun stopDictation() {
-        feedThread?.interrupt()
-        feedThread = null
+        holdDown = false
+        commandOnly = false
+        commandReady = false
+        earlyRelease = null
+        heldDebugText = null
+        synchronized(feedLock) {
+            feedThread?.interrupt()
+            feedThread = null
+        }
         mic?.stop()
         mic = null
         if (dictating) {
@@ -344,10 +378,10 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             if (debuggable()) Log.i(TAG, "mic refused in password field")
             return
         }
+        if (holdDown) return
         if (dictating) { stopDictation(); return }
         if (!hasMic()) {
-            kb.setMicState(MicState.NEEDS_PERMISSION)
-            startActivity(Intent(this, MicPermissionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            requestMicPermission()
             return
         }
         if (startDictation { startMic() } && !engine.isLoaded()) {
@@ -355,9 +389,66 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         }
     }
 
-    override fun onCommand(down: Boolean) {
-        // The engine places the edge among the audio and shows the state (plan-app §4.3).
-        if (dictating && sessionListening) engine.commandKey(down)
+    private fun requestMicPermission() {
+        kb.setMicState(MicState.NEEDS_PERMISSION)
+        startActivity(Intent(this, MicPermissionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    override fun onCommand(edge: CommandEdge, atNs: Long) {
+        if (secure) return
+        when (edge) {
+            CommandEdge.DOWN -> beginHold(atNs)
+            CommandEdge.UP -> {
+                if (!holdDown) return
+                holdDown = false
+                val said = heldDebugText
+                heldDebugText = null
+                if (commandOnly && !commandReady) {
+                    earlyRelease = atNs to said
+                } else {
+                    engine.commandKey(CommandAction.UP, atNs.toULong(), said)
+                }
+            }
+            CommandEdge.CANCEL -> {
+                if (!holdDown) return
+                holdDown = false
+                heldDebugText = null
+                if (commandOnly) stopDictation()
+                else engine.commandKey(CommandAction.CANCEL, atNs.toULong(), null)
+            }
+        }
+    }
+
+    private fun beginHold(atNs: Long) {
+        if (holdDown || commandOnly || (sessionPending && !dictating)) return
+        if (dictating) {
+            if (!sessionListening) return
+            if (mic == null && feedThread == null) {
+                if (!hasMic()) { requestMicPermission(); return }
+                if (!startMic()) return
+            }
+            holdDown = true
+            engine.commandKey(CommandAction.DOWN, atNs.toULong(), null)
+            kb.setMicState(MicState.COMMAND)
+            return
+        }
+        if (!hasMic()) {
+            requestMicPermission()
+            return
+        }
+        if (!startDictation(command = true) {
+            commandReady = true
+            earlyRelease?.let { (time, said) ->
+                engine.commandKey(CommandAction.UP, time.toULong(), said)
+            }
+            earlyRelease = null
+            mic?.activate()
+        }) return
+
+        holdDown = true
+        if (startMic(deferFrames = true)) {
+            kb.setMicState(MicState.COMMAND)
+        }
     }
 
     override fun onChar(s: String) {
@@ -408,7 +499,9 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
 
     private val debugReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            i.getStringExtra("theme")?.let { themeOverride = it.ifEmpty { null }; if (::kb.isInitialized) applyTheme() }
+            if (i.hasExtra("perf_report")) engine.perfReport()
+            if (!::kb.isInitialized) return
+            i.getStringExtra("theme")?.let { themeOverride = it.ifEmpty { null }; applyTheme() }
             i.getStringExtra("layer")?.let { kb.setLayer(Layer.valueOf(it)) }
             i.getStringExtra("preview")?.let { kb.setPreview(it, i.getStringExtra("tentative") ?: "") }
             i.getStringExtra("mic")?.let { m ->
@@ -424,7 +517,10 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                 feed(File(it), i.getFloatExtra("rt", 4f), i.getBooleanExtra("keep", false))
             }
             if (i.hasExtra("tap_mic")) onMicTap()
-            if (dictating && sessionListening && !secure) {
+            if (holdDown && !secure) {
+                i.getStringExtra("held_cmd")?.let { heldDebugText = it }
+            }
+            if (dictating && sessionListening && !secure && !holdDown && !commandOnly) {
                 i.getStringExtra("cmd")?.let { engine.testCommand(it) }
                 if (i.hasExtra("undo")) engine.undo()
             }
@@ -450,7 +546,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             Log.i(TAG, "clip refused in password field")
             return
         }
-        if (feedThread != null || mic != null) return
+        if (feedThread != null || mic != null || commandOnly) return
         if (dictating && sessionListening) {
             playClip(wav, speed, keep)
         } else if (startDictation { playClip(wav, speed, keep) } && !engine.isLoaded()) {
@@ -464,11 +560,25 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             try {
                 val samples = Wav.readWav(wav) + FloatArray(Wav.RATE) // silence closes the utterance
                 val started = SystemClock.elapsedRealtime()
-                val step = Wav.RATE / 20
+                val startNs = System.nanoTime()
+                val step = MicCapture.CHUNK_SAMPLES
                 for (i in samples.indices step step) {
                     if (feedThread !== current) break
-                    engine.push(samples.copyOfRange(i, minOf(samples.size, i + step)).asList())
-                    if (speed > 0) Thread.sleep((50 / speed).toLong())
+                    val end = minOf(samples.size, i + step)
+                    val captured = if (speed > 0) {
+                        startNs + (end * MicCapture.NS_PER_SAMPLE / speed.toDouble()).toLong()
+                    } else System.nanoTime()
+                    val wait = captured - System.nanoTime()
+                    if (wait > 0) Thread.sleep(wait / 1_000_000, (wait % 1_000_000).toInt())
+                    val sent = synchronized(feedLock) {
+                        if (feedThread !== current) {
+                            false
+                        } else {
+                            pushAudio(samples.copyOfRange(i, end), captured)
+                            true
+                        }
+                    }
+                    if (!sent) break
                 }
                 if (feedThread === current) {
                     engine.awaitAudio()

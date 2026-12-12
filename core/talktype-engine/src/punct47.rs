@@ -39,6 +39,8 @@ pub struct Punct47 {
     vocab: Vocab,
 }
 
+pub const THREADS: usize = 1;
+
 impl Punct47 {
     pub fn load(dir: &Path) -> Result<Self> {
         let model = dir.join("model.int8.onnx");
@@ -67,7 +69,7 @@ impl Punct47 {
         }
         let environment = ENVIRONMENT.get().ok_or("no ONNX Runtime environment")?;
         let session = Session::builder(environment)?
-            .with_intra_threads(1)
+            .with_intra_threads(THREADS)
             .map_err(|e| e.to_string())?
             .commit_from_file(&model)?;
         Ok(Self {
