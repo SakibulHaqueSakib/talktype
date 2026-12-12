@@ -7,11 +7,11 @@ Reads models/catalog.json, checks size and SHA-256 of each required English file
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
 
 ENGLISH_ARTIFACTS = (
@@ -53,12 +53,14 @@ def find_cached_file(cache_dir: Path, artifact: dict, filename: str) -> Path:
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
-        raise SystemExit(f"usage: {sys.argv[0]} <assets-out-dir>")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("assets_out_dir", type=Path)
+    parser.add_argument("--flat", action="store_true", help="stage Linux resources in the runtime model layout")
+    args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     catalog_path = root / "models" / "catalog.json"
     cache_dir = root / "models" / "cache"
-    out_root = Path(sys.argv[1]).resolve() / "bundled-models"
+    out_root = args.assets_out_dir.resolve() / "bundled-models"
 
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
     by_id = {a["id"]: a for a in catalog["artifacts"]}
@@ -72,7 +74,7 @@ def main() -> None:
     total_bytes = 0
     for artifact_id in ENGLISH_ARTIFACTS:
         artifact = by_id[artifact_id]
-        version = artifact["version"]
+        model_dir = Path(artifact.get("legacyPath", "")) if args.flat else Path(artifact_id, artifact["version"])
         for entry in artifact["files"]:
             name = entry["name"]
             src = find_cached_file(cache_dir, artifact, name).resolve()
@@ -82,7 +84,7 @@ def main() -> None:
             digest = sha256_file(src)
             if digest != entry["sha256"].lower():
                 raise SystemExit(f"sha256 mismatch for {src}: got {digest}, expected {entry['sha256']}")
-            dst = out_root / artifact_id / version / name
+            dst = out_root / model_dir / name
             link_or_copy(src, dst)
             expected_paths.add(dst)
             total_bytes += size

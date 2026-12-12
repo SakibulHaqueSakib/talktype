@@ -47,7 +47,7 @@ fn options(s: &Settings) -> (Options, Key, View) {
         other => other.to_owned(),
     });
     let mut o = Options::new(lang, script);
-    o.dev_models = crate::dev_models();
+    o.dev_models = crate::model_fallback();
     o.translate_to = target.as_deref().and_then(|t| t.parse::<Target>().ok());
     // The tray and the picker can pick a pair the engine refuses (Cantonese): let it say so.
     o.allow_unvalidated = false;

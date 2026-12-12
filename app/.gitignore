@@ -2,5 +2,6 @@ node_modules/
 ui/dist/
 ui/src/fonts/
 src-tauri/target/
+src-tauri/bundled-models/
 src-tauri/gen/schemas/
 __pycache__/

@@ -1,6 +1,6 @@
 [package]
 name = "talktype-app"
-version = "0.1.0"
+version = "0.1.2"
 description = "TalkType desktop app shell: companion window, dictation overlay, tray"
 edition = "2024"
 license = "MIT"
