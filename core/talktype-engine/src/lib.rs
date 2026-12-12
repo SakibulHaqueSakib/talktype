@@ -16,6 +16,7 @@ mod asr;
 pub mod lang;
 pub mod punct;
 mod punct47;
+#[cfg(feature = "native")]
 pub mod translate;
 mod vad;
 
@@ -25,16 +26,19 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::Duration;
 
+#[cfg(feature = "native")]
+use talktype_core::Translation;
 use talktype_core::agc::Agc;
 use talktype_core::{
-    Capture, Command, Commands, CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind,
-    Translation, Word,
+    Capture, Command, Commands, CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind, Word,
 };
+#[cfg(feature = "native")]
 use talktype_mt::OpenCc;
 
 use asr::{Recognizer, Utterance};
 pub use lang::{Lang, Script};
 /// A translation target, as `--translate-to` names it.
+#[cfg(feature = "native")]
 pub use talktype_mt::Lang as Target;
 use vad::{Gate, Vad};
 
@@ -129,7 +133,9 @@ pub struct Options {
     pub script: Script,
     pub punct: punct::Backend,
     /// None types what was said.
+    #[cfg(feature = "native")]
     pub translate_to: Option<talktype_mt::Lang>,
+    #[cfg(feature = "native")]
     pub allow_unvalidated: bool,
     /// Type words exactly as given, without punctuation (not for a language
     /// whose recognizer punctuates itself).
@@ -146,7 +152,9 @@ impl Options {
             lang,
             script,
             punct: punct::Backend::Multi,
+            #[cfg(feature = "native")]
             translate_to: None,
+            #[cfg(feature = "native")]
             allow_unvalidated: false,
             plain: false,
             pause_s: asr::PAUSE_S,
@@ -178,6 +186,13 @@ pub trait Sink {
     fn edit(&mut self, _editor: u64, _op: &TextOpKind) -> std::result::Result<(), String> {
         Err(UNSUPPORTED.into())
     }
+    /// A sink that takes the ops as they are (composing text for `Tentative`
+    /// and the `rest` of a `Commit`, verified edits) and acknowledges each
+    /// itself, as plan §3.1 has it: Android's. `None` leaves the op to
+    /// `type_text` and `edit`, which is what the desktop sinks do.
+    fn apply(&mut self, _op: &TextOp) -> Option<SinkAck> {
+        None
+    }
 }
 
 /// The loaded models of one language (and one translation direction).
@@ -187,9 +202,11 @@ pub struct Models {
     /// None runs the recognizer on all audio.
     vad: Option<Vad>,
     /// Converts Chinese output to the user's script.
+    #[cfg(feature = "native")]
     opencc: Option<OpenCc>,
     /// The command phrases; Chinese is matched in Simplified characters.
     commands: Commands,
+    #[cfg(feature = "native")]
     translation: Option<translate::Running>,
     plain: bool,
     type_at_pause_only: bool,
@@ -209,9 +226,15 @@ impl Models {
         listener: Listener,
     ) -> Result<Self> {
         let lang = options.lang;
+        #[cfg(not(feature = "native"))]
+        if matches!(lang, Lang::Zh | Lang::Yue) {
+            return Err("Chinese script conversion is unavailable in this build".into());
+        }
         listener(Status::State(State::Loading(lang.name().into())));
+        #[cfg(feature = "native")]
         let direction = options.translate_to.map(|to| (lang.mt(options.script), to));
         // Before anything slow, so that switching skips this language at once.
+        #[cfg(feature = "native")]
         if let Some((from, to)) = direction {
             translate::check(from, to, options.allow_unvalidated)?;
         }
@@ -227,8 +250,13 @@ impl Models {
             vad: gated
                 .then(|| vad::load(&cache.join(VAD_MODEL), lang == Lang::Es, options.pause_s))
                 .transpose()?,
+            #[cfg(feature = "native")]
             opencc: lang.opencc(options.script).map(OpenCc::open).transpose()?,
+            #[cfg(feature = "native")]
             commands: commands(lang)?,
+            #[cfg(not(feature = "native"))]
+            commands: Commands::plain(lang.core()),
+            #[cfg(feature = "native")]
             translation: direction
                 .map(|(from, to)| translate::start(cache, from, to, listener.clone()))
                 .transpose()?,
@@ -253,6 +281,7 @@ impl Models {
 }
 
 /// The phrases of `lang`, which Chinese matches in Simplified characters.
+#[cfg(feature = "native")]
 fn commands(lang: Lang) -> Result<Commands> {
     if !matches!(lang, Lang::Zh | Lang::Yue) {
         return Ok(Commands::plain(lang.core()));
@@ -508,6 +537,7 @@ impl<'a> Session<'a> {
             type_at_pause_only: models.type_at_pause_only,
             language: models.lang.core(),
             format: (!models.lang.punctuates_itself() && !models.plain).then_some(punct::format),
+            #[cfg(feature = "native")]
             translation: models.translation.as_ref().map(|running| Translation {
                 target: running.target,
                 translate: translate::hook,
@@ -603,6 +633,7 @@ impl<'a> Session<'a> {
         }
         let moved = self.focus_change(sink);
         self.deliver(sink, moved);
+        #[cfg(feature = "native")]
         self.poll_translation(sink, false);
         self.audio.extend(samples);
         while self.audio.len() >= CHUNK && self.policy.failure().is_none() {
@@ -612,6 +643,7 @@ impl<'a> Session<'a> {
     }
 
     /// Type any translation that has arrived. With `wait`, all that are due.
+    #[cfg(feature = "native")]
     fn poll_translation(&mut self, sink: &mut impl Sink, wait: bool) {
         while translate::finished(wait) {
             let op = self.policy.handle(Event::Poll);
@@ -686,6 +718,7 @@ impl<'a> Session<'a> {
             let lull = self.gate.as_ref().is_some_and(Gate::lull);
             let Some(words) = self.utterance.decode(
                 &self.models.recognizer,
+                #[cfg(feature = "native")]
                 self.models.opencc.as_ref(),
                 capture,
                 now,
@@ -695,6 +728,7 @@ impl<'a> Session<'a> {
             };
             // Core types nothing until a segment ends when translating, so
             // the words heard so far are shown from here.
+            #[cfg(feature = "native")]
             if self.models.translation.is_some() && !words.is_empty() {
                 let heard: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
                 self.emit(Status::Tentative(punct::join(&heard)));
@@ -727,6 +761,7 @@ impl<'a> Session<'a> {
         }
         let op = self.policy.handle(Event::Stop);
         self.deliver(sink, op);
+        #[cfg(feature = "native")]
         self.poll_translation(sink, true);
         self.emit(Status::State(State::Idle));
     }
@@ -847,6 +882,7 @@ impl<'a> Session<'a> {
             self.utterance.finish();
             while let Some(heard) = self.utterance.decode(
                 &self.models.recognizer,
+                #[cfg(feature = "native")]
                 self.models.opencc.as_ref(),
                 capture,
                 at,
@@ -882,6 +918,7 @@ impl<'a> Session<'a> {
         };
         let down = command.editor;
         self.deliver(sink, command.held);
+        #[cfg(feature = "native")]
         self.poll_translation(sink, true);
         if used || command.cancelled.is_some() {
             return;
@@ -917,6 +954,7 @@ impl<'a> Session<'a> {
     fn command_cancel(&mut self, sink: &mut impl Sink) {
         if let Some(command) = self.command.take() {
             self.deliver(sink, command.held);
+            #[cfg(feature = "native")]
             self.poll_translation(sink, true);
             self.emit(Status::CommandCancelled(
                 "the state of the key was lost".into(),
@@ -947,6 +985,7 @@ impl<'a> Session<'a> {
         let mut words = Vec::new();
         while let Some(heard) = utterance.decode(
             &self.models.recognizer,
+            #[cfg(feature = "native")]
             self.models.opencc.as_ref(),
             Capture::default(),
             0,
@@ -1012,6 +1051,10 @@ impl<'a> Session<'a> {
 
 fn apply(sink: &mut impl Sink, op: &TextOp, listener: &Listener) -> SinkAck {
     let seq = op.seq;
+    if let Some(ack) = sink.apply(op) {
+        announce(op, &ack, listener);
+        return ack;
+    }
     let delivered = match &op.kind {
         TextOpKind::Tentative(text) => {
             listener(Status::Tentative(text.clone()));
@@ -1055,6 +1098,35 @@ fn apply(sink: &mut impl Sink, op: &TextOp, listener: &Listener) -> SinkAck {
         }
     };
     SinkAck::Ack { seq, delivered }
+}
+
+/// Report delivery of a sink's native ops through the same status listener.
+fn announce(op: &TextOp, ack: &SinkAck, listener: &Listener) {
+    match ack {
+        SinkAck::Ack { delivered, .. } => match &op.kind {
+            TextOpKind::Tentative(text) => listener(Status::Tentative(text.clone())),
+            TextOpKind::Clear => listener(Status::Tentative(String::new())),
+            TextOpKind::Commit { rest, .. } => {
+                listener(Status::Commit(delivered.clone()));
+                listener(Status::Tentative(rest.clone()));
+            }
+            TextOpKind::Erase { expected, .. } => listener(Status::Erased(expected.clone())),
+            TextOpKind::Reinsert { text, .. } => listener(Status::PutBack(text.clone())),
+            TextOpKind::Key(_) => listener(Status::LineBreak),
+        },
+        SinkAck::Fail { reason, .. } => {
+            // The command path reports edit refusals after core handles the ack.
+            if matches!(
+                op.kind,
+                TextOpKind::Tentative(_) | TextOpKind::Clear | TextOpKind::Commit { .. }
+            ) {
+                listener(Status::Error {
+                    fault: Fault::Delivery,
+                    message: format!("typing stopped: {reason}"),
+                });
+            }
+        }
+    }
 }
 
 #[cfg(test)]

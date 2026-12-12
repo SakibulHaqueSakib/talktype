@@ -8,6 +8,7 @@ use sherpa_onnx::{
     OnlineStream, RecognizerResult,
 };
 use talktype_core::{AudioTime, Capture, Word};
+#[cfg(feature = "native")]
 use talktype_mt::OpenCc;
 
 use crate::Result;
@@ -149,7 +150,7 @@ impl Utterance {
     pub fn decode(
         &mut self,
         recognizer: &Recognizer,
-        script: Option<&OpenCc>,
+        #[cfg(feature = "native")] script: Option<&OpenCc>,
         capture: Capture,
         now: AudioTime,
         (idle, lull, last): (bool, bool, bool),
@@ -159,7 +160,13 @@ impl Utterance {
                 while recognizer.is_ready(stream) {
                     recognizer.decode(stream);
                     if let Some(result) = recognizer.get_result(stream) {
-                        return Some(suffix(&result, script, capture, now));
+                        return Some(suffix(
+                            &result,
+                            #[cfg(feature = "native")]
+                            script,
+                            capture,
+                            now,
+                        ));
                     }
                 }
                 None
@@ -278,7 +285,7 @@ fn committed_prefix(reserved: &[String], words: &[&str]) -> usize {
 /// reserved, converted to the output script. A Chinese character is a word.
 fn suffix(
     result: &RecognizerResult,
-    script: Option<&OpenCc>,
+    #[cfg(feature = "native")] script: Option<&OpenCc>,
     capture: Capture,
     now: AudioTime,
 ) -> Vec<Word> {
@@ -302,6 +309,7 @@ fn suffix(
         None => split([(result.text.as_str(), None)].into_iter(), now),
     };
     // Convert the whole hypothesis: the right character depends on its phrase.
+    #[cfg(feature = "native")]
     if let Some(script) = script {
         convert(script, &mut words);
     }
@@ -384,6 +392,7 @@ fn split<'a>(
     words
 }
 
+#[cfg(feature = "native")]
 fn convert(script: &OpenCc, words: &mut [Word]) {
     let text: String = words.iter().map(|w| w.text.as_str()).collect();
     let converted = match script.convert(&text) {
@@ -455,15 +464,27 @@ mod tests {
             start_time: Some(0.0),
             is_final: false,
         };
-        let words = suffix(&result, None, Capture::default(), 0);
+        let words = suffix(
+            &result,
+            #[cfg(feature = "native")]
+            None,
+            Capture::default(),
+            0,
+        );
         assert_eq!(words[0].timestamps, Some(0..240));
         assert_eq!(texts(words), ["发", "展", "OK", " GO"]);
-        // Without timestamps, converted, after one committed character.
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn converts_untimed_suffix_to_hong_kong_script() {
         let result = RecognizerResult {
             text: "头发 ok go".into(),
             tokens: Vec::new(),
             timestamps: None,
-            ..result
+            segment: Some(0),
+            start_time: Some(0.0),
+            is_final: false,
         };
         let hk = OpenCc::open("s2hk.json").unwrap();
         assert_eq!(

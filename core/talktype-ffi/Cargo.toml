@@ -1,0 +1,24 @@
+[package]
+name = "talktype-ffi"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "talktype_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# The Kotlin binding generator (`app/tools/build-engine-android.sh` uses it).
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+# No Bergamot or OpenCC (plan G10).
+talktype-engine = { path = "../talktype-engine", default-features = false }
+talktype-core = { path = "../talktype-core" }
+uniffi = "0.33"

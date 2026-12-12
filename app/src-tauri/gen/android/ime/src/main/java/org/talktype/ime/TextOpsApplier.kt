@@ -148,12 +148,13 @@ class TextOpsApplier {
         verify(l, op.seq, op.expected)?.let { return it }
         val window = op.expected.length + CONTEXT
         val full = l.getTextBeforeCursor(window)?.toString() ?: return Ack.Fail(op.seq, "", "unreadable")
+        if (!full.endsWith(op.expected)) return Ack.Fail(op.seq, "", "text-changed")
         l.beginBatchEdit()
         val ok = try { l.deleteSurroundingText(op.expected.length, 0) } finally { l.endBatchEdit() }
         // Re-read: what is before the caret now must be what was before the erased text.
         val after = l.getTextBeforeCursor(window)?.toString()
         val want = full.dropLast(op.expected.length)
-        if (!ok || after == null || !after.endsWith(want)) return Ack.Fail(op.seq, "", "unconfirmed")
+        if (!ok || after == null || after == full || !after.endsWith(want)) return Ack.Fail(op.seq, "", "unconfirmed")
         return Ack.Ok(op.seq, op.expected)
     }
 
@@ -165,6 +166,24 @@ class TextOpsApplier {
         val after = l.getTextBeforeCursor(op.text.length)?.toString()
         if (!ok || after == null || !after.endsWith(op.text)) return Ack.Fail(op.seq, "", "unconfirmed")
         return Ack.Ok(op.seq, op.text)
+    }
+
+    /**
+     * The engine's read-back (§4.5): after `typed` was committed, the longest tail of `ledger` (all text typed
+     * this session) that the editor shows right before the caret, or "" if the editor can't be read or the
+     * text is not there. The owned span (the `rest` of the commit) sits at the caret and is looked past.
+     * Only text confirmed like this is ever erased.
+     */
+    fun readBack(ledger: String, typed: String): String {
+        val l = link ?: return ""
+        val window = minOf(ledger.length, CONTEXT * 64)
+        val raw = try { l.getTextBeforeCursor(window + owned.length)?.toString() } catch (e: RuntimeException) { null } ?: return ""
+        val shown = if (owned.isEmpty()) raw else if (raw.endsWith(owned)) raw.dropLast(owned.length) else return ""
+        var k = 0
+        while (k < shown.length && k < ledger.length && shown[shown.length - 1 - k] == ledger[ledger.length - 1 - k]) k++
+        // Not in the middle of a surrogate pair: the tail must be valid text.
+        if (k > 0 && k < ledger.length && Character.isLowSurrogate(ledger[ledger.length - k])) k--
+        return if (k >= typed.length && k > 0) ledger.takeLast(k) else ""
     }
 
     /**
