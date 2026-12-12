@@ -204,12 +204,29 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         main.postDelayed(unload, idleUnloadMs)
     }
 
+    private fun ensureBundledModels() {
+        if (!BundledModels.needsInstall(this)) return
+        BundledModels.ensureInstalled(this) { done, total ->
+            val pct = if (total > 0) (done * 100 / total).toInt() else 0
+            main.post {
+                if (!destroyed && ::kb.isInitialized) {
+                    kb.setMicState(MicState.LOADING, "Installing English models… $pct%")
+                }
+            }
+        }
+    }
+
     private fun warmUp() {
         if (engine.isLoaded()) return
         bg.execute {
             val t = System.currentTimeMillis()
-            try { engine.load(); Log.i(TAG, "models loaded in ${System.currentTimeMillis() - t} ms") }
-            catch (e: EngineException) { Log.w(TAG, "warm-up failed: ${e.message}") }
+            try {
+                ensureBundledModels()
+                engine.load()
+                Log.i(TAG, "models loaded in ${System.currentTimeMillis() - t} ms")
+            } catch (e: Exception) {
+                Log.w(TAG, "warm-up failed: ${e.message}")
+            }
         }
     }
 
@@ -278,10 +295,11 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         main.removeCallbacks(unload)
         bg.execute {
             try {
+                ensureBundledModels()
                 engine.load()
                 engine.start(editor)
                 main.post { if (!destroyed && dictating && sink.editor == editor) onReady() }
-            } catch (e: EngineException) {
+            } catch (e: Exception) {
                 Log.w(TAG, "start failed: ${e.message}")
                 main.post {
                     if (!destroyed) {

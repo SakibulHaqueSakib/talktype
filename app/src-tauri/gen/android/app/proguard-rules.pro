@@ -18,4 +18,6 @@
 
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep Android Tauri plugin reflected by keyboard_android.rs.
+-keep class org.talktype.app.KeyboardPlugin { *; }
+-keep class org.talktype.app.MainActivity { *; }
