@@ -29,7 +29,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use talktype_core::{CommitPolicy, Key, SinkAck, TextOp, TextOpKind};
-use talktype_engine::{Fault, Lang, Mark, Models, Options, Script, Session, Sink, State, Status};
+use talktype_engine::{
+    Fault, Lang, Mark, Models, Options, Script, Session, Sink, State, Status, Target,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -189,6 +191,17 @@ pub enum StatusEvent {
     Note {
         text: String,
     },
+    /// Translation mode: a segment was heard as `source` and translated, taking `ms`. The translation
+    /// itself arrives as `Commit`; `source` is the original for the preview.
+    Original {
+        source: String,
+        ms: u64,
+    },
+    /// A translation failed: nothing was typed for `source`.
+    TranslationFailed {
+        error: String,
+        source: String,
+    },
 }
 
 fn convert(status: Status) -> Option<StatusEvent> {
@@ -224,8 +237,10 @@ fn convert(status: Status) -> Option<StatusEvent> {
             message,
         },
         Status::Note(text) => StatusEvent::Note { text },
-        // Translation is not built for Android (plan G10).
-        Status::Original { .. } | Status::TranslationFailed { .. } => return None,
+        Status::Original { source, ms } => StatusEvent::Original { source, ms },
+        Status::TranslationFailed { error, source } => {
+            StatusEvent::TranslationFailed { error, source }
+        }
     })
 }
 
@@ -395,6 +410,7 @@ impl TimedKey {
 enum Cmd {
     Load(Sender<Result<(), String>>),
     Unload,
+    Translate(Option<Target>, Sender<Result<(), String>>),
     Start(i64, bool, Sender<Result<(), String>>),
     AwaitAudio(Sender<Result<(), String>>),
     Push(AudioFrame),
@@ -457,6 +473,14 @@ impl Engine {
     /// thread. Does nothing if they are loaded.
     pub fn load(&self) -> Result<(), EngineError> {
         self.ask(Cmd::Load)
+    }
+
+    /// Dictate as translation into `target` ("es", "bn", "zh-Hans", "zh-Hant"), or as plain dictation
+    /// with `None`. Takes effect at the next [`Engine::load`]: a change drops the loaded models.
+    /// Refused while a session runs, and for a target Android cannot do.
+    pub fn set_translation(&self, target: Option<String>) -> Result<(), EngineError> {
+        let target = target.map(|code| parse_target(&code)).transpose()?;
+        self.ask(|reply| Cmd::Translate(target, reply))
     }
 
     /// Free the models (the IME does this after 5 minutes idle). Ignored
@@ -534,6 +558,71 @@ impl Engine {
     }
 }
 
+/// The translation targets of the phone: English into each, one Bergamot model apiece. Chinese output
+/// from Chinese speech would need OpenCC, which Android does not have, and Cantonese is off until G5.
+const TARGETS: [&str; 4] = ["es", "bn", "zh-Hans", "zh-Hant"];
+
+fn parse_target(code: &str) -> Result<Target, EngineError> {
+    if !TARGETS.contains(&code) {
+        return Err(failed(format!(
+            "cannot translate into {code} on this phone"
+        )));
+    }
+    code.parse().map_err(failed)
+}
+
+/// An English-to-`code` translation pack and whether it is downloaded.
+#[derive(uniffi::Record)]
+pub struct TranslationPack {
+    pub code: String,
+    pub installed: bool,
+}
+
+/// The translation packs this phone can use, in the order the keyboard offers them.
+#[uniffi::export]
+pub fn translation_packs(models_dir: String) -> Vec<TranslationPack> {
+    let packs = talktype_models::embedded()
+        .map(|catalogue| catalogue.packs(std::path::Path::new(&models_dir), None))
+        .unwrap_or_default();
+    TARGETS
+        .iter()
+        .map(|code| TranslationPack {
+            code: (*code).to_owned(),
+            installed: packs
+                .iter()
+                .any(|pack| pack.id == format!("mt-en-{code}") && pack.installed),
+        })
+        .collect()
+}
+
+/// Measurement (debug broadcast): translate `text` from `from` to `to` with freshly loaded packs and log
+/// the load and translation times to TTPerf. Returns the translation.
+#[uniffi::export]
+pub fn translate_probe(
+    models_dir: String,
+    from: String,
+    to: String,
+    text: String,
+) -> Result<String, EngineError> {
+    let lang = |code: &str| code.parse::<Target>().map_err(failed);
+    let (out, times, pss) = talktype_engine::translate::probe(
+        std::path::Path::new(&models_dir),
+        lang(&from)?,
+        lang(&to)?,
+        &text,
+    )
+    .map_err(failed)?;
+    #[cfg(target_os = "android")]
+    talktype_engine::perf::log(&format!(
+        "translate probe {from}->{to} load_ms={} pss_kb={pss} translate_ms={:?}",
+        times[0],
+        &times[1..]
+    ));
+    #[cfg(not(target_os = "android"))]
+    let _ = (times, pss);
+    Ok(out)
+}
+
 impl Engine {
     fn send(&self, command: Cmd) {
         let _ = self.commands.send(command);
@@ -569,7 +658,7 @@ fn log_configuration(capture_chunk: u32) {
 
 fn worker(
     queue: &Receiver<Cmd>,
-    options: Options,
+    mut options: Options,
     dir: &std::path::Path,
     shell: &Arc<dyn EditorSink>,
     foreign: &Arc<dyn StatusListener>,
@@ -616,6 +705,15 @@ fn worker(
                 talktype_engine::punct::unload();
                 loaded.store(false, Ordering::Release);
             }
+            Cmd::Translate(target, reply) => {
+                if options.translate_to != target {
+                    options.translate_to = target;
+                    models = None;
+                    talktype_engine::punct::unload();
+                    loaded.store(false, Ordering::Release);
+                }
+                let _ = reply.send(Ok(()));
+            }
             Cmd::Start(editor, command_only, reply) => {
                 let Some(models) = &models else {
                     let _ = reply.send(Err("the models are not loaded".into()));
@@ -631,7 +729,14 @@ fn worker(
                     policy = None;
                 }
                 let _ = reply.send(Ok(()));
-                policy = dictate(models, queue, &mut sink, policy, command_only);
+                policy = dictate(
+                    models,
+                    queue,
+                    &mut sink,
+                    policy,
+                    command_only,
+                    options.translate_to.is_some(),
+                );
             }
             // Audio, keys and stop after a session ended, or before it began.
             Cmd::Push(_) | Cmd::Key(_) | Cmd::TestCommand { .. } | Cmd::Undo | Cmd::Stop => {}
@@ -651,10 +756,14 @@ fn dictate(
     sink: &mut FfiSink,
     policy: Option<CommitPolicy>,
     command_only: bool,
+    translating: bool,
 ) -> Option<CommitPolicy> {
+    #[cfg(not(target_os = "android"))]
+    let _ = translating;
     #[cfg(target_os = "android")]
     {
         sink.perf = perf::Session::default();
+        sink.perf.waits_for_commit = translating;
         talktype_engine::perf::take();
     }
     let mut session = Session::resume(models, sink.editor, sink, policy, command_only);
@@ -733,6 +842,9 @@ fn dictate(
             Cmd::Stop => break,
             Cmd::Load(reply) | Cmd::AwaitAudio(reply) => {
                 let _ = reply.send(Ok(()));
+            }
+            Cmd::Translate(_, reply) => {
+                let _ = reply.send(Err("stop dictating first".into()));
             }
             Cmd::Start(_, _, reply) => {
                 let _ = reply.send(Err("already dictating".into()));

@@ -167,8 +167,10 @@ export async function init() {
     history.replaceState(snap(0), "");
     window.addEventListener("popstate", (e) => restore(e.state));
     // Back from a system screen (visibility) or from the keyboard picker (a dialog: only focus changes).
-    document.addEventListener("visibilitychange", () => !document.hidden && void refreshKb());
-    window.addEventListener("focus", () => void refreshKb());
+    // The keyboard can switch translation on or off and change its target: read the settings file again too.
+    const back = () => { void refreshKb(); void api.settingsGet().then(sync); };
+    document.addEventListener("visibilitychange", () => !document.hidden && back());
+    window.addEventListener("focus", back);
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => app.settings.theme === "system" && applyTheme("system"));
     await refreshKb();
   }

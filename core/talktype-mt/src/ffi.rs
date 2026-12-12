@@ -1,6 +1,8 @@
 //! The C++ shim (`shim.cpp`) and the OpenCC C API, made safe.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+#[cfg(not(target_os = "android"))]
+use std::ffi::c_int;
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{self, NonNull};
 
 use crate::Result;
@@ -15,7 +17,10 @@ unsafe extern "C" {
     ) -> *mut c_char;
     fn tt_free(model: *mut c_void);
     fn tt_string_free(text: *mut c_char);
+}
 
+#[cfg(not(target_os = "android"))]
+unsafe extern "C" {
     fn opencc_open(config: *const c_char) -> *mut c_void;
     fn opencc_close(handle: *mut c_void) -> c_int;
     fn opencc_convert_utf8(handle: *mut c_void, text: *const c_char, length: usize) -> *mut c_char;
@@ -23,6 +28,7 @@ unsafe extern "C" {
     fn opencc_error() -> *const c_char;
 }
 
+#[cfg(not(target_os = "android"))]
 fn opencc_failure(what: &str) -> String {
     // SAFETY: opencc_error returns a C string owned by the library.
     let why = unsafe { CStr::from_ptr(opencc_error()) };
@@ -88,44 +94,69 @@ impl Drop for Model {
     }
 }
 
-/// Chinese script conversion with the system's OpenCC (Apache-2.0), linked
-/// dynamically.
-pub struct OpenCc(NonNull<c_void>);
+#[cfg(not(target_os = "android"))]
+mod opencc {
+    use super::*;
 
-// SAFETY: the converter has no thread affinity and is not shared (not Sync).
-unsafe impl Send for OpenCc {}
+    /// Chinese script conversion with the system's OpenCC (Apache-2.0), linked
+    /// dynamically.
+    pub struct OpenCc(NonNull<c_void>);
 
-impl OpenCc {
-    /// `config` is one of OpenCC's installed files, such as `s2t.json`.
-    pub fn open(config: &str) -> Result<Self> {
-        let name = CString::new(config).map_err(|_| "NUL in OpenCC config name")?;
-        // SAFETY: a NUL-terminated name.
-        let handle = unsafe { opencc_open(name.as_ptr()) };
-        // OpenCC reports failure as (opencc_t)-1.
-        NonNull::new(handle)
-            .filter(|handle| handle.as_ptr() as isize != -1)
-            .map(Self)
-            .ok_or_else(|| opencc_failure(&format!("cannot load {config}")))
+    // SAFETY: the converter has no thread affinity and is not shared (not Sync).
+    unsafe impl Send for OpenCc {}
+
+    impl OpenCc {
+        /// `config` is one of OpenCC's installed files, such as `s2t.json`.
+        pub fn open(config: &str) -> Result<Self> {
+            let name = CString::new(config).map_err(|_| "NUL in OpenCC config name")?;
+            // SAFETY: a NUL-terminated name.
+            let handle = unsafe { opencc_open(name.as_ptr()) };
+            // OpenCC reports failure as (opencc_t)-1.
+            NonNull::new(handle)
+                .filter(|handle| handle.as_ptr() as isize != -1)
+                .map(Self)
+                .ok_or_else(|| opencc_failure(&format!("cannot load {config}")))
+        }
+
+        pub fn convert(&self, text: &str) -> Result<String> {
+            // SAFETY: a live handle, and `text` with its length.
+            let out =
+                unsafe { opencc_convert_utf8(self.0.as_ptr(), text.as_ptr().cast(), text.len()) };
+            if out.is_null() {
+                return Err(opencc_failure("conversion failed"));
+            }
+            // SAFETY: a NUL-terminated string from OpenCC, freed once.
+            unsafe {
+                let converted = CStr::from_ptr(out).to_string_lossy().into_owned();
+                opencc_convert_utf8_free(out);
+                Ok(converted)
+            }
+        }
     }
 
-    pub fn convert(&self, text: &str) -> Result<String> {
-        // SAFETY: a live handle, and `text` with its length.
-        let out = unsafe { opencc_convert_utf8(self.0.as_ptr(), text.as_ptr().cast(), text.len()) };
-        if out.is_null() {
-            return Err(opencc_failure("conversion failed"));
-        }
-        // SAFETY: a NUL-terminated string from OpenCC, freed once.
-        unsafe {
-            let converted = CStr::from_ptr(out).to_string_lossy().into_owned();
-            opencc_convert_utf8_free(out);
-            Ok(converted)
+    impl Drop for OpenCc {
+        fn drop(&mut self) {
+            // SAFETY: from opencc_open, closed once.
+            unsafe { opencc_close(self.0.as_ptr()) };
         }
     }
 }
 
-impl Drop for OpenCc {
-    fn drop(&mut self) {
-        // SAFETY: from opencc_open, closed once.
-        unsafe { opencc_close(self.0.as_ptr()) };
+#[cfg(not(target_os = "android"))]
+pub use opencc::OpenCc;
+
+/// No OpenCC on Android: nothing there needs it (Android dictates English, and English
+/// reaches every offered target through a Bergamot model), so a route that does fails to load.
+#[cfg(target_os = "android")]
+pub struct OpenCc;
+
+#[cfg(target_os = "android")]
+impl OpenCc {
+    pub fn open(config: &str) -> Result<Self> {
+        Err(format!("OpenCC ({config}) is not available on Android"))
+    }
+
+    pub fn convert(&self, text: &str) -> Result<String> {
+        Ok(text.to_owned())
     }
 }

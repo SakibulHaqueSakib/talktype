@@ -58,7 +58,7 @@ pub struct Pack {
     size_bytes: u64,
     installed_bytes: u64,
     pub download_bytes: u64,
-    installed: bool,
+    pub installed: bool,
     deletable: bool,
     unavailable: Vec<String>,
     licences: Vec<String>,
