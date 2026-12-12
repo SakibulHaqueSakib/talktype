@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from "../lib/api";
-  import { app, navigate, toast } from "../lib/app.svelte";
+  import { app, navigate, onAndroid, setPicker, toast } from "../lib/app.svelte";
+  import KeyboardSetup from "../lib/KeyboardSetup.svelte";
   import Icon from "../lib/Icon.svelte";
   import { lang, missingPacks, requiredPacks } from "../lib/langs";
   import Picker from "../lib/Picker.svelte";
@@ -48,7 +49,7 @@
   </div>
 {/if}
 
-{#if app.platform.session === "wayland"}
+{#if !onAndroid() && app.platform.session === "wayland"}
   <div class="banner" role="note">
     <Icon name="warning" size={24} />
     <div class="body">
@@ -59,6 +60,12 @@
   </div>
 {/if}
 
+{#if onAndroid()}
+  <section class="card stack-sm" aria-labelledby="kbs">
+    <h2 class="section" id="kbs">Keyboard</h2>
+    <KeyboardSetup />
+  </section>
+{:else}
 <section class="card stack-sm" aria-labelledby="sess">
   <h2 class="section" id="sess">Dictation</h2>
   <div class="between">
@@ -74,11 +81,12 @@
   </div>
   <p class="caption">While you dictate, a small overlay at the bottom of the screen shows what TalkType hears. Everything runs on this device.</p>
 </section>
+{/if}
 
 <section class="card stack-sm" aria-labelledby="lm">
   <div class="between">
     <h2 class="section" id="lm">Language &amp; mode</h2>
-    <button class="btn" onclick={() => (app.pickerOpen = true)}>Change…</button>
+    <button class="btn" onclick={() => setPicker(true)}>Change…</button>
   </div>
   <div class="cluster langs">
     <span class="badge fill-{translating ? 'translate' : 'record'}">{translating ? "Speak & Translate" : "Speech to Text"}</span>
@@ -101,9 +109,13 @@
   <h2 class="section" id="sb">Test sandbox</h2>
   <label class="lbl" for="sandbox">
     Try dictation, translation and commands here
-    <span class="caption">Say “Hey TalkType” or hold <span class="kbd">{s.commandKey}</span>, then “delete last word”. Nothing you type here is saved.</span>
+    {#if onAndroid()}
+      <span class="caption">Tap the box, switch to the TalkType keyboard, tap the mic and speak. Say “Hey TalkType”, then “delete last word”. Nothing you type here is saved.</span>
+    {:else}
+      <span class="caption">Say “Hey TalkType” or hold <span class="kbd">{s.commandKey}</span>, then “delete last word”. Nothing you type here is saved.</span>
+    {/if}
   </label>
-  <textarea id="sandbox" class="field" rows="4" lang={lang(s.sourceLang).tag} placeholder="Click here, then start dictation."></textarea>
+  <textarea id="sandbox" class="field" rows="4" lang={lang(s.sourceLang).tag} placeholder={onAndroid() ? "Tap here, then use the mic on the TalkType keyboard." : "Click here, then start dictation."}></textarea>
 </section>
 
 <Picker />

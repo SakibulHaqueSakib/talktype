@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api } from "../lib/api";
-  import { app, refreshWords, saveSettings, toast } from "../lib/app.svelte";
+  import { app, onAndroid, refreshWords, saveSettings, toast } from "../lib/app.svelte";
   import Icon from "../lib/Icon.svelte";
   import { LANGS } from "../lib/langs";
   import type { Word } from "../lib/types";
@@ -85,7 +85,7 @@
     <div class="banner" role="alert">
       <Icon name="warning" />
       <div class="body">
-        <span>Dictating this phrase could start voice-command listening. Hold <span class="kbd">{app.settings.commandKey}</span> to give commands instead, or turn off the spoken wake phrase.</span>
+        <span>Dictating this phrase could start voice-command listening. {#if onAndroid()}Hold <strong>HOLD CMD</strong>{:else}Hold <span class="kbd">{app.settings.commandKey}</span>{/if} to give commands instead, or turn off the spoken wake phrase.</span>
         <div class="actions"><button type="button" class="btn sm" onclick={() => saveSettings({ wakeWord: false })}>Turn off “Hey TalkType”</button></div>
       </div>
     </div>

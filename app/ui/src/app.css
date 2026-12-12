@@ -152,7 +152,7 @@ label.lbl > .caption { font-weight: var(--font-weight-regular); }
 .seg label { position: relative; }
 .seg input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
 .seg > label > span {
-  display: inline-flex; align-items: center; min-height: 34px; padding: 0 var(--space-4); border-radius: var(--radius-pill);
+  display: inline-flex; align-items: center; gap: var(--space-1); min-height: 34px; padding: 0 var(--space-4); border-radius: var(--radius-pill);
   border: var(--border-width-default) solid transparent; font-weight: var(--font-weight-medium);
   transition: background-color var(--motion-duration-mode-transition) var(--easing-snap);
 }
@@ -196,3 +196,41 @@ input[type="radio"], input[type="checkbox"]:not([role]) { width: 20px; height: 2
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0ms !important; }
   .spinner { animation: none; }
 }
+
+/* ---- Android (plan-ui §4.1, §4.3): edge-to-edge, so keep clear of the system bars; every target >= 48 dp (1 CSS px = 1 dp). */
+[data-platform="android"] {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --touch: var(--touch-target-android-min);
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+[data-platform="android"] body { padding-left: var(--safe-left); padding-right: var(--safe-right); }
+[data-platform="android"] .btn, [data-platform="android"] .btn.sm, [data-platform="android"] .field { min-height: var(--touch); }
+[data-platform="android"] .btn.icon-only { width: var(--touch); }
+[data-platform="android"] textarea.field { min-height: 96px; }
+[data-platform="android"] .seg { border-radius: var(--radius-lg); max-width: 100%; }
+[data-platform="android"] .seg > label > span { min-height: var(--touch); padding: 0 var(--space-3); }
+[data-platform="android"] .row { min-height: 64px; }
+[data-platform="android"] .row > .grow { flex: 1 1 160px; }
+[data-platform="android"] .row > select.field { max-width: 100%; }
+/* The switch keeps its 44 x 26 look inside a 52 x 48 hit box. */
+[data-platform="android"] input[role="switch"] {
+  width: 52px; height: var(--touch); background: transparent; border: 0; border-radius: 0;
+}
+[data-platform="android"] input[role="switch"]::before {
+  content: ""; position: absolute; left: 4px; top: 11px; width: 44px; height: 26px; box-sizing: border-box; border-radius: var(--radius-pill);
+  background: var(--color-bg-recessed); border: var(--border-width-default) solid var(--color-border-control);
+  transition: background-color var(--motion-duration-mode-transition) var(--easing-snap);
+}
+[data-platform="android"] input[role="switch"]::after { top: 15px; left: 8px; }
+[data-platform="android"] input[role="switch"]:checked { background: transparent; }
+[data-platform="android"] input[role="switch"]:checked::before { background: var(--color-status-success); border-color: var(--color-status-success); }
+[data-platform="android"] input[role="switch"]:checked::after { transform: translateX(18px); }
+[data-platform="android"] input[role="switch"]:disabled { background: transparent; }
+[data-platform="android"] input[role="switch"]:disabled::before { background: var(--color-bg-disabled); border-color: var(--color-border-disabled); }
+[data-platform="android"] input[type="radio"], [data-platform="android"] input[type="checkbox"]:not([role]) { width: 24px; height: 24px; }
+[data-platform="android"] label.cluster { min-height: var(--touch); }
+[data-platform="android"] summary { min-height: var(--touch); }

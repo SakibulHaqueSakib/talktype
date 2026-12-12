@@ -111,7 +111,7 @@
   .trust { display: flex; gap: var(--space-2); align-items: center; padding: var(--space-3) var(--space-4); background: var(--color-bg-recessed); border-radius: var(--radius-lg); color: var(--color-text-secondary); }
   .sw { cursor: pointer; }
   .search { position: relative; display: block; }
-  .search :global(.icon) { position: absolute; left: var(--space-3); top: 10px; color: var(--color-text-secondary); }
+  .search :global(.icon) { position: absolute; left: var(--space-3); top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--color-text-secondary); }
   .search input { padding-left: 40px; }
   .chip[aria-pressed="true"] { background: var(--color-bg-recessed); border-color: var(--color-border-control); font-weight: var(--font-weight-semibold); box-shadow: inset 0 0 0 1px var(--color-border-control); }
   ul { list-style: none; }

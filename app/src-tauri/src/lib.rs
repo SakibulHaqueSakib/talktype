@@ -7,6 +7,8 @@ mod dictation;
 mod events;
 mod overlay;
 mod store;
+#[cfg(target_os = "android")]
+mod keyboard_android;
 #[cfg(desktop)]
 mod tray;
 #[cfg(mobile)]
@@ -198,6 +200,7 @@ fn settings_set(app: AppHandle, ctx: State<Ctx>, settings: Settings) -> Result<S
     if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
         d.settings_changed(&s);
     }
+    #[cfg(desktop)]
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.set_zoom(s.ui_zoom);
     }
@@ -327,6 +330,17 @@ fn overlay_set(app: AppHandle, variant: Option<String>) -> Result<(), String> {
 fn open_main_window(app: AppHandle, page: Option<String>) {
     open_main(&app, page.as_deref());
 }
+/// Android setup (TalkType keyboard on/selected, microphone). Other platforms have nothing to ask.
+#[tauri::command]
+fn keyboard(app: AppHandle, method: String, args: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    return keyboard_android::call(&app, &method, args.unwrap_or_default());
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, method, args);
+        Err("keyboard setup is Android-only".into())
+    }
+}
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     if let Some(d) = app.state::<Ctx>().dictation.lock().unwrap().as_ref() {
@@ -352,7 +366,10 @@ fn data_paths(app: &tauri::App) -> Paths {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let args = LaunchArgs::parse();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(keyboard_android::plugin());
+    builder
         .manage(tray::TrayState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             launch_args,
@@ -376,6 +393,7 @@ pub fn run() {
             overlay_ready,
             overlay_set,
             open_main_window,
+            keyboard,
             quit_app,
         ])
         .setup(move |app| {
@@ -403,6 +421,7 @@ pub fn run() {
             overlay::init(&handle);
             let tray_ok = tray::init(&handle, &settings.mode);
             if let Some(main) = app.get_webview_window("main") {
+                #[cfg(desktop)]
                 let _ = main.set_zoom(settings.ui_zoom);
                 if hide_main {
                     let _ = main.hide();

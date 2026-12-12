@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { HistoryEntry, LaunchArgs, LocalModel, PlatformInfo, Settings, StorageInfo, Word } from "./types";
+import type { HistoryEntry, KeyboardState, LaunchArgs, LocalModel, PlatformInfo, Settings, StorageInfo, Word } from "./types";
 
 export const api = {
   launchArgs: () => invoke<LaunchArgs>("launch_args"),
@@ -22,5 +22,7 @@ export const api = {
   overlayReady: () => invoke<void>("overlay_ready"),
   overlaySet: (variant: string | null) => invoke<void>("overlay_set", { variant }),
   openMain: (page: string | null) => invoke<void>("open_main_window", { page }),
+  /** Android only: state | openKeyboardSettings | showKeyboardPicker | askMic | openAppSettings | setSystemBars. */
+  keyboard: (method: string, args?: object) => invoke<KeyboardState | null>("keyboard", { method, args }),
   quit: () => invoke<void>("quit_app"),
 };

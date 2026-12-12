@@ -97,6 +97,13 @@ export interface StorageInfo {
   totalBytes: number | null;
 }
 
+/** Android: is the TalkType keyboard switched on, the current one, and is the microphone allowed. */
+export interface KeyboardState {
+  enabled: boolean;
+  selected: boolean;
+  mic: boolean;
+}
+
 export interface PlatformInfo {
   os: string;
   session: "x11" | "wayland" | "other";

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api } from "../lib/api";
-  import { app, navigate, refreshHistory, saveSettings, toast } from "../lib/app.svelte";
+  import { app, navigate, onAndroid, refreshHistory, saveSettings, toast } from "../lib/app.svelte";
   import Icon from "../lib/Icon.svelte";
   import type { Settings, ThemeSetting } from "../lib/types";
 
@@ -33,8 +33,9 @@
 <h1 class="page-title" tabindex="-1">Settings</h1>
 
 <section class="stack-sm" aria-labelledby="trg">
-  <h2 class="section" id="trg">Triggers &amp; voice commands</h2>
+  <h2 class="section" id="trg">{onAndroid() ? "Voice commands" : "Triggers & voice commands"}</h2>
   <div class="rows">
+    {#if !onAndroid()}
     <div class="row">
       <div class="grow"><span id="l-tog">Start / stop dictation</span><span class="caption">Remapping and conflict checks arrive with the hotkey task.</span></div>
       <span class="cluster" role="group" aria-labelledby="l-tog">{#each keys(s.toggleHotkey) as k}<span class="kbd">{k}</span>{/each}</span>
@@ -43,6 +44,7 @@
       <div class="grow"><span id="l-cmd">Hold for voice commands</span><span class="caption">Hold the key, say the command, release.</span></div>
       <span class="cluster" role="group" aria-labelledby="l-cmd"><span class="kbd">{s.commandKey}</span></span>
     </div>
+    {/if}
     <div class="row">
       <div class="grow"><label for="wake">Spoken wake phrase “Hey TalkType”</label><span class="caption">Say it during dictation, then a command.</span></div>
       <input id="wake" type="checkbox" role="switch" checked={s.wakeWord} onchange={(e) => set("wakeWord", e.currentTarget.checked)} />
@@ -76,13 +78,13 @@
       <input id="tap" type="checkbox" role="switch" checked={s.typeAtPauseOnly} onchange={(e) => set("typeAtPauseOnly", e.currentTarget.checked)} />
     </div>
     <div class="row">
-      <label class="grow" for="mand"><span>Mandarin script (<span lang="zh-Hans">中文</span>)</span></label>
+      <label class="grow" for="mand"><span>Mandarin script <span class="nowrap">(<span lang="zh-Hans">中文</span>)</span></span></label>
       <select id="mand" class="field fit" value={s.mandarinScript} onchange={(e) => set("mandarinScript", e.currentTarget.value as Settings["mandarinScript"])}>
         <option value="system">Follow system locale</option><option value="simplified">Simplified (简体)</option><option value="traditional">Traditional (繁體)</option>
       </select>
     </div>
     <div class="row">
-      <label class="grow" for="cant"><span>Cantonese output (<span lang="yue-Hant-HK">粵語</span>)</span></label>
+      <label class="grow" for="cant"><span>Cantonese output <span class="nowrap">(<span lang="yue-Hant-HK">粵語</span>)</span></span></label>
       <select id="cant" class="field fit" value={s.cantoneseScript} onchange={(e) => set("cantoneseScript", e.currentTarget.value as Settings["cantoneseScript"])}>
         <option value="traditional-hk">Traditional — Hong Kong (繁體)</option><option value="simplified">Simplified (简体)</option>
       </select>
@@ -100,13 +102,14 @@
       </select>
     </div>
     <div class="row">
-      <div class="grow"><span id="l-prev">Overlay text size</span><span class="caption">Live speech and translation preview.</span></div>
+      <div class="grow"><span id="l-prev">{onAndroid() ? "Preview text size" : "Overlay text size"}</span><span class="caption">Live speech and translation preview.</span></div>
       <div class="seg" role="radiogroup" aria-labelledby="l-prev">
         {#each [["compact", "Compact 14"], ["default", "Default 15"], ["large", "Large 18"]] as [id, label]}
           <label><input type="radio" name="psize" checked={s.previewSize === id} onchange={() => set("previewSize", id as Settings["previewSize"])} /><span>{label}</span></label>
         {/each}
       </div>
     </div>
+    {#if !onAndroid()}
     <div class="row">
       <div class="grow"><label for="zoom">Interface size</label><span class="caption">Also Ctrl + and Ctrl − in this window.</span></div>
       <select id="zoom" class="field fit" value={String(s.uiZoom)} onchange={(e) => set("uiZoom", Number(e.currentTarget.value))}>
@@ -120,6 +123,7 @@
         <label><input type="radio" name="idle" checked={s.idleIndicator === "mini"} onchange={() => set("idleIndicator", "mini")} /><span>Show mini mic</span></label>
       </div>
     </div>
+    {/if}
     <div class="row">
       <div class="grow"><label for="cues">Audio cues</label><span class="caption">Off by default so an open mic never hears the speaker.</span></div>
       <input id="cues" type="checkbox" role="switch" checked={s.audioCues} onchange={(e) => set("audioCues", e.currentTarget.checked)} />
@@ -150,7 +154,7 @@
 <section class="stack-sm" aria-labelledby="abt">
   <h2 class="section" id="abt">About &amp; open-source licences</h2>
   <div class="rows">
-    <div class="row"><span class="grow">TalkType <span class="mono caption">0.1.0 · desktop shell</span></span><button class="btn" onclick={() => navigate("onboarding/1")}>Run setup again</button></div>
+    <div class="row"><span class="grow">TalkType <span class="mono caption">0.1.0 · {onAndroid() ? "Android" : "desktop shell"}</span></span><button class="btn" onclick={() => navigate("onboarding/1")}>Run setup again</button></div>
     <div class="row"><div class="grow"><span>Data folder</span><span class="caption mono wrap">{app.platform.dataDir}</span></div></div>
   </div>
   <details class="card lic">
@@ -167,6 +171,7 @@
 <style>
   .fit { width: auto; min-width: 180px; }
   .wrap { overflow-wrap: anywhere; }
+  .nowrap { white-space: nowrap; }
   ul { list-style: none; }
   summary { cursor: pointer; font-weight: var(--font-weight-semibold); min-height: var(--touch-target-desktop-app-min); display: flex; align-items: center; }
   .lic[open] summary { margin-bottom: var(--space-2); }

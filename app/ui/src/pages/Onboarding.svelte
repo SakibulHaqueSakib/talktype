@@ -1,7 +1,8 @@
 <!-- First run (plan-ui §4.8): languages → setup → 20-second tryout. No account, no network. -->
 <script lang="ts">
   import { api } from "../lib/api";
-  import { app, navigate, saveSettings } from "../lib/app.svelte";
+  import { app, navigate, onAndroid, saveSettings } from "../lib/app.svelte";
+  import KeyboardSetup from "../lib/KeyboardSetup.svelte";
   import Icon from "../lib/Icon.svelte";
   import { LANGS, lang, missingPacks, requiredPacks, translationAvailable } from "../lib/langs";
   import Logo from "../lib/Logo.svelte";
@@ -22,7 +23,7 @@
   const todo = $derived(missingPacks(wanted, installed));
   const totalMb = $derived(todo.reduce((a, p) => a + p.mb, 0));
 
-  const go = (n: number) => (app.onboardingStep = n);
+  const go = (n: number) => navigate(`onboarding/${n}`);
   const heading = (node: HTMLElement) => node.focus();
 
   async function next1() {
@@ -98,8 +99,22 @@
     </section>
   {:else if step === 2}
     <section class="card stack" aria-labelledby="h2">
-      <h1 class="hero-title hero" id="h2" tabindex="-1" use:heading>Set up your computer</h1>
+      <h1 class="hero-title hero" id="h2" tabindex="-1" use:heading>{onAndroid() ? "Set up your phone" : "Set up your computer"}</h1>
 
+      {#if onAndroid()}
+        <div class="stack-sm">
+          <h2 class="section">Keyboard &amp; microphone</h2>
+          <p class="muted">TalkType types through its own keyboard. Switch it on, choose it, and allow the microphone. TalkType processes speech in device memory and never saves or transmits audio.</p>
+          <KeyboardSetup />
+        </div>
+        <div class="stack-sm">
+          <h2 class="section">What TalkType can't type into</h2>
+          <ul class="plain">
+            <li>Password fields: TalkType turns the microphone off and shows basic typing.</li>
+            <li>Apps that refuse third-party keyboards.</li>
+          </ul>
+        </div>
+      {:else}
       <div class="stack-sm">
         <h2 class="section">Microphone</h2>
         <p class="muted">TalkType processes speech in device memory and never saves or transmits audio.</p>
@@ -137,22 +152,28 @@
           <li>Apps run as administrator: the text is kept for Copy.</li>
         </ul>
       </div>
+      {/if}
       <div class="between"><button class="btn" onclick={() => go(1)}><Icon name="arrowLeft" size={16} />Back</button><button class="btn primary" onclick={() => go(3)}>Continue<Icon name="arrowRight" size={16} /></button></div>
     </section>
   {:else}
     <section class="card stack" aria-labelledby="h3">
       <h1 class="hero-title hero" id="h3" tabindex="-1" use:heading>Try it in 20 seconds</h1>
       <ol class="try">
-        <li><span class="n">1</span><span>Press <span class="kbd">{s.toggleHotkey}</span>, speak a sentence and pause briefly. Watch the dotted text firm up with punctuation.</span></li>
-        <li><span class="n">2</span><span>Hold <span class="kbd">{s.commandKey}</span> (or say “Hey TalkType”) and say “delete last word”. Words are only erased on a command.</span></li>
+        {#if onAndroid()}
+          <li><span class="n">1</span><span>Tap the box below, switch to the TalkType keyboard, tap <strong>Mic</strong>, speak a sentence and pause briefly. Watch the dotted text firm up with punctuation.</span></li>
+          <li><span class="n">2</span><span>Hold <strong>HOLD CMD</strong> (or say “Hey TalkType”) and say “delete last word”. Words are only erased on a command.</span></li>
+        {:else}
+          <li><span class="n">1</span><span>Press <span class="kbd">{s.toggleHotkey}</span>, speak a sentence and pause briefly. Watch the dotted text firm up with punctuation.</span></li>
+          <li><span class="n">2</span><span>Hold <span class="kbd">{s.commandKey}</span> (or say “Hey TalkType”) and say “delete last word”. Words are only erased on a command.</span></li>
+        {/if}
       </ol>
       <label class="lbl">Practice here
-        <textarea class="field" rows="4" lang={lang(s.sourceLang).tag} placeholder="Click here, then start dictation."></textarea>
+        <textarea class="field" rows="4" lang={lang(s.sourceLang).tag} placeholder={onAndroid() ? "Tap here, then use the mic on the TalkType keyboard." : "Click here, then start dictation."}></textarea>
       </label>
       <div class="between">
         <button class="btn" onclick={() => go(2)}><Icon name="arrowLeft" size={16} />Back</button>
         <div class="cluster">
-          <button class="btn record" onclick={() => api.dictationToggle()}><Icon name="microphoneFill" size={16} />{app.session.kind === "idle" ? "Start dictation" : "Stop dictation"}</button>
+          {#if !onAndroid()}<button class="btn record" onclick={() => api.dictationToggle()}><Icon name="microphoneFill" size={16} />{app.session.kind === "idle" ? "Start dictation" : "Stop dictation"}</button>{/if}
           <button class="btn primary" onclick={finish}>Finish<Icon name="check" size={16} /></button>
         </div>
       </div>

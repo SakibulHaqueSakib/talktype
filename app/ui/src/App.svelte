@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { app, navigate, ROUTES, type Route } from "./lib/app.svelte";
+  import { app, navigate, onAndroid, ROUTES, saveSettings, type Route } from "./lib/app.svelte";
   import Icon from "./lib/Icon.svelte";
   import type { IconName } from "./lib/icons";
   import Logo from "./lib/Logo.svelte";
@@ -41,9 +41,8 @@
   }
 
   // Ctrl+= / Ctrl+- / Ctrl+0 change the interface size (the 200% text path, plan-ui §7.3).
-  import { saveSettings } from "./lib/app.svelte";
   function zoomKeys(e: KeyboardEvent) {
-    if (!(e.ctrlKey || e.metaKey)) return;
+    if (onAndroid() || !(e.ctrlKey || e.metaKey)) return;
     const steps = [1, 1.25, 1.5, 1.75, 2];
     const cur = steps.findIndex((s) => s >= app.settings.uiZoom - 0.001);
     if (e.key === "=" || e.key === "+") void saveSettings({ uiZoom: steps[Math.min(steps.length - 1, cur + 1)] });
@@ -123,6 +122,9 @@
     padding: var(--space-3) var(--space-4); background: var(--color-text-primary); color: var(--color-bg-surface);
     border-radius: var(--radius-md); animation: enter var(--motion-duration-toast-enter) var(--easing-snap) both; z-index: 20;
   }
+  :global([data-platform="android"]) .rail { padding-top: calc(var(--space-4) + var(--safe-top)); padding-bottom: calc(var(--space-4) + var(--safe-bottom)); }
+  :global([data-platform="android"]) .onboard-main { padding-top: calc(var(--space-4) + var(--safe-top)); padding-bottom: calc(var(--space-6) + var(--safe-bottom)); }
+  :global([data-platform="android"]) .page { padding-top: calc(var(--space-4) + var(--safe-top)); padding-bottom: var(--space-6); }
   @media (max-width: 720px) {
     .shell { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) auto; }
     main { grid-row: 1; }
@@ -135,5 +137,9 @@
     .rail li { flex: 1; min-width: 0; }
     .nav { flex-direction: column; justify-content: center; gap: 2px; padding: var(--space-1) 0; min-height: 48px; font-size: var(--type-caption-size); line-height: 1.1; text-align: center; }
     .page { padding: var(--space-4); gap: var(--space-4); }
+    :global([data-platform="android"]) .rail { padding-top: var(--space-1); padding-bottom: calc(var(--space-1) + var(--safe-bottom)); }
+    :global([data-platform="android"]) .nav { min-height: 56px; }
+    :global([data-platform="android"]) .page { padding-top: calc(var(--space-4) + var(--safe-top)); }
+    :global([data-platform="android"]) .toast { bottom: calc(80px + var(--safe-bottom)); }
   }
 </style>

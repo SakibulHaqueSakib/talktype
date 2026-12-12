@@ -1,6 +1,6 @@
 <!-- Language & Mode picker (plan-ui §4.4): a modal <dialog>, so Esc closes it and focus stays inside. -->
 <script lang="ts">
-  import { app, saveSettings } from "./app.svelte";
+  import { app, saveSettings, setPicker } from "./app.svelte";
   import Icon from "./Icon.svelte";
   import { LANGS, lang, missingPacks, requiredPacks, translationAvailable, type Lang } from "./langs";
   import type { Mode } from "./types";
@@ -53,11 +53,11 @@
   }
 </script>
 
-<dialog bind:this={dlg} aria-labelledby="picker-title" onclose={() => (app.pickerOpen = false)} onclick={(e) => e.target === dlg && (app.pickerOpen = false)}>
+<dialog bind:this={dlg} aria-labelledby="picker-title" onclose={() => setPicker(false)} onclick={(e) => e.target === dlg && setPicker(false)}>
   <div class="inner">
     <div class="between">
       <h2 class="section" id="picker-title">Language &amp; mode</h2>
-      <button class="btn ghost icon-only" aria-label="Close" onclick={() => (app.pickerOpen = false)}><Icon name="x" /></button>
+      <button class="btn ghost icon-only" aria-label="Close" onclick={() => setPicker(false)}><Icon name="x" /></button>
     </div>
 
     <fieldset class="mode">
@@ -133,7 +133,7 @@
       </div>
     {/if}
 
-    <div class="between"><span class="caption">Choices apply immediately.</span><button class="btn primary" onclick={() => (app.pickerOpen = false)}>Done</button></div>
+    <div class="between"><span class="caption">Choices apply immediately.</span><button class="btn primary" onclick={() => setPicker(false)}>Done</button></div>
   </div>
 </dialog>
 
@@ -155,4 +155,6 @@
   .opt:hover { background: var(--color-bg-active); }
   .opt.off { background: var(--color-bg-disabled); color: var(--color-text-disabled); cursor: not-allowed; border: var(--border-width-default) dashed var(--color-border-disabled); }
   .opt.off .caption, .opt.off .badge { color: var(--color-text-disabled); }
+  :global([data-platform="android"]) dialog { max-height: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 24px); }
+  :global([data-platform="android"]) .opt { min-height: var(--touch); }
 </style>
