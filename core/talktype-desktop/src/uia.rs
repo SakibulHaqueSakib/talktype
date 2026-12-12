@@ -48,10 +48,6 @@ pub const REINSERT_UNCERTAIN: &str = "Can't tell whether it was restored: check 
 const CALL: Duration = Duration::from_millis(1500);
 /// How long typed or edited text may take to appear in UIA.
 const SETTLE: Duration = Duration::from_millis(1000);
-/// Async UIA TextChanged events from our own SendInput/Delete may arrive a few
-/// milliseconds after read-back finishes. Events during this window still leave
-/// full before/after hash verification active; events after it bump generation.
-const OWN_EVENT_GRACE: Duration = Duration::from_millis(120);
 /// Maximum single-character adjustments when locating the suffix range.
 const MAX_ADJUST: i32 = 32;
 
@@ -69,8 +65,11 @@ pub struct UiaShared {
     generation: u64,
     /// True while TalkType is actively typing, selecting, deleting, or undoing.
     in_our_op: bool,
-    /// When our last op completed, for filtering its trailing async UIA event.
-    last_op_done: Option<Instant>,
+    /// Text/selection events seen on the focused control. Informational only:
+    /// Notepad delivers its events for our own typing 150 ms or more after we
+    /// finish, so a timed filter is racy. Edits that weren't ours are caught
+    /// by the exact before/after text hash re-read in `prepare_erase`.
+    text_events: u64,
 }
 
 impl UiaShared {
@@ -134,23 +133,9 @@ impl UiaShared {
     }
 
     fn on_text_event(&mut self) {
-        if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
-            eprintln!(
-                "uia: text event in_op={} since_op_ms={:?}",
-                self.in_our_op,
-                self.last_op_done.map(|at| at.elapsed().as_millis())
-            );
+        if !self.in_our_op {
+            self.text_events += 1;
         }
-        if self.in_our_op {
-            return;
-        }
-        if self
-            .last_op_done
-            .is_some_and(|at| at.elapsed() <= OWN_EVENT_GRACE)
-        {
-            return;
-        }
-        self.generation += 1;
     }
 
     fn runtime_id_if_focused(&self, token: u32) -> Option<Vec<i32>> {
@@ -160,9 +145,6 @@ impl UiaShared {
 
     fn set_in_op(&mut self, active: bool) {
         self.in_our_op = active;
-        if !active {
-            self.last_op_done = Some(Instant::now());
-        }
     }
 
     fn bump(&mut self) {
@@ -1271,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_changes_and_external_text_events_bump_generation() {
+    fn focus_changes_bump_generation_text_events_do_not() {
         let mut shared = UiaShared::default();
         assert_eq!(shared.focus_token(), 0);
         shared.on_focus(vec![42, 100, 1]);
@@ -1279,22 +1261,16 @@ mod tests {
         assert_eq!(shared.focus_token(), 1);
         assert_eq!(shared.runtime_id_if_focused(1), Some(vec![42, 100, 1]));
 
-        // During our own op, text events are ignored.
-        shared.set_in_op(true);
-        shared.on_text_event();
-        assert_eq!(shared.generation, g1);
-
         // Focus change ALWAYS bumps generation even during an op.
         shared.on_focus(vec![42, 100, 2]);
         assert!(shared.generation > g1);
         assert_eq!(shared.focus_token(), 2);
         assert_eq!(shared.runtime_id_if_focused(1), None);
 
-        // External text event after grace period bumps generation.
-        shared.set_in_op(false);
-        shared.last_op_done = Some(Instant::now() - Duration::from_secs(1));
+        // Text events are informational; content hashes are the authority.
         let g2 = shared.generation;
         shared.on_text_event();
-        assert_eq!(shared.generation, g2 + 1);
+        assert_eq!(shared.generation, g2);
+        assert_eq!(shared.text_events, 1);
     }
 }
