@@ -1,16 +1,26 @@
 // A C interface to Bergamot: load a model, translate with it, free it.
 // Errors come back as a malloc'd message; no exception crosses into Rust.
 
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
 
+#ifdef _WIN32
+#define tt_strdup _strdup
+#else
+#define tt_strdup strdup
+#endif
+
 #include "common/logging.h"
 #include "translator/parser.h"
 #include "translator/service.h"
 
-using namespace marian::bergamot;
+using marian::bergamot::BlockingService;
+using marian::bergamot::parseOptionsFromString;
+using marian::bergamot::ResponseOptions;
+using marian::bergamot::TranslationModel;
 
 struct tt_model {
   std::shared_ptr<TranslationModel> model;
@@ -34,9 +44,9 @@ auto guarded(char **error, F body) -> decltype(body()) {
     marian::setThrowExceptionOnAbort(true);  // not std::abort()
     return body();
   } catch (const std::exception &e) {
-    *error = strdup(e.what());
+    *error = tt_strdup(e.what());
   } catch (...) {
-    *error = strdup("unknown C++ exception");
+    *error = tt_strdup("unknown C++ exception");
   }
   return nullptr;
 }
@@ -56,7 +66,7 @@ char *tt_translate(const tt_model *model, const char *text, size_t length, char 
   return guarded(error, [&]() -> char * {
     auto responses = service().translateMultiple(model->model, {std::string(text, length)},
                                                  std::vector<ResponseOptions>(1));
-    return strdup(responses.at(0).target.text.c_str());
+    return tt_strdup(responses.at(0).target.text.c_str());
   });
 }
 

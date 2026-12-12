@@ -325,8 +325,24 @@ pub fn storage_info(p: &Paths) -> StorageInfo {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn storage_info(p: &Paths) -> StorageInfo {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows_core::PCWSTR;
+
+    let probe = if p.models.exists() { &p.models } else { &p.data };
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated UTF-16 and out-pointers are valid.
+    if unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), Some(&mut total), None) }.is_ok() {
+        StorageInfo { free_bytes: Some(free), total_bytes: Some(total) }
+    } else {
+        StorageInfo { free_bytes: None, total_bytes: None }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn storage_info(_p: &Paths) -> StorageInfo {
-    // ponytail: Windows free-space query (GetDiskFreeSpaceExW) arrives with the Windows build task.
     StorageInfo { free_bytes: None, total_bytes: None }
 }

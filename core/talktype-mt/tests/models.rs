@@ -12,7 +12,12 @@ fn translates_directly_and_through_english() {
     let spanish = load(Lang::En, Lang::Es)
         .translate("The weather is very good today.")
         .unwrap();
-    assert!(spanish.to_lowercase().contains("tiempo"), "{spanish}");
+    let lower = spanish.to_lowercase();
+    // Both words can mean "weather"; Bergamot has produced each on Windows.
+    assert!(
+        (lower.contains("tiempo") || lower.contains("clima")) && lower.contains("hoy"),
+        "{spanish}"
+    );
     // Two models, with different vocabulary layouts.
     let chinese = load(Lang::Es, Lang::ZhHant)
         .translate("Muchas gracias.")

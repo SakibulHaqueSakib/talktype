@@ -1,5 +1,6 @@
 //! The overlay window: bottom-centre, always on top, not focusable; override-redirect on X11
-//! (plan-app §3.8, plan-ui §4.2). The UI decides when to show and hide (it owns the idle delay and fades).
+//! and `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` on Windows (plan-app §3.8, plan-ui §4.2).
+//! The UI decides when to show and hide (it owns the idle delay and fades).
 
 use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize};
 
@@ -39,9 +40,39 @@ pub fn init(app: &AppHandle) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn init(app: &AppHandle) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
+    };
+
+    let Some(w) = app.get_webview_window("overlay") else { return };
+    let Ok(raw) = w.hwnd() else { return };
+    let hwnd = HWND(raw.0);
+    // SAFETY: `hwnd` is a valid top-level overlay window owned by this process.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = (ex | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize)
+            & !(WS_EX_APPWINDOW.0 as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn init(_app: &AppHandle) {
-    // ponytail: WS_EX_NOACTIVATE (Windows) and a non-activating NSPanel (macOS) come with those builds.
+    // ponytail: non-activating NSPanel (macOS) comes with that build.
 }
 
 /// Show the overlay in `variant` ("compact" | "dual" | "mini"), or hide it with `None`.
@@ -71,5 +102,30 @@ pub fn set(app: &AppHandle, variant: Option<&str>) -> Result<(), String> {
     let x = mon.position().x + (mon.size().width as i32 - win.width as i32) / 2;
     let y = mon.position().y + mon.size().height as i32 - win.height as i32 - ((BOTTOM_OFFSET - MARGIN) * k) as i32;
     w.set_position(PhysicalPosition::new(x, y)).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+        };
+        let hwnd = HWND(w.hwnd().map_err(|e| e.to_string())?.0);
+        // SAFETY: `hwnd` is our overlay window; SW_SHOWNOACTIVATE + SWP_NOACTIVATE
+        // displays it topmost without stealing foreground focus.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
     w.show().map_err(|e| e.to_string())
 }

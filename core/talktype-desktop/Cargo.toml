@@ -13,18 +13,33 @@ name = "talktype-dictate"
 path = "src/main.rs"
 
 [dependencies]
-async-io = "2"
-atspi = { version = "0.30", default-features = false, features = ["connection", "proxies", "zbus"] }
 cpal = "0.18"
 ctrlc = { version = "3.5", features = ["termination"] }
-futures-lite = "2"
 rtrb = "0.4"
 sherpa-onnx = "2.0.4"
 talktype-core = { path = "../talktype-core" }
 talktype-engine = { path = "../talktype-engine" }
 talktype-mt = { path = "../talktype-mt" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-io = "2"
+atspi = { version = "0.30", default-features = false, features = ["connection", "proxies", "zbus"] }
+futures-lite = "2"
 x11rb = { version = "0.14", features = ["xinput", "xkb", "xtest"] }
 
-[build-dependencies]
+[target.'cfg(target_os = "linux")'.build-dependencies]
 cc = "1"
 pkg-config = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

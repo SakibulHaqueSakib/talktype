@@ -46,36 +46,7 @@ fn keysym(c: char) -> Option<u32> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hotkey {
-    /// Ctrl+Shift+Space: start or stop dictation.
-    Toggle,
-    /// IBus toggle received in this focus generation.
-    ToggleIn(u64),
-    /// Ctrl+Shift+L: switch to the next language.
-    NextLanguage,
-}
-
-/// What the keyboard did that this program cares about. Times are the X
-/// server's, on this machine's clock, so that they can be set against audio.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyEvent {
-    Hotkey(Hotkey),
-    /// Right Ctrl went down: the command key (plan §3.8). With the editor that
-    /// had focus when the event was received.
-    CmdDown(Instant, u64),
-    /// Right Ctrl came up. `used` means another key or a button was pressed
-    /// while it was held, so it was a shortcut and not a command.
-    CmdUp {
-        used: bool,
-        at: Instant,
-        /// The editor that had focus when the event was received.
-        editor: u64,
-    },
-    /// What the keyboard did while Right Ctrl was held can't be known (its
-    /// release never came): no command.
-    CmdCancel,
-}
+pub use crate::{Hotkey, KeyEvent};
 
 /// Which hotkey a grabbed key press is (the language key, else the toggle).
 fn hotkey_of(code: u8, language: u8) -> Hotkey {

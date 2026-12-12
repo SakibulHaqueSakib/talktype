@@ -140,7 +140,15 @@ impl Sink for Transcript {
 /// Run each file through a dictation session and print "name<TAB>typed text",
 /// then the CPU time used, not counting model loading.
 fn transcribe(options: Options, files: &[PathBuf], gated: bool, realtime: bool) -> Result<()> {
-    let models = Models::load(options, Path::new(MODELS), None, gated, listener())?;
+    #[cfg(windows)]
+    let models_override = std::env::var_os("TALKTYPE_MODELS_DIR").map(PathBuf::from);
+    #[cfg(windows)]
+    let models_dir = models_override
+        .as_deref()
+        .unwrap_or_else(|| Path::new(MODELS));
+    #[cfg(not(windows))]
+    let models_dir = Path::new(MODELS);
+    let models = Models::load(options, models_dir, None, gated, listener())?;
     let cpu_before = cpu_seconds()?;
     let mut audio_seconds = 0.0;
     for path in files {
@@ -234,6 +242,7 @@ fn translate_lines(options: Options, to: talktype_mt::Lang) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn rss_mb() -> Result<f64> {
     let status = std::fs::read_to_string("/proc/self/status")?;
     let kb = status
@@ -244,7 +253,13 @@ fn rss_mb() -> Result<f64> {
     Ok(kb.parse::<f64>()? / 1024.0)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn rss_mb() -> Result<f64> {
+    Ok(0.0)
+}
+
 /// User plus system time of this process, all threads.
+#[cfg(target_os = "linux")]
 fn cpu_seconds() -> Result<f64> {
     let stat = std::fs::read_to_string("/proc/self/stat")?;
     let fields = stat.rsplit_once(')').ok_or("bad /proc/self/stat")?.1;
@@ -256,6 +271,32 @@ fn cpu_seconds() -> Result<f64> {
         .sum::<std::result::Result<_, _>>()?;
     // Linux reports these in units of 10 ms.
     Ok(ticks as f64 / 100.0)
+}
+
+#[cfg(windows)]
+fn cpu_seconds() -> Result<f64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let (mut create, mut exit, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: GetCurrentProcess returns a pseudo-handle valid for the calling process.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut create,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    }?;
+    let to_u64 = |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    // FILETIME ticks are 100 ns.
+    Ok((to_u64(kernel) + to_u64(user)) as f64 / 10_000_000.0)
 }
 
 /// Take the leading "--name value" options off `args`.

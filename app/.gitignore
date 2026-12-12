@@ -4,4 +4,5 @@ ui/src/fonts/
 src-tauri/target/
 src-tauri/bundled-models/
 src-tauri/gen/schemas/
+src-tauri/bundled-windows/
 __pycache__/
