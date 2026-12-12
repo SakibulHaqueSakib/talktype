@@ -114,7 +114,9 @@ pub struct Punct47 {
     vocab: Vocab,
 }
 
-pub const THREADS: usize = 1;
+/// ASR and punctuation run sequentially on the same worker thread, so both can
+/// use the big-core pair on Android without competing.
+pub const THREADS: usize = 2;
 
 impl Punct47 {
     pub fn load(dir: &Path) -> Result<Self> {

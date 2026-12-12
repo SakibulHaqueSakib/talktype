@@ -300,6 +300,9 @@ pub struct Config {
     pub language: Language,
     pub wake: Option<WakeClearance>,
     pub type_at_pause_only: bool,
+    /// Minimum stable words required before a mid-utterance commit (0 or 1 commits each word).
+    /// Closed segments (endpoint, stop, command) always flush everything at once.
+    pub commit_batch: usize,
     pub format: Option<Format>,
     pub translation: Option<Translation>,
 }
@@ -1028,9 +1031,14 @@ impl CommitPolicy {
             }
         } else {
             let lookahead = if self.config.format.is_some() { 4 } else { 2 };
-            cleared
+            let count = cleared
                 .min(segment.agreed)
-                .min(segment.words.len().saturating_sub(lookahead))
+                .min(segment.words.len().saturating_sub(lookahead));
+            if count >= self.config.commit_batch {
+                count
+            } else {
+                0
+            }
         }
     }
 

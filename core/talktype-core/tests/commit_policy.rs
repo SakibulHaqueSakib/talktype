@@ -1056,3 +1056,36 @@ fn seeded_ledger_spaces_the_first_commit_after_earlier_text() {
         }
     );
 }
+
+#[test]
+fn commit_batch_holds_mid_utterance_commits_until_enough_stable_words_accrue() {
+    let mut policy = CommitPolicy::new(
+        1,
+        Config {
+            commit_batch: 3,
+            ..Config::default()
+        },
+    );
+    // 4 words agreed -> 2 stable (after 2-word lookahead), below batch of 3: stays tentative.
+    assert_eq!(
+        run(
+            &mut policy,
+            [
+                plain("one two three four", 10),
+                plain("one two three four", 20)
+            ]
+        ),
+        [tent("one two three four")]
+    );
+    // Adding a 5th word agrees on the first 4 -> 3 stable, meets batch of 3: commits all 3 in one op.
+    assert_eq!(
+        run(&mut policy, [plain("one two three four five", 30)]),
+        [commit("one two three", " four five")]
+    );
+    // Endpoint flushes the remainder immediately even though fewer than commit_batch remain.
+    assert_eq!(
+        run(&mut policy, [Event::Endpoint(0)]),
+        [commit(" four five", "")]
+    );
+    assert_eq!(policy.ledger(), "one two three four five");
+}

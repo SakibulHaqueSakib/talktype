@@ -132,6 +132,43 @@ impl Recognizer {
             },
         }
     }
+
+    /// Speculative one-shot decode for the opening words of a streaming
+    /// utterance, padded to a 2-chunk window so tentative text appears before
+    /// the main stream's 320 ms chunk grid catches up. Truncated to at most
+    /// two words so core's commit policy never commits it.
+    pub fn peek(
+        &self,
+        audio: &[f32],
+        #[cfg(feature = "native")] script: Option<&OpenCc>,
+        now: AudioTime,
+        origin: AudioTime,
+    ) -> Option<Vec<Word>> {
+        let Self::Streaming(recognizer) = self else {
+            return None;
+        };
+        const MIN_TOTAL: usize = SAMPLE_RATE as usize * 37 / 50; // 740 ms (2 Zipformer chunks)
+        const MIN_TAIL: usize = SAMPLE_RATE as usize * 6 / 25; // 240 ms trailing silence
+        let stream = recognizer.create_stream();
+        stream.accept_waveform(SAMPLE_RATE as i32, audio);
+        let pad = MIN_TOTAL.saturating_sub(audio.len()).max(MIN_TAIL);
+        stream.accept_waveform(SAMPLE_RATE as i32, &vec![0.0; pad]);
+        stream.input_finished();
+        while recognizer.is_ready(&stream) {
+            crate::perf::measure(crate::perf::Stage::Decode, || recognizer.decode(&stream));
+        }
+        let result = recognizer.get_result(&stream)?;
+        let mut words = suffix(
+            &result,
+            #[cfg(feature = "native")]
+            script,
+            Capture::default(),
+            now,
+            origin,
+        );
+        words.truncate(2);
+        (!words.is_empty()).then_some(words)
+    }
 }
 
 impl Utterance {
@@ -142,11 +179,18 @@ impl Utterance {
         }
     }
 
-    /// No more audio is coming.
-    pub fn finish(&mut self) {
+    /// No more audio is coming. When `after_silence` is true, the VAD already
+    /// fed trailing silence, so a short pad suffices to flush the final right
+    /// context without running an extra encoder chunk.
+    pub fn finish(&mut self, after_silence: bool) {
         if let Self::Streaming(stream) = self {
-            // Trailing silence lets the model emit the last word.
-            stream.accept_waveform(SAMPLE_RATE as i32, &[0.0; SAMPLE_RATE as usize / 2]);
+            let pad = if after_silence {
+                SAMPLE_RATE as usize * 4 / 25
+            } else {
+                SAMPLE_RATE as usize / 2
+            };
+            let zeros = [0.0; SAMPLE_RATE as usize / 2];
+            stream.accept_waveform(SAMPLE_RATE as i32, &zeros[..pad]);
             stream.input_finished();
         }
     }
@@ -173,18 +217,23 @@ impl Utterance {
     ) -> Option<Vec<Word>> {
         match (self, recognizer) {
             (Self::Streaming(stream), Recognizer::Streaming(recognizer)) => {
+                // Drain every ready chunk before publishing so preroll bursts,
+                // flushes, or catch-up frames don't run formatting/IPC on stale
+                // intermediate hypotheses.
+                let mut decoded = false;
                 while recognizer.is_ready(stream) {
                     crate::perf::measure(crate::perf::Stage::Decode, || recognizer.decode(stream));
-                    if let Some(result) = recognizer.get_result(stream) {
-                        return Some(suffix(
-                            &result,
-                            #[cfg(feature = "native")]
-                            script,
-                            capture,
-                            now,
-                            origin,
-                        ));
-                    }
+                    decoded = true;
+                }
+                if decoded && let Some(result) = recognizer.get_result(stream) {
+                    return Some(suffix(
+                        &result,
+                        #[cfg(feature = "native")]
+                        script,
+                        capture,
+                        now,
+                        origin,
+                    ));
                 }
                 None
             }

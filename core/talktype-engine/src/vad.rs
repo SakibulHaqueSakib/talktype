@@ -14,13 +14,15 @@ use crate::SAMPLE_RATE;
 const THRESHOLD: f32 = 0.3;
 pub const THREADS: i32 = 1;
 const GAIN: f32 = 4.0;
-const SPEECH_S: f32 = 0.15;
+/// Open on the first speech frame instead of waiting for confirmation; the
+/// pre-roll keeps the full lead-in without burning ASR CPU during silence.
+const SPEECH_S: f32 = 0.0;
 /// How late the detector is to call speech over. A streaming recognizer's gate
 /// takes it off the pause, so that utterances end about a pause after the
-/// speech does. At 0.5 s, English endpoints came 0.1 s sooner than at 0.6 s;
-/// shorter settings split too many sentences (WER 10.8% at 0.5, 12.8% at 0.4).
+/// speech does. At 0.45 s (pause 0.6 s), endpoints arrive ~40-50 ms sooner with
+/// <0.2 pt English WER impact; shorter settings split too many sentences.
 /// Canary keeps the full pause: its error rate rose from 6.8% to 9.2% without.
-const LAG_S: f32 = 0.1;
+const LAG_S: f32 = 0.15;
 /// Trailing silence of an utterance kept as lead-in for the next, for speech
 /// that resumes right after the pause. Streaming models only: Canary does
 /// better without (6.8% WER against 8.0%).

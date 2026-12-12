@@ -385,6 +385,7 @@ pub struct Session<'a> {
     /// Audio time (ms) at which `utterance`'s stream starts, which its word times count from;
     /// None until its first audio arrives.
     origin: Option<u64>,
+    onset_peek: OnsetPeek,
     policy: CommitPolicy,
     editor: u64,
     audio: Vec<f32>,
@@ -618,6 +619,108 @@ impl CommandKey {
     }
 }
 
+/// Tracks a short AGC'd onset window at the start of a gated streaming
+/// utterance so a one-shot peek can show the first tentative word within
+/// ~300 ms instead of waiting on Zipformer's 320 ms chunk grid.
+#[derive(Default)]
+struct OnsetPeek {
+    buf: Vec<f32>,
+    after_open: usize,
+    /// 0 = none tried, 1 = first peek was empty, 2 = done for this utterance.
+    stage: u8,
+    first_at: usize,
+    showing: bool,
+}
+
+impl OnsetPeek {
+    const PRE_KEEP: usize = SAMPLE_RATE as usize * 2 / 5; // 400 ms before VAD open
+    const LEAD: usize = SAMPLE_RATE as usize * 4 / 25; // 160 ms before speech onset
+    const FIRST_MS: usize = 240;
+    const SECOND_MS: usize = 320;
+    const RETRY_GAP: usize = SAMPLE_RATE as usize * 2 / 25; // 80 ms after an empty first peek
+
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.after_open = 0;
+        self.stage = 0;
+        self.first_at = 0;
+        self.showing = false;
+    }
+
+    fn mark_main(&mut self) {
+        self.buf.clear();
+        self.stage = 2;
+        self.showing = false;
+    }
+
+    fn observe(&mut self, speech: &[f32], chunk_len: usize, opened: bool) {
+        if opened {
+            let start = speech.len().saturating_sub(Self::PRE_KEEP + chunk_len);
+            self.buf.clear();
+            self.buf.extend_from_slice(&speech[start..]);
+            self.after_open = chunk_len;
+            self.stage = 0;
+            self.first_at = 0;
+        } else if self.stage < 2 && !self.buf.is_empty() {
+            self.buf.extend_from_slice(speech);
+            self.after_open += speech.len();
+        }
+    }
+
+    /// The slice to peek on if a speculative onset decode is due now.
+    fn due(&self) -> Option<&[f32]> {
+        if self.stage >= 2 || self.buf.is_empty() {
+            return None;
+        }
+        let onset =
+            find_onset(&self.buf).unwrap_or_else(|| self.buf.len().saturating_sub(self.after_open));
+        let elapsed_ms = (self.buf.len() - onset) * 1_000 / SAMPLE_RATE as usize;
+        let ready = match self.stage {
+            0 => elapsed_ms >= Self::FIRST_MS,
+            1 => {
+                elapsed_ms >= Self::SECOND_MS && self.after_open >= self.first_at + Self::RETRY_GAP
+            }
+            _ => false,
+        };
+        ready.then(|| &self.buf[onset.saturating_sub(Self::LEAD)..])
+    }
+
+    fn record(&mut self, found: bool) {
+        if found {
+            self.showing = true;
+            self.stage = 2;
+            self.buf.clear();
+        } else {
+            if self.stage == 0 {
+                self.first_at = self.after_open;
+            }
+            self.stage += 1;
+            if self.stage >= 2 {
+                self.buf.clear();
+            }
+        }
+    }
+}
+
+/// First pair of consecutive 10 ms windows above AGC speech energy floor.
+fn find_onset(samples: &[f32]) -> Option<usize> {
+    const WIN: usize = SAMPLE_RATE as usize / 100;
+    const MIN_MSQ: f32 = 0.0002;
+    let mut consec = 0usize;
+    for (i, win) in samples.chunks(WIN).enumerate() {
+        let msq = win.iter().map(|s| s * s).sum::<f32>() / win.len() as f32;
+        if msq >= MIN_MSQ {
+            consec += 1;
+            if consec >= 2 {
+                return Some((i - 1) * WIN);
+            }
+        } else {
+            consec = 0;
+        }
+    }
+    None
+}
+
 impl<'a> Session<'a> {
     /// Start dictating into `editor` (the sink's focused editor, or 0).
     pub fn new(models: &'a Models, editor: u64, sink: &impl Sink) -> Self {
@@ -637,6 +740,10 @@ impl<'a> Session<'a> {
         #[allow(clippy::needless_update)]
         let config = Config {
             type_at_pause_only: models.type_at_pause_only,
+            // Android composes tentative words inline, so batching mid-utterance
+            // commits avoids running punct47 and main-thread Binder IPC on every word.
+            #[cfg(target_os = "android")]
+            commit_batch: 5,
             language: models.lang.core(),
             wake: models.wake.as_ref().map(|net| WakeClearance {
                 max_phrase_duration: net.params.phrase_ms,
@@ -667,6 +774,7 @@ impl<'a> Session<'a> {
             utterance: models.recognizer.start(),
             generation,
             origin: None,
+            onset_peek: OnsetPeek::default(),
             policy,
             editor,
             audio: Vec::new(),
@@ -812,8 +920,10 @@ impl<'a> Session<'a> {
     }
 
     fn feed(&mut self, sink: &mut impl Sink, mut chunk: Vec<f32>) {
-        self.samples_fed += chunk.len() as u64;
+        let chunk_len = chunk.len();
+        self.samples_fed += chunk_len as u64;
         self.agc.apply(&mut chunk);
+        let was_open = self.gate.as_ref().is_some_and(Gate::is_open);
         let (speech, ended) = match &mut self.gate {
             Some(gate) => match gate.push(chunk) {
                 Some(gated) => gated,
@@ -821,6 +931,7 @@ impl<'a> Session<'a> {
             },
             None => (chunk, false),
         };
+        let opened = !was_open && self.gate.as_ref().is_some_and(Gate::is_open);
         // Core drops a generation on focus change: its audio must go too.
         if self.policy.capture().generation != self.generation {
             self.new_utterance();
@@ -829,21 +940,64 @@ impl<'a> Session<'a> {
         if self.origin.is_none() {
             self.origin = Some(ms_of(self.samples_fed.saturating_sub(speech.len() as u64)));
         }
+        self.onset_peek.observe(&speech, chunk_len, opened);
+        // On VAD open, peek before the main stream decodes its silent pre-roll
+        // chunks so the first tentative word appears without waiting on them.
+        if opened && !ended {
+            self.try_peek(sink);
+        }
         self.utterance.accept(&speech);
         self.decode(sink, false);
+        if !opened && !ended {
+            self.try_peek(sink);
+        }
         if ended || self.utterance.too_long() {
-            self.end_utterance(sink);
+            self.end_utterance(sink, ended);
         } else if let (Recognizer::Streaming(recognizer), Utterance::Streaming(stream)) =
             (&self.models.recognizer, &self.utterance)
             && recognizer.is_endpoint(stream)
             && self.policy.capture().generation == self.generation
         {
             recognizer.reset(stream);
+            if self.onset_peek.showing {
+                let capture = self.policy.capture();
+                let op = self.policy.handle(Event::Hypothesis(capture, Vec::new()));
+                self.deliver(sink, op);
+            }
             let op = self.policy.handle(Event::Endpoint(self.generation));
             self.generation = self.policy.capture().generation;
+            self.onset_peek.reset();
             self.reset_level();
             self.deliver(sink, op);
             sink.utterance_ended();
+        }
+    }
+
+    fn try_peek(&mut self, sink: &mut impl Sink) {
+        #[cfg(feature = "native")]
+        if self.models.translation.is_some() {
+            return;
+        }
+        let capture = self.policy.capture();
+        if capture.generation != self.generation || capture.committed_words > 0 {
+            return;
+        }
+        let Some(slice) = self.onset_peek.due() else {
+            return;
+        };
+        let now = ms_of(self.samples_fed);
+        let origin = ms_of(self.samples_fed.saturating_sub(slice.len() as u64));
+        let words = self.models.recognizer.peek(
+            slice,
+            #[cfg(feature = "native")]
+            self.models.opencc.as_ref(),
+            now,
+            origin,
+        );
+        self.onset_peek.record(words.is_some());
+        if let Some(words) = words {
+            let op = self.policy.handle(Event::Hypothesis(capture, words));
+            self.deliver(sink, op);
         }
     }
 
@@ -858,13 +1012,19 @@ impl<'a> Session<'a> {
         self.utterance = self.models.recognizer.start();
         self.generation = self.policy.capture().generation;
         self.origin = None;
+        self.onset_peek.reset();
     }
 
     /// No more audio for this utterance: decode what is left and commit it.
-    fn end_utterance(&mut self, sink: &mut impl Sink) {
+    fn end_utterance(&mut self, sink: &mut impl Sink, after_silence: bool) {
         if self.policy.capture().generation == self.generation {
-            self.utterance.finish();
+            self.utterance.finish(after_silence);
             self.decode(sink, true);
+            if self.onset_peek.showing {
+                let capture = self.policy.capture();
+                let op = self.policy.handle(Event::Hypothesis(capture, Vec::new()));
+                self.deliver(sink, op);
+            }
             let op = self.policy.handle(Event::Endpoint(self.generation));
             self.deliver(sink, op);
             sink.utterance_ended();
@@ -894,6 +1054,17 @@ impl<'a> Session<'a> {
             ) else {
                 break;
             };
+            // Don't let an empty pre-roll decode wipe a speculative first word
+            // before the main stream catches up (the final flush always applies).
+            if !last && words.is_empty() && self.onset_peek.showing {
+                if matches!(self.utterance, Utterance::Canary { .. }) {
+                    break;
+                }
+                continue;
+            }
+            if last || !words.is_empty() {
+                self.onset_peek.mark_main();
+            }
             // Core types nothing until a segment ends when translating, so
             // the words heard so far are shown from here.
             #[cfg(feature = "native")]
@@ -936,7 +1107,7 @@ impl<'a> Session<'a> {
             self.feed(sink, rest);
         }
         if self.gate.as_ref().is_none_or(Gate::is_open) {
-            self.end_utterance(sink);
+            self.end_utterance(sink, false);
         }
         let op = self.policy.handle(action);
         self.deliver(sink, op);
@@ -1084,7 +1255,7 @@ impl<'a> Session<'a> {
         // The audio before the key, decoded to the end.
         let mut words = Vec::new();
         if capture.generation == self.generation && self.gate.as_ref().is_none_or(Gate::is_open) {
-            self.utterance.finish();
+            self.utterance.finish(false);
             while let Some(heard) = self.utterance.decode(
                 &self.models.recognizer,
                 #[cfg(feature = "native")]
@@ -1304,7 +1475,7 @@ impl<'a> Session<'a> {
             agc.apply(&mut chunk);
             utterance.accept(&chunk);
         }
-        utterance.finish();
+        utterance.finish(false);
         let mut words = Vec::new();
         while let Some(heard) = utterance.decode(
             recognizer,
@@ -1774,5 +1945,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn onset_peek_ignores_single_frame_clicks_and_schedules_two_peeks() {
+        let mut audio = vec![0.0_f32; SAMPLE_RATE as usize / 2];
+        // One 10 ms click at 100 ms must not trigger onset.
+        let click = SAMPLE_RATE as usize / 10;
+        audio[click..click + SAMPLE_RATE as usize / 100].fill(0.1);
+        assert_eq!(find_onset(&audio), None);
+        // Sustained speech starting at 250 ms triggers at 250 ms.
+        let speech = SAMPLE_RATE as usize / 4;
+        audio[speech..speech + SAMPLE_RATE as usize / 20].fill(0.05);
+        assert_eq!(find_onset(&audio), Some(speech));
+
+        let mut peek = OnsetPeek::default();
+        // VAD opens with 400 ms pre-roll; speech begins 180 ms before open (< 240 ms).
+        let mut open_audio = vec![0.0_f32; SAMPLE_RATE as usize];
+        let start = open_audio.len() - SAMPLE_RATE as usize * 9 / 50;
+        open_audio[start..].fill(0.05);
+        peek.observe(&open_audio, 320, true);
+        assert!(peek.due().is_none());
+        // 60 ms more speech reaches 240 ms -> first peek is due.
+        peek.observe(&vec![0.05; SAMPLE_RATE as usize * 3 / 50], 960, false);
+        assert!(peek.due().is_some());
+        // Empty first peek enforces RETRY_GAP before second peek.
+        peek.record(false);
+        peek.observe(&vec![0.05; SAMPLE_RATE as usize * 2 / 50], 640, false);
+        assert!(peek.due().is_none());
+        peek.observe(&vec![0.05; SAMPLE_RATE as usize * 2 / 50], 640, false);
+        assert!(peek.due().is_some());
+        // Finding words shows speculative text and stops further peeks.
+        peek.record(true);
+        assert!(peek.showing);
+        assert!(peek.due().is_none());
+        // Main stream taking over clears speculative state.
+        peek.mark_main();
+        assert!(!peek.showing);
     }
 }
