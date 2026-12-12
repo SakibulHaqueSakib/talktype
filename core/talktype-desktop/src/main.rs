@@ -21,7 +21,8 @@ use talktype_desktop::{Feed, MODELS, Result, SAMPLE_RATE, Setup, serve, type_onc
 const CHUNK: usize = SAMPLE_RATE as usize / 10;
 
 const USAGE: &str = "Usage: talktype-dictate [options] [--model <dir>]
-       talktype-dictate --type <text>   type text into the focused window and exit
+       talktype-dictate [options] --ibus-engine   start the TalkType IBus component
+       talktype-dictate --type <text>   type text into the focused X11 window and exit
        talktype-dictate [options] --transcribe [--no-vad] [--realtime] <wav>...
                                         print what dictating each file would type
        talktype-dictate [--punct 47|en] --punctuate [--whole]
@@ -44,10 +45,11 @@ Options:
 Ctrl+Shift+Space starts and stops dictation, Ctrl+Shift+L switches to the next
 language, Ctrl+C quits. While dictating, hold Right Ctrl and say a command:
 delete word, delete N words, delete that, undo, new line, new paragraph, stop
-listening (commands/*.toml). Nothing is erased that was not typed here and read
-back through AT-SPI; otherwise it says why not.
+listening (commands/*.toml). Erase and undo require the active text route to read
+back the text TalkType typed at its original location.
   --test-feed <file>      testing: lines \"say <words>\" are dictated as if
-                          recognized, a line \"cmd <words>\" is what the next
+                          recognized, \"draft <words>\" sets preedit without committing,
+                          a line \"cmd <words>\" is what the next
                           command key press hears, and \"delay <ms>\" how long
                           that takes (the file is read as it grows)";
 
@@ -91,18 +93,28 @@ fn listener() -> Listener {
     Arc::new(print)
 }
 
-fn dictate(options: Options, model: Option<PathBuf>, feed: Option<PathBuf>) -> Result<()> {
+fn dictate(
+    options: Options,
+    model: Option<PathBuf>,
+    feed: Option<PathBuf>,
+    ibus: bool,
+) -> Result<()> {
     let quit = Arc::new(AtomicBool::new(false));
     let flag = quit.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
+    let models = std::env::var_os("TALKTYPE_MODELS_DIR").map(PathBuf::from);
     let setup = Setup {
         options,
-        models: Path::new(MODELS),
+        models: models.as_deref().unwrap_or_else(|| Path::new(MODELS)),
         asr_dir: model.as_deref(),
         feed: feed.map(Feed::open).transpose()?,
         language_hotkey: true,
     };
-    serve(setup, None, &quit, &listener())
+    if ibus {
+        talktype_desktop::serve_ibus(setup, None, &quit, &listener())
+    } else {
+        serve(setup, None, &quit, &listener())
+    }
 }
 
 /// A sink that collects the text, for `--transcribe`.
@@ -299,8 +311,9 @@ fn main() -> ExitCode {
     options.plain = feed.is_some();
     let punct = options.punct;
     let result = match args.as_slice() {
-        [] => dictate(options, None, feed),
-        [flag, dir] if flag == "--model" => dictate(options, Some(dir.into()), feed),
+        [] => dictate(options, None, feed, false),
+        [flag] if flag == "--ibus-engine" => dictate(options, None, feed, true),
+        [flag, dir] if flag == "--model" => dictate(options, Some(dir.into()), feed, false),
         [flag] if flag == "--punctuate" => punctuate(punct, false),
         [flag] if flag == "--translate" && options.translate_to.is_some() => {
             translate_lines(options, options.translate_to.unwrap())

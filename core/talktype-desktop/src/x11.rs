@@ -50,6 +50,8 @@ fn keysym(c: char) -> Option<u32> {
 pub enum Hotkey {
     /// Ctrl+Shift+Space: start or stop dictation.
     Toggle,
+    /// IBus toggle received in this focus generation.
+    ToggleIn(u64),
     /// Ctrl+Shift+L: switch to the next language.
     NextLanguage,
 }

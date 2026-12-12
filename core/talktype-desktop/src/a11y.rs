@@ -146,6 +146,13 @@ struct Owned {
     chars: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct IbusPosition {
+    pub token: u32,
+    pub caret: i32,
+    pub count: i32,
+}
+
 pub struct A11y {
     connection: AccessibilityConnection,
     shared: Arc<Mutex<Shared>>,
@@ -190,11 +197,21 @@ impl A11y {
     /// Connect to the accessibility bus and start following the focus and the
     /// text of the focused object.
     pub fn connect() -> Result<Self, String> {
+        Self::connect_with_text_events(true)
+    }
+
+    pub fn connect_for_ibus() -> Result<Self, String> {
+        Self::connect_with_text_events(false)
+    }
+
+    fn connect_with_text_events(watch_text: bool) -> Result<Self, String> {
         let connection = block_on(AccessibilityConnection::new()).map_err(text_error)?;
         block_on(connection.register_event::<atspi::events::object::StateChangedEvent>())
             .map_err(text_error)?;
-        block_on(connection.register_event::<atspi::events::object::TextChangedEvent>())
-            .map_err(text_error)?;
+        if watch_text {
+            block_on(connection.register_event::<atspi::events::object::TextChangedEvent>())
+                .map_err(text_error)?;
+        }
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (listener, state) = (connection.clone(), shared.clone());
         std::thread::spawn(move || {
@@ -210,7 +227,7 @@ impl A11y {
                                 state.lock().unwrap().focus(object, change.enabled);
                             }
                         }
-                        ObjectEvents::TextChanged(change) => {
+                        ObjectEvents::TextChanged(change) if watch_text => {
                             let Some(object) = Obj::new(&change.item) else {
                                 continue;
                             };
@@ -236,6 +253,45 @@ impl A11y {
         };
         this.refresh();
         Ok(this)
+    }
+
+    /// Some IBus GTK clients always report the caret as the selection anchor
+    /// for widgets other than GtkTextView. Read the focused accessible's
+    /// actual selection and verify that its text agrees with IBus.
+    pub fn read_ibus_position(&self, before: &str, after: &str) -> Result<IbusPosition, String> {
+        let token = self.focus();
+        let object = self.object(token).ok_or(UNSUPPORTED)?;
+        timed(async {
+            self.check_field(&object, false).await?;
+            let text = self.text(&object).await?;
+            let left = i32::try_from(before.chars().count()).map_err(|_| UNSUPPORTED)?;
+            let right = i32::try_from(after.chars().count()).map_err(|_| UNSUPPORTED)?;
+            let snapshot = self.snapshot(&text, left).await?;
+            let end = snapshot.caret.checked_add(right).ok_or(UNSUPPORTED)?;
+            if snapshot.selections != 0 || snapshot.before != before || end > snapshot.count {
+                return Err(CHANGED.into());
+            }
+            if right > 0
+                && text
+                    .get_text(snapshot.caret, end)
+                    .await
+                    .map_err(text_error)?
+                    != after
+            {
+                return Err(CHANGED.into());
+            }
+            if text.caret_offset().await.map_err(text_error)? != snapshot.caret
+                || text.get_n_selections().await.map_err(text_error)? != 0
+                || self.object(token).is_none()
+            {
+                return Err(CHANGED.into());
+            }
+            Ok(IbusPosition {
+                token,
+                caret: snapshot.caret,
+                count: snapshot.count,
+            })
+        })
     }
 
     /// The focused object's number, or 0 when none is known.

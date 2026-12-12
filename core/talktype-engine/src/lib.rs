@@ -766,6 +766,16 @@ impl<'a> Session<'a> {
         self.emit(Status::State(State::Idle));
     }
 
+    /// End recording on a route tied to a focused input context. Focus
+    /// invalidation preserves undelivered text without flushing audio into
+    /// a different field.
+    pub fn editor_lost(mut self, sink: &mut impl Sink) {
+        self.command = None;
+        let moved = self.focus_change(sink);
+        self.deliver(sink, moved);
+        self.emit(Status::State(State::Idle));
+    }
+
     /// Tell core if another editor has focus now.
     fn focus_change(&mut self, sink: &impl Sink) -> Option<TextOp> {
         let focused = sink.focused();
@@ -1029,6 +1039,15 @@ impl<'a> Session<'a> {
 
     /// Testing: say `text` as if it had been recognized, and end the utterance.
     pub fn say(&mut self, sink: &mut impl Sink, text: &str) {
+        self.test_hypothesis(sink, text, true);
+    }
+
+    /// Testing: publish a hypothesis while keeping the utterance open.
+    pub fn draft(&mut self, sink: &mut impl Sink, text: &str) {
+        self.test_hypothesis(sink, text, false);
+    }
+
+    fn test_hypothesis(&mut self, sink: &mut impl Sink, text: &str, endpoint: bool) {
         let moved = self.focus_change(sink);
         self.deliver(sink, moved);
         let capture = self.policy.capture();
@@ -1043,9 +1062,11 @@ impl<'a> Session<'a> {
             .collect();
         let op = self.policy.handle(Event::Hypothesis(capture, words));
         self.deliver(sink, op);
-        let op = self.policy.handle(Event::Endpoint(capture.generation));
-        self.generation = self.policy.capture().generation;
-        self.deliver(sink, op);
+        if endpoint {
+            let op = self.policy.handle(Event::Endpoint(capture.generation));
+            self.generation = self.policy.capture().generation;
+            self.deliver(sink, op);
+        }
     }
 }
 

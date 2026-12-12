@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component>
+  <name>org.freedesktop.IBus.TalkType</name>
+  <description>TalkType offline dictation</description>
+  <version>0.1.0</version>
+  <license>MIT</license>
+  <exec>talktype-dictate --ibus-engine</exec>
+  <textdomain>talktype</textdomain>
+  <engines>
+    <engine>
+      <name>talktype</name>
+      <longname>TalkType</longname>
+      <description>Offline dictation in English, Spanish, Bengali, Mandarin and Cantonese</description>
+      <language>en</language>
+      <layout>default</layout>
+      <symbol>TT</symbol>
+    </engine>
+  </engines>
+</component>

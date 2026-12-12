@@ -1,9 +1,10 @@
-//! The X11 shell around the dictation engine: microphone (cpal), hotkeys and
-//! typing (X11, XTest), reading back and erasing (AT-SPI). `talktype-dictate`
-//! and the desktop app both run [`serve`].
+//! The Linux shell around the dictation engine. Uses IBus on GNOME Wayland
+//! and XTest with AT-SPI on X11. The CLI and desktop app both run [`serve`].
 
 mod a11y;
 mod audio;
+#[path = "../../../linux-im/ibus-engine/sink.rs"]
+mod ibus;
 mod x11;
 
 use std::io::BufRead as _;
@@ -20,6 +21,7 @@ pub use talktype_engine as engine;
 use talktype_engine::{Fault, Listener, Mark, Models, Options, Session, Sink, State, Status};
 
 use audio::Mic;
+use ibus::Ibus;
 use x11::{Hotkey, KeyEvent, X11};
 
 pub type Result<T> = talktype_engine::Result<T>;
@@ -57,6 +59,11 @@ pub struct Setup<'a> {
     pub language_hotkey: bool,
 }
 
+enum Fed {
+    Say(String),
+    Draft(String),
+}
+
 /// Testing: lines appended to a file, read as they come.
 pub struct Feed {
     reader: std::io::BufReader<std::fs::File>,
@@ -76,7 +83,7 @@ impl Feed {
     }
 
     /// The text to dictate, and sets what the command key will hear.
-    fn read(&mut self) -> Vec<String> {
+    fn read(&mut self) -> Vec<Fed> {
         let mut say = Vec::new();
         let mut line = String::new();
         while self.reader.read_line(&mut line).is_ok_and(|n| n > 0) {
@@ -85,7 +92,8 @@ impl Feed {
                 break;
             }
             match line.trim_end().split_once(' ') {
-                Some(("say", text)) => say.push(text.to_owned()),
+                Some(("say", text)) => say.push(Fed::Say(text.to_owned())),
+                Some(("draft", text)) => say.push(Fed::Draft(text.to_owned())),
                 Some(("cmd", text)) => self.said = Some(text.to_owned()),
                 Some(("delay", ms)) => {
                     self.slow = Duration::from_millis(ms.parse().unwrap_or_default());
@@ -109,15 +117,84 @@ fn error(listener: &Listener, fault: Fault, text: impl Into<String>) {
     });
 }
 
+trait Route: Sink {
+    fn keys(&mut self) -> Result<Vec<KeyEvent>>;
+    fn start_editor(&mut self, requested: Option<u64>) -> std::result::Result<u64, &'static str>;
+    fn begin(&mut self, editor: u64) -> u64;
+    fn finish(&mut self) -> Result<()>;
+    fn start_message(&self, editor: u64) -> String;
+
+    fn lost_editor(&self) -> bool {
+        false
+    }
+
+    fn test_feed_without_mic(&self) -> bool {
+        false
+    }
+}
+
+impl Route for X11 {
+    fn keys(&mut self) -> Result<Vec<KeyEvent>> {
+        X11::keys(self)
+    }
+
+    fn start_editor(&mut self, _requested: Option<u64>) -> std::result::Result<u64, &'static str> {
+        let window = X11::focused(self);
+        (window != 0)
+            .then_some(u64::from(window))
+            .ok_or("can't type here: no focused window")
+    }
+
+    fn begin(&mut self, _editor: u64) -> u64 {
+        self.refresh_focus();
+        Sink::focused(self)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.restore_keymap()
+    }
+
+    fn start_message(&self, window: u64) -> String {
+        format!("dictation on, typing into window {window:#x}")
+    }
+}
+
+fn wayland() -> bool {
+    match std::env::var("XDG_SESSION_TYPE").as_deref() {
+        Ok("wayland") => true,
+        Ok("x11") => false,
+        _ => std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty()),
+    }
+}
+
+fn gnome() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+        desktop
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("gnome"))
+    })
+}
+
 /// Load, then dictate with the hotkeys (and `control`) until `quit` is set.
 pub fn serve(
-    mut setup: Setup,
+    setup: Setup,
     control: Option<&Receiver<Control>>,
     quit: &AtomicBool,
     listener: &Listener,
 ) -> Result<()> {
-    let mut options = setup.options;
-    let mut models = Models::load(options, setup.models, setup.asr_dir, true, listener.clone())?;
+    if wayland() {
+        if !gnome() {
+            return Err("can't type here: this IBus route requires a GNOME Wayland session".into());
+        }
+        return serve_ibus(setup, control, quit, listener);
+    }
+    let models = Models::load(
+        setup.options,
+        setup.models,
+        setup.asr_dir,
+        true,
+        listener.clone(),
+    )?;
     let mut x = X11::connect()?;
     x.grab_hotkeys(setup.language_hotkey)?;
     if let Err(e) = x.watch_command_key() {
@@ -131,6 +208,44 @@ pub fn serve(
             ),
         );
     }
+    serve_on(setup, models, x, control, quit, listener)
+}
+
+/// Entry point for the IBus component's Exec command. --test-feed also
+/// exercises the same path under a private IBus daemon on Xvfb.
+pub fn serve_ibus(
+    setup: Setup,
+    control: Option<&Receiver<Control>>,
+    quit: &AtomicBool,
+    listener: &Listener,
+) -> Result<()> {
+    if setup.feed.is_none() && !(wayland() && gnome()) {
+        return Err("can't type here: this IBus route requires a GNOME Wayland session".into());
+    }
+    let route = Ibus::connect(setup.language_hotkey)?;
+    let models = Models::load(
+        setup.options,
+        setup.models,
+        setup.asr_dir,
+        true,
+        listener.clone(),
+    )?;
+    note(
+        listener,
+        "IBus route: select TalkType and focus a text field",
+    );
+    serve_on(setup, models, route, control, quit, listener)
+}
+
+fn serve_on(
+    mut setup: Setup,
+    mut models: Models,
+    mut route: impl Route,
+    control: Option<&Receiver<Control>>,
+    quit: &AtomicBool,
+    listener: &Listener,
+) -> Result<()> {
+    let mut options = setup.options;
     note(
         listener,
         format!(
@@ -152,7 +267,7 @@ pub fn serve(
     loop {
         let next = run(
             &models,
-            &mut x,
+            &mut route,
             quit,
             options,
             setup.feed.as_mut(),
@@ -209,7 +324,7 @@ pub fn serve(
             ),
         );
         // Presses made while loading are not further switches.
-        x.keys()?;
+        route.keys()?;
     }
 }
 
@@ -223,24 +338,35 @@ enum Next {
 /// language, or `control` asks for other options.
 fn run(
     models: &Models,
-    x: &mut X11,
+    route: &mut impl Route,
     quit: &AtomicBool,
     options: Options,
     mut feed: Option<&mut Feed>,
     control: Option<&Receiver<Control>>,
     listener: &Listener,
 ) -> Result<Next> {
-    let mut session: Option<(Session, Mic)> = None;
+    let mut session: Option<(Session, Option<Mic>)> = None;
     let mut next = None;
     while next.is_none() && !quit.load(Ordering::Relaxed) {
         // The audio first, then the keys: a key event can't belong to audio
         // that was read before it happened, so it never comes late.
-        let heard = session.as_mut().map(|(_, mic)| mic.read(false));
-        let mut keys = x.keys()?;
+        let heard = session.as_mut().map(|(_, mic)| {
+            mic.as_mut()
+                .map_or_else(Default::default, |mic| mic.read(false))
+        });
+        let mut keys = route.keys()?;
+        if route.lost_editor()
+            && let Some((active, mic)) = session.take()
+        {
+            drop(mic);
+            active.editor_lost(route);
+            route.finish()?;
+            note(listener, "dictation off: IBus input context changed");
+        }
         let mut undo = false;
         for asked in control.into_iter().flat_map(|c| c.try_iter()) {
             let at = Instant::now();
-            let editor = x.editor();
+            let editor = route.focused();
             match asked {
                 Control::Toggle => keys.push(KeyEvent::Hotkey(Hotkey::Toggle)),
                 Control::Start if session.is_none() => keys.push(KeyEvent::Hotkey(Hotkey::Toggle)),
@@ -261,14 +387,21 @@ fn run(
         let (mut stop_now, mut failed) = (false, false);
         if let (Some((active, mic)), Some((samples, lost))) = (&mut session, heard) {
             if let Some(feed) = feed.as_mut() {
-                for text in feed.read() {
-                    active.say(x, &text);
+                for fed in feed.read() {
+                    match fed {
+                        Fed::Say(text) => active.say(route, &text),
+                        Fed::Draft(text) => active.draft(route, &text),
+                    }
                 }
             }
             let marks = keys
                 .iter()
                 .filter_map(|key| {
-                    let at = |at| mic.index_at(at).unwrap_or(active.consumed() as i64);
+                    let at = |at| {
+                        mic.as_ref()
+                            .and_then(|mic| mic.index_at(at))
+                            .unwrap_or(active.consumed() as i64)
+                    };
                     Some(match *key {
                         KeyEvent::CmdDown(when, editor) => (
                             at(when),
@@ -301,48 +434,55 @@ fn run(
                     })
                 })
                 .collect();
-            active.push_marked(x, samples, lost, marks);
+            active.push_marked(route, samples, lost, marks);
             stop_now = active.stopping();
             failed = active.failed();
         }
         if let (true, Some((active, _))) = (undo, &mut session) {
-            active.undo(x);
+            active.undo(route);
         }
         if failed {
             session = None;
-            x.restore_keymap()?;
+            route.finish()?;
             note(listener, "dictation off after a typing failure");
             listener(Status::State(State::Idle));
         } else if stop_now {
-            stop(session.take().unwrap(), x, listener)?;
+            stop(session.take().unwrap(), route, listener)?;
         }
         for key in keys {
             match key {
-                KeyEvent::Hotkey(Hotkey::Toggle) => {
+                KeyEvent::Hotkey(hotkey @ (Hotkey::Toggle | Hotkey::ToggleIn(_))) => {
                     if let Some(active) = session.take() {
-                        stop(active, x, listener)?;
-                    } else {
-                        let window = x.focused();
-                        if window == 0 {
-                            error(listener, Fault::Other, "can't type here: no focused window");
-                        } else {
-                            match Mic::open() {
-                                Ok(mic) => {
-                                    x.refresh_focus();
-                                    session =
-                                        Some((Session::new(models, Sink::focused(x), x), mic));
-                                    note(
-                                        listener,
-                                        format!("dictation on, typing into window {window:#x}"),
-                                    );
-                                }
-                                Err(e) => error(
-                                    listener,
-                                    Fault::Mic,
-                                    format!("cannot open the microphone: {e}"),
-                                ),
-                            }
+                        stop(active, route, listener)?;
+                        continue;
+                    }
+                    let requested = match hotkey {
+                        Hotkey::ToggleIn(editor) => Some(editor),
+                        _ => None,
+                    };
+                    let editor = match route.start_editor(requested) {
+                        Ok(editor) => editor,
+                        Err(reason) => {
+                            error(listener, Fault::Other, reason);
+                            continue;
                         }
+                    };
+                    let mic = if feed.is_some() && route.test_feed_without_mic() {
+                        Ok(None)
+                    } else {
+                        Mic::open().map(Some)
+                    };
+                    match mic {
+                        Ok(mic) => {
+                            let focused = route.begin(editor);
+                            session = Some((Session::new(models, focused, route), mic));
+                            note(listener, route.start_message(editor));
+                        }
+                        Err(e) => error(
+                            listener,
+                            Fault::Mic,
+                            format!("cannot open the microphone: {e}"),
+                        ),
                     }
                 }
                 KeyEvent::Hotkey(Hotkey::NextLanguage) => {
@@ -363,22 +503,28 @@ fn run(
     }
     // Ctrl+C or a language switch mid-dictation: type what was said first.
     if let Some(active) = session {
-        stop(active, x, listener)?;
+        stop(active, route, listener)?;
     }
     Ok(next.unwrap_or(Next::Quit))
 }
 
-fn stop((session, mut mic): (Session, Mic), x: &mut X11, listener: &Listener) -> Result<()> {
-    let (last, lost) = mic.read(true);
-    drop(mic);
-    session.stop(x, last, lost);
-    x.restore_keymap()?;
+fn stop(
+    (session, mic): (Session, Option<Mic>),
+    route: &mut impl Route,
+    listener: &Listener,
+) -> Result<()> {
+    let (last, lost) = mic.map_or_else(Default::default, |mut mic| mic.read(true));
+    session.stop(route, last, lost);
+    route.finish()?;
     note(listener, "dictation off");
     Ok(())
 }
 
 /// Type `text` into the focused window and return.
 pub fn type_once(text: &str) -> Result<()> {
+    if wayland() {
+        return Err("use the active TalkType IBus engine to type on Wayland".into());
+    }
     let mut x = X11::connect()?;
     let window = x.focused();
     x.type_text(window, text)
