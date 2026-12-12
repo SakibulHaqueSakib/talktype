@@ -101,6 +101,12 @@ impl UiaShared {
 
     fn on_focus(&mut self, runtime_id: Vec<i32>) {
         let token = self.token_for(runtime_id);
+        if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
+            eprintln!(
+                "uia: focus event token={token} same={}",
+                self.focused == Some(token as usize - 1)
+            );
+        }
         self.focused = Some(token as usize - 1);
         self.focus_changed();
     }
@@ -128,6 +134,13 @@ impl UiaShared {
     }
 
     fn on_text_event(&mut self) {
+        if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
+            eprintln!(
+                "uia: text event in_op={} since_op_ms={:?}",
+                self.in_our_op,
+                self.last_op_done.map(|at| at.elapsed().as_millis())
+            );
+        }
         if self.in_our_op {
             return;
         }
