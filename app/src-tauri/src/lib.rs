@@ -361,7 +361,7 @@ fn dictation_command_key(app: AppHandle, ctx: State<Ctx>, down: bool) {
     if down {
         emit(&app, DictationEvent::State { state: SessionState::Command { text: String::new() } });
     } else {
-        emit(&app, DictationEvent::CommandResult { result: events::CommandOutcome::NotACommand });
+        emit(&app, DictationEvent::CommandResult { result: events::CommandOutcome::NotACommand { heard: String::new() } });
         let s = store::settings_get(&ctx.paths);
         let translating = s.mode == "translation";
         emit(

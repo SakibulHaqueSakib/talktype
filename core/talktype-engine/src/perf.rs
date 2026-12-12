@@ -1,4 +1,4 @@
-//! Timing for the Android speech worker. No audio or recognised text reaches logcat.
+//! Timing for the Android speech worker and diagnostics for held commands.
 
 #[cfg(target_os = "android")]
 use std::{cell::Cell, ffi::CString, time::Instant};

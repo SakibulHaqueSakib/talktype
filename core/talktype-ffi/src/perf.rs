@@ -187,7 +187,10 @@ pub fn command_outcome(status: &Status) {
         Status::PutBack(_) => "put_back",
         Status::LineBreak => "line_break",
         Status::Stopped => "stopped",
-        Status::NotACommand => "not_a_command",
+        Status::NotACommand(heard) => {
+            log(&format!("command outcome=not_a_command heard={heard:?}"));
+            return;
+        }
         Status::CommandCancelled(_) => "cancelled",
         Status::Refused(_) => "refused",
         _ => return,

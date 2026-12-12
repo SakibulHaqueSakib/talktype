@@ -242,8 +242,8 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         }
     }
 
-    private fun flash(text: String) {
-        kb.setPreview(committedPreview, text)
+    private fun flash(text: String, committed: String = committedPreview) {
+        kb.setPreview(committed, text)
         main.removeCallbacks(clearFlash)
         main.postDelayed(clearFlash, 2500)
     }
@@ -286,7 +286,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             is StatusEvent.LineBreak -> { committedPreview += "\n"; flash("Line break") }
             is StatusEvent.Refused -> flash(e.reason)
             is StatusEvent.CommandCancelled -> flash("Command cancelled: ${e.reason}")
-            is StatusEvent.NotACommand -> flash("Not a command")
+            is StatusEvent.NotACommand -> flash("Not a command (heard: \"${e.heard}\")", committed = "")
             is StatusEvent.NotTyped -> flash("Not typed: ${e.text}")
             is StatusEvent.Stopped -> { flash("Stopped"); stopDictation() }
             is StatusEvent.Error -> {
@@ -333,7 +333,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         return true
     }
 
-    private fun startMic(deferFrames: Boolean = false): Boolean {
+    private fun startMic(deferFrames: Boolean = false, commandDownNs: Long = 0): Boolean {
         lateinit var capture: MicCapture
         capture = MicCapture(deferFrames, ::pushAudio) {
             main.post {
@@ -343,7 +343,8 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                 }
             }
         }
-        if (runCatching { capture.start(this) }.getOrDefault(false)) {
+        if (commandDownNs > 0) capture.commandDown(commandDownNs)
+        if (capture.start(this)) {
             mic = capture
             return true
         }
@@ -414,6 +415,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                 } else {
                     engine.commandKey(CommandAction.UP, atNs.toULong(), said)
                 }
+                if (commandOnly) mic?.finishAt(atNs)
             }
             CommandEdge.CANCEL -> {
                 if (!holdDown) return
@@ -434,6 +436,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                 if (!startMic()) return
             }
             holdDown = true
+            mic?.commandDown(atNs)
             engine.commandKey(CommandAction.DOWN, atNs.toULong(), null)
             kb.setMicState(MicState.COMMAND)
             return
@@ -452,7 +455,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         }) return
 
         holdDown = true
-        if (startMic(deferFrames = true)) {
+        if (startMic(deferFrames = true, commandDownNs = atNs)) {
             kb.setMicState(MicState.COMMAND)
         }
     }

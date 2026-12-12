@@ -46,7 +46,12 @@ pub enum Utterance {
 }
 
 impl Recognizer {
-    pub fn load(lang: Lang, dir: &Path, pause_s: f32) -> Result<Self> {
+    pub fn load(
+        lang: Lang,
+        dir: &Path,
+        pause_s: f32,
+        command_hotwords: Option<Vec<u8>>,
+    ) -> Result<Self> {
         let file = |name: &str| -> Result<Option<String>> {
             let path = dir.join(name);
             if !path.is_file() {
@@ -98,6 +103,13 @@ impl Recognizer {
                 config.model_config.transducer.encoder = file(encoder)?;
                 config.model_config.transducer.decoder = file(decoder)?;
                 config.model_config.transducer.joiner = file(joiner)?;
+                if let Some(hotwords) = command_hotwords {
+                    config.decoding_method = Some("modified_beam_search".into());
+                    config.enable_endpoint = false;
+                    config.max_active_paths = 4;
+                    config.hotwords_buf = Some(hotwords);
+                    config.hotwords_score = 1.0;
+                }
             }
             None => {
                 config.model_config.paraformer.encoder = file("encoder.int8.onnx")?;

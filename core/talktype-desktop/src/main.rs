@@ -76,7 +76,7 @@ fn print(status: Status) {
             ));
         }
         Status::Heard(text) => line(format!("heard: {text:?}")),
-        Status::NotACommand => line("Not a command".into()),
+        Status::NotACommand(heard) => line(format!("Not a command (heard: {heard:?})")),
         Status::Erased(text) => line(format!("erased: {text:?}")),
         Status::PutBack(text) => line(format!("put back: {text:?}")),
         Status::LineBreak => line("line break".into()),
