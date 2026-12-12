@@ -35,6 +35,27 @@ check (the focused X window must not change when the overlay appears or its butt
 `tools/sheet.py <dir>` stacks the overlay shots into one picture per theme. `tools/xlib.py` is a ctypes Xlib helper
 (no xdotool or ImageMagick needed). `tools/gen-icons.py` draws the keycap mark and tray icons.
 
+## Offline test packages
+
+Run these from the repository root with the model cache populated and the project SDK configured.
+
+```sh
+. ~/.talktype-env/env.sh
+bash engines/bergamot/build.sh
+BUNDLES=deb bash app/tools/build-linux-packages.sh
+bash app/tools/build-phonetest-apk.sh arm64
+(cd app/src-tauri/gen/android && ./gradlew :ime:testDebugUnitTest)
+```
+
+Linux packages require the portable Bergamot build. Rebuild any older `-march=native` cache first.
+The Android phonetest build uses the local test key and bundles offline English recognition, voice activity detection and punctuation.
+Android WebView uses the phone's system fonts for Chinese. Desktop builds include the regional font families listed below.
+
+The keyboard starts recording on tap, queues up to 30 seconds of PCM during model startup and drains through the stop tap.
+Changing editors cancels pending audio. To check editor delivery on an emulator, see
+`tools/continuous_check.py` for the paused, hold, flap and long scenarios. The debug WAV feed uses the same PCM
+transport as the live mic. Check real microphone onset and final words separately on a phone.
+
 ## Layout
 
 ```

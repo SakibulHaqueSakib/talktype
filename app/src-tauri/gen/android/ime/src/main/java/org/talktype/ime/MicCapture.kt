@@ -9,22 +9,22 @@ import android.media.AudioTimestamp
 import android.media.MediaRecorder
 import android.os.Process
 import android.util.Log
-import java.util.concurrent.CountDownLatch
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicLong
 
 /** 16 kHz mono AudioRecord. Setup and blocking reads stay off the IME thread. */
 class MicCapture(
     deferFrames: Boolean = false,
-    private val onFrame: (FloatArray, Long) -> Unit,
+    onFrame: (ByteArray, Long) -> Unit,
+    private val onFinished: () -> Unit,
     private val onLost: () -> Unit,
 ) {
-    private data class Frame(val samples: FloatArray, val capturedNs: Long)
 
     @Volatile private var running = false
     @Volatile private var finishNs = Long.MAX_VALUE
-    private val ready = CountDownLatch(if (deferFrames) 1 else 0)
+    private val buffer = CaptureBuffer(deferFrames, onFrame)
     private val commandDownNs = AtomicLong()
-    private val deliveryLock = Any()
 
     fun start(context: Context): Boolean {
         if (running) return true
@@ -39,14 +39,14 @@ class MicCapture(
         val min = AudioRecord.getMinBufferSize(Wav.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         return AudioRecord(
             MediaRecorder.AudioSource.VOICE_RECOGNITION, Wav.RATE, AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT, maxOf(min, CHUNK_SAMPLES * 2 * 2),
+            // Allow scheduling stalls while still reading in 20 ms chunks.
+            AudioFormat.ENCODING_PCM_16BIT, maxOf(min, Wav.RATE * 2 / 3),
         )
     }
 
     private fun record() {
-        val pcm = ShortArray(CHUNK_SAMPLES)
+        val pcm = ByteBuffer.allocateDirect(CHUNK_SAMPLES * 2).order(ByteOrder.LITTLE_ENDIAN)
         val stamp = AudioTimestamp()
-        val buffered = ArrayDeque<Frame>()
         var read = 0L
         var finished = false
         var reopened = 0
@@ -64,25 +64,29 @@ class MicCapture(
                     Log.i("TTPerf", "mic buffer_frames=${rec.bufferSizeInFrames} capture_chunk_samples=$CHUNK_SAMPLES reopened=$reopened")
 
                     while (running) {
-                        val n = rec.read(pcm, 0, pcm.size)
+                        pcm.clear()
+                        val n = rec.read(pcm, pcm.capacity())
                         if (n < 0) {
                             dropped = true
                             break
                         }
-                        if (n == 0 || !running) continue
-                        read += n
+                        if (!running) break
+                        if (n == 0) {
+                            if (System.nanoTime() >= finishNs) return
+                            continue
+                        }
+                        read += n / 2
                         val now = System.nanoTime()
                         val captured = if (rec.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
-                            (stamp.nanoTime + (read - stamp.framePosition) * NS_PER_SAMPLE).coerceAtMost(now)
+                            // A stale device timestamp must not keep a stopped mic open.
+                            val end = stamp.nanoTime + (read - stamp.framePosition) * NS_PER_SAMPLE
+                            if (end in (now - 500_000_000L)..now) end else now
                         } else now
                         logFirstCommandAudio(captured, now)
-                        val frame = Frame(FloatArray(n) { pcm[it] / 32768f }, captured)
-                        if (ready.count == 0L) {
-                            while (running && buffered.isNotEmpty()) deliver(buffered.removeFirst())
-                            deliver(frame)
-                        } else if (read <= 15 * Wav.RATE) {
-                            buffered.addLast(frame)
-                        } else {
+                        val bytes = ByteArray(n)
+                        pcm.get(bytes)
+                        if (!buffer.offer(bytes, captured)) {
+                            if (running) Log.w(TalkTypeIme.TAG, "Model startup audio buffer full")
                             return
                         }
                         if (captured >= finishNs) {
@@ -102,15 +106,14 @@ class MicCapture(
                 }
             }
             if (finished) {
-                // Cold model load can outlast the hold. Release the recorder
-                // first, then deliver just the saved frames once the engine is ready.
-                ready.await()
-                while (running && buffered.isNotEmpty()) deliver(buffered.removeFirst())
+                buffer.finish()
+                if (running) onFinished()
+                running = false
             }
         } catch (e: RuntimeException) {
             Log.w(TalkTypeIme.TAG, "AudioRecord capture failed", e)
         } finally {
-            if (running && !finished) onLost()
+            if (running) onLost()
             running = false
         }
     }
@@ -124,18 +127,14 @@ class MicCapture(
         }
     }
 
-    /** The command-only recorder can close after supplying the release edge. */
+    /** Supply the last frame through the tap or command release before closing. */
     fun finishAt(atNs: Long) { finishNs = atNs }
 
-    fun activate() { ready.countDown() }
+    fun activate() = buffer.activate()
 
-    private fun deliver(frame: Frame) = synchronized(deliveryLock) {
-        if (running) onFrame(frame.samples, frame.capturedNs)
-    }
-
-    fun stop() = synchronized(deliveryLock) {
+    fun stop() {
         running = false
-        ready.countDown()
+        buffer.cancel()
     }
 
     companion object {

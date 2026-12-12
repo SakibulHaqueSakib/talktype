@@ -206,6 +206,7 @@ fun formatPreviewText(
                 MicState.LISTENING -> "Listening…"
                 MicState.COMMAND -> "Command…"
                 MicState.LOADING -> "Loading…"
+                MicState.FINISHING -> "Finishing…"
                 else -> "Tap to Speak · $langChip → ${translation.target.chip}"
             }
             append(hint, p.textSecondary)
@@ -222,6 +223,7 @@ fun formatPreviewText(
             MicState.LISTENING -> "Listening…"
             MicState.COMMAND -> "Command…"
             MicState.LOADING -> "Loading…"
+            MicState.FINISHING -> "Finishing…"
             else -> "Tap to Speak · $langChip"
         }
         append(hint, p.textSecondary)

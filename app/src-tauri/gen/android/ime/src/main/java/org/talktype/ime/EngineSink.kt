@@ -60,7 +60,7 @@ class EngineSink(
     }
 
     /**
-     * An editor that is busy (re-binding, mid-restart) can refuse a commit or a composing update that it takes a
+     * An editor that is busy (re-binding, mid-restart) can refuse a commit that it takes a
      * moment later. A refusal means nothing was applied, so asking again is safe and ends nothing: only a refusal
      * that persists fails the op, and with it the session.
      */
@@ -143,7 +143,7 @@ class EngineSink(
         private const val GAVE_UP = 2
         /** How long the editor's connection may be gone before the session is over. */
         const val GRACE_MS = 2000L
-        private val RETRYABLE = setOf("commit-rejected", "composing-rejected", "no-connection")
+        private val RETRYABLE = setOf("commit-rejected", "no-connection")
         private const val RETRIES = 3
         private const val RETRY_MS = 80L
         const val MAIN_TIMEOUT_MS = 8000L

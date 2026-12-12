@@ -68,6 +68,7 @@ class TextOpsApplier {
         editor = newEditor
         owned = ""
         earlier.clear()
+        pendingRebind = false
         awaitingEcho = false
         lastSelStart = -1
         commitOnly = forceCommitOnly
@@ -99,39 +100,31 @@ class TextOpsApplier {
         try {
             // A restarting editor often reports the new connection before it can be read: nothing is decided on a
             // null read. The span is kept, and the next event of the restart ([onSelectionUpdate] too) asks again.
-            if (l.getTextBeforeCursor(1) == null) {
-                pendingRebind = true
-                return
-            }
-            pendingRebind = false
-            // The editor finished the composing text before our next update arrived: that update then went in after
-            // it. Plain text "earlier + owned" is what the editor shows; put the owned span alone back.
-            val twice = earlier.firstOrNull { it.isNotEmpty() && l.getTextBeforeCursor(it.length + owned.length)?.toString() == it + owned }
-            if (twice != null && l.getSelectedText().isNullOrEmpty()) {
-                l.beginBatchEdit()
-                try {
-                    l.deleteSurroundingText(twice.length + owned.length, 0)
-                    if (!l.setComposingText(owned, 1)) owned = ""
-                } finally {
-                    l.endBatchEdit()
-                }
-                awaitingEcho = owned.isNotEmpty()
-                earlier.clear()
-                return
-            }
-            val tail = l.getTextBeforeCursor(owned.length)?.toString()
-            if (tail == owned && l.getSelectedText().isNullOrEmpty()) {
-                l.beginBatchEdit()
-                try {
-                    l.deleteSurroundingText(owned.length, 0)
-                    if (!l.setComposingText(owned, 1)) owned = ""
-                } finally {
-                    l.endBatchEdit()
-                }
-                awaitingEcho = owned.isNotEmpty()
-            } else {
+            // One snapshot instead of one synchronous editor round trip per earlier hypothesis.
+            val before = l.getTextBeforeCursor(owned.length + (earlier.maxOfOrNull { it.length } ?: 0))?.toString()
+            pendingRebind = before == null
+            if (before == null) return
+            val duplicate = earlier.firstOrNull { before.endsWith(it + owned) }.orEmpty()
+            val expected = duplicate + owned
+            earlier.clear()
+            if (!before.endsWith(expected) || !l.getSelectedText().isNullOrEmpty()) {
                 owned = ""
+                return
             }
+            l.beginBatchEdit()
+            try {
+                // Android excludes a live composing region from deleteSurroundingText.
+                // Finish it first or a restart can erase the *preceding* words.
+                if (!l.finishComposingText() ||
+                    l.getTextBeforeCursor(expected.length)?.toString() != expected ||
+                    !l.getSelectedText().isNullOrEmpty() ||
+                    !l.deleteSurroundingText(expected.length, 0) ||
+                    !l.setComposingText(owned, 1)
+                ) owned = ""
+            } finally {
+                l.endBatchEdit()
+            }
+            awaitingEcho = owned.isNotEmpty()
         } catch (e: RuntimeException) {
             owned = ""
         }
@@ -194,7 +187,9 @@ class TextOpsApplier {
                 awaitingEcho = false
             }
             if (op.rest.isNotEmpty() && !commitOnly && !setOwned(l, op.rest)) {
-                return Ack.Fail(op.seq, op.stable, "composing-rejected")
+                // The stable words already landed. The rest is only a preview:
+                // the engine retains it and will commit it when stable.
+                commitOnly = true
             }
         } finally {
             l.endBatchEdit()
@@ -273,7 +268,10 @@ class TextOpsApplier {
      */
     fun onSelectionUpdate(newSelStart: Int, candidatesStart: Int, candidatesEnd: Int) {
         val l = link
-        if (pendingRebind) rebind(l)
+        if (pendingRebind) {
+            rebind(l)
+            return // this event predates the restored composing span
+        }
         val moved = newSelStart != lastSelStart
         lastSelStart = newSelStart
         if (!awaitingEcho || l == null) return

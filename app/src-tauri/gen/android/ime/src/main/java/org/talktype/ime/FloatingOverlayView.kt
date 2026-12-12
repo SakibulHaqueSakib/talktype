@@ -449,7 +449,7 @@ class FloatingOverlayView(
     }
 
     private fun shouldShowPill(): Boolean =
-        !expanded && (translation.missing || micState == MicState.LISTENING || micState == MicState.COMMAND || micState == MicState.LOADING || tentative.isNotEmpty())
+        !expanded && (translation.missing || micState == MicState.LISTENING || micState == MicState.COMMAND || micState == MicState.LOADING || micState == MicState.FINISHING || tentative.isNotEmpty())
 
     private fun updatePillVisibilityAndPosition() {
         if (!shouldShowPill()) {
@@ -838,7 +838,7 @@ class FloatingOverlayView(
         val strokeColor = when (micState) {
             MicState.LISTENING -> p.accentRecord
             MicState.COMMAND -> p.accentCommand
-            MicState.LOADING, MicState.NEEDS_PERMISSION -> p.statusWarning
+            MicState.LOADING, MicState.FINISHING, MicState.NEEDS_PERMISSION -> p.statusWarning
             MicState.ERROR -> p.statusError
             MicState.IDLE -> p.borderControl
         }
@@ -854,7 +854,7 @@ class FloatingOverlayView(
         }
         when (micState) {
             MicState.COMMAND -> { pillDot.text = "⚡︎"; pillDot.setTextColor(p.accentCommand); pillDot.visibility = VISIBLE }
-            MicState.LOADING -> { pillDot.text = "◐"; pillDot.setTextColor(p.statusWarning); pillDot.visibility = VISIBLE }
+            MicState.LOADING, MicState.FINISHING -> { pillDot.text = "◐"; pillDot.setTextColor(p.statusWarning); pillDot.visibility = VISIBLE }
             MicState.LISTENING -> { pillDot.text = "●"; pillDot.setTextColor(p.accentRecord); pillDot.visibility = VISIBLE }
             else -> { pillDot.visibility = GONE }
         }
@@ -907,12 +907,17 @@ class FloatingOverlayView(
             micOutline,
             if (listening || warn || err || micState == MicState.COMMAND) look.borderState else look.border,
         )
-        cardMicPad?.contentDescription = if (listening) "Stop dictation" else "Start dictation"
+        cardMicPad?.contentDescription = when (micState) {
+            MicState.FINISHING -> "Finishing dictation"
+            MicState.LISTENING -> "Stop dictation"
+            else -> "Start dictation"
+        }
 
         val title: String
         val sub: String
         when (micState) {
             MicState.LISTENING -> { title = "Stop"; sub = "Listening" }
+            MicState.FINISHING -> { title = "Finishing…"; sub = "Updating text" }
             MicState.LOADING -> { title = "Loading…"; sub = micLabel.ifEmpty { "Warming up" } }
             MicState.COMMAND -> { title = "Command"; sub = "Release to run" }
             MicState.NEEDS_PERMISSION -> { title = "Allow mic"; sub = "Permission needed" }
@@ -977,6 +982,7 @@ class FloatingOverlayView(
             MicState.LISTENING -> "listening"
             MicState.COMMAND -> "command active"
             MicState.LOADING -> "loading model"
+            MicState.FINISHING -> "finishing dictation"
             MicState.NEEDS_PERMISSION -> "microphone permission needed"
             MicState.ERROR -> "error"
         }
@@ -1051,7 +1057,7 @@ class FloatingBubbleView(ctx: Context) : View(ctx) {
         val borderColor = when (micState) {
             MicState.LISTENING -> p.accentRecord
             MicState.COMMAND -> p.accentCommand
-            MicState.LOADING, MicState.NEEDS_PERMISSION -> p.statusWarning
+            MicState.LOADING, MicState.FINISHING, MicState.NEEDS_PERMISSION -> p.statusWarning
             MicState.ERROR -> p.statusError
             MicState.IDLE -> if (translating) p.accentTranslate else p.borderControl
         }
@@ -1098,7 +1104,7 @@ class FloatingBubbleView(ctx: Context) : View(ctx) {
                 fillPaint.color = p.accentRecord
                 c.drawCircle(cx + radius * 0.34f, cy - radius * 0.34f, context.dpf(3.2f), fillPaint)
             }
-            MicState.LOADING -> {
+            MicState.LOADING, MicState.FINISHING -> {
                 drawMic(c, cx, cy, radius * 0.42f, p.statusWarning, filled = false)
                 // Amber loading indicator arc
                 val inset = borderPx + context.dpf(3.2f)

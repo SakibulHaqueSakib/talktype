@@ -46,7 +46,15 @@ class FakeEditor(
     override fun finishComposingText(): Boolean { composing = null; return true }
     override fun deleteSurroundingText(before: Int, after: Int): Boolean {
         calls += "delete:$before"
-        if (deleteWorks) { replace(cursor - before, cursor + after, ""); composing = null } // deleting composing text ends the region
+        if (deleteWorks) {
+            // As in BaseInputConnection, surrounding text excludes the composing region.
+            val end = composing?.first ?: cursor
+            val start = maxOf(0, end - before)
+            text = text.removeRange(cursor, cursor + after).removeRange(start, end)
+            cursor -= end - start
+            selEnd = cursor
+            composing = composing?.let { start until cursor }
+        }
         return true
     }
     override fun getTextBeforeCursor(n: Int): CharSequence? = text.substring(maxOf(0, cursor - n), cursor)
@@ -253,6 +261,24 @@ class TextOpsApplierTest {
         assertEquals("hello wor", field.text)
         applier.apply(TextOp.Commit(++seq, ed, "hello world", ""))
         assertEquals("hello world", field.text)
+    }
+
+    @Test fun restartWithLivePreviewDoesNotEatPrecedingWords() {
+        commit("Keep these words ", "hello")
+        applier.rebind(field)
+        commit("hello world")
+        assertEquals("Keep these words hello world", field.text)
+    }
+
+    @Test fun refusingPreviewAfterStableCommitDoesNotStopOrRepeatIt() {
+        val busy = object : EditorLink by field {
+            override fun setComposingText(text: CharSequence, newCursorPosition: Int) = false
+        }
+        applier.attach(busy, ed)
+        assertEquals(Ack.Ok(1, "one "), commit("one ", "tw"))
+        assertTrue(applier.commitOnly)
+        assertEquals(Ack.Ok(2, "two"), commit("two"))
+        assertEquals("one two", field.text)
     }
 
     @Test fun a_restart_that_kept_the_composing_text_leaves_one_copy() {

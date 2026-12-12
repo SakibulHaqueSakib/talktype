@@ -35,6 +35,23 @@ use talktype_engine::{
 
 uniffi::setup_scaffolding!();
 
+fn pcm16_samples(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+        .collect()
+}
+
+#[test]
+fn pcm16_preserves_sign_scale_and_order() {
+    assert_eq!(
+        pcm16_samples(&[0, 128, 0xff, 0xff, 0, 0, 0, 64, 0xff, 127]),
+        [-1.0, -1.0 / 32768.0, 0.0, 0.5, 32767.0 / 32768.0]
+    );
+}
+
 #[derive(Debug, uniffi::Error)]
 pub enum EngineError {
     Failed { detail: String },
@@ -501,6 +518,12 @@ impl Engine {
     /// Wait for queued frames to be processed. Used by the debug clip feeder.
     pub fn await_audio(&self) -> Result<(), EngineError> {
         self.ask(Cmd::AwaitAudio)
+    }
+
+    /// Live mic input. UniFFI transfers a ByteArray in bulk, avoiding a boxed
+    /// list of 16,000 floats per second on the keyboard's recording path.
+    pub fn push_pcm16(&self, pcm: Vec<u8>, captured_ns: u64, capture_age_ns: u64) {
+        self.push(pcm16_samples(&pcm), captured_ns, capture_age_ns);
     }
 
     /// 16 kHz mono samples, in order, as captured. Never blocks.

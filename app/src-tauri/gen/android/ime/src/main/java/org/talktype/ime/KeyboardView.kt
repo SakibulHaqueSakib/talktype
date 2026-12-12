@@ -21,7 +21,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 enum class Layer { VOICE, QWERTY, SYMBOLS, PHONE }
-enum class MicState { IDLE, LOADING, LISTENING, COMMAND, NEEDS_PERMISSION, ERROR }
+enum class MicState { IDLE, LOADING, FINISHING, LISTENING, COMMAND, NEEDS_PERMISSION, ERROR }
 
 /**
  * The keyboard, drawn with plain Views (it must render instantly every time it appears).
@@ -455,7 +455,11 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             background = keycap(context, look, fill, outline, if (listening || warn || err) look.borderState else look.border)
-            contentDescription = if (listening) "Stop dictation" else "Start dictation"
+            contentDescription = when (micState) {
+                MicState.FINISHING -> "Finishing dictation"
+                MicState.LISTENING -> "Stop dictation"
+                else -> "Start dictation"
+            }
             isClickable = true
             setOnClickListener { listener.onMicTap() }
         }
@@ -464,6 +468,7 @@ class KeyboardView(ctx: Context, private val listener: Listener) : FrameLayout(c
         val sub: String
         when (micState) {
             MicState.LISTENING -> { title = "LISTENING"; sub = "Tap to Stop" }
+            MicState.FINISHING -> { title = "FINISHING…"; sub = "Updating text" }
             MicState.LOADING -> { title = "LOADING…"; sub = micLabel.ifEmpty { "Warming up the model" } }
             MicState.COMMAND -> { title = "COMMAND"; sub = "Release to run" }
             MicState.NEEDS_PERMISSION -> { title = "⚠ MIC OFF"; sub = "Tap to allow microphone" }

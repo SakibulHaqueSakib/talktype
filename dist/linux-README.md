@@ -1,18 +1,28 @@
-# TalkType 0.1.2 for Linux x86_64
+# TalkType for Linux x86_64
 
-Built and tested on Ubuntu 24.04 x86_64. Both files need glibc 2.39 or newer.
+Built on Ubuntu 24.04 x86_64. Use the 0.1.4 Debian package for CPUs with SSE4.1 or newer. It requires glibc 2.39 or newer.
 
 ## Install and launch
 
 **Debian package**
 
 ```sh
-sudo apt install ./talktype-0.1.2-x86_64.deb
+sudo apt install ./talktype-0.1.4-x86_64.deb
 ```
 
-Open **TalkType** from the app menu.
+Open **TalkType** from the app menu. If no window appears, run `talktype-app` in a terminal to see the startup error.
+The 0.1.2 package used AVX-512 instructions during startup and could exit with `Illegal instruction` on other CPUs.
+Version 0.1.4 removes that requirement. To check the installed version and runtime, run
 
-**AppImage**
+```sh
+dpkg-query -W talk-type
+getconf GNU_LIBC_VERSION
+ldd /usr/bin/talktype-app | grep 'not found'
+```
+
+**Older AppImage (0.1.2)**
+
+This build predates the CPU compatibility fix and also requires glibc 2.39 or newer.
 
 ```sh
 chmod +x talktype-0.1.2-x86_64.AppImage

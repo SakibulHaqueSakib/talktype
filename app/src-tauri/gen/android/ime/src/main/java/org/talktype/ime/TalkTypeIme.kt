@@ -34,7 +34,7 @@ import android.widget.PopupMenu
 /**
  * The TalkType keyboard service. Owns the keyboard view, the [TextOpsApplier] for the focused editor and the
  * mic/dictation session. Dictation is the Rust engine (core/talktype-ffi, through UniFFI): audio goes in with
- * [Engine.push], text comes back as ops through [EngineSink] into the [TextOpsApplier], everything else
+ * [Engine.pushPcm16], text comes back as ops through [EngineSink] into the [TextOpsApplier], everything else
  * (level, tentative text, command results) as [StatusEvent]s.
  */
 class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
@@ -51,6 +51,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     private lateinit var engine: Engine
     private lateinit var sink: EngineSink
     private var mic: MicCapture? = null
+    private var finishingMic = false
     private var dictating = false
     private var sessionPending = false
     private var sessionListening = false
@@ -173,8 +174,9 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         }
         // The keyboard view is rebuilt on a restart: it must show what the mic is doing, not "idle".
         kb.setMicState(when {
+            finishingMic || (sessionPending && !dictating) -> MicState.FINISHING
             dictating && holdDown -> MicState.COMMAND
-            dictating && !commandOnly && sessionListening -> MicState.LISTENING
+            dictating && !commandOnly && (sessionListening || mic != null) -> MicState.LISTENING
             hasMic() -> MicState.IDLE
             else -> MicState.NEEDS_PERMISSION
         })
@@ -288,10 +290,13 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
 
     private fun ensureBundledModels() {
         if (!BundledModels.needsInstall(this)) return
+        var previous = -1
         BundledModels.ensureInstalled(this) { done, total ->
             val pct = if (total > 0) (done * 100 / total).toInt() else 0
+            if (pct == previous) return@ensureInstalled
+            previous = pct
             main.post {
-                if (!destroyed && ::kb.isInitialized && !commandOnly) {
+                if (!destroyed && ::kb.isInitialized && !sessionPending) {
                     kb.setMicState(MicState.LOADING, "Installing English models… $pct%")
                 }
             }
@@ -362,7 +367,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         when (e) {
             is StatusEvent.Level -> kb.setLevel(e.level)
             is StatusEvent.State -> when (val st = e.state) {
-                is EngineState.Loading -> if (!commandOnly) kb.setMicState(MicState.LOADING, "Loading ${st.language} model")
+                is EngineState.Loading -> if (!sessionPending) kb.setMicState(MicState.LOADING, "Loading ${st.language} model")
                 is EngineState.Idle -> {
                     if (sessionListening) {
                         // Idle while still dictating means the engine ended the session itself (typing failed).
@@ -379,7 +384,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                 }
                 is EngineState.Listening -> {
                     sessionListening = true
-                    if (dictating && !commandOnly) kb.setMicState(MicState.LISTENING)
+                    if (dictating && !commandOnly && !finishingMic) kb.setMicState(MicState.LISTENING)
                 }
                 is EngineState.Command -> {
                     sessionListening = true
@@ -459,7 +464,12 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
 
     private fun startMic(deferFrames: Boolean = false, commandDownNs: Long = 0): Boolean {
         lateinit var capture: MicCapture
-        capture = MicCapture(deferFrames, ::pushAudio) {
+        capture = MicCapture(deferFrames, onFrame = ::pushAudio, onFinished = {
+            main.post {
+                // HOLD CMD finishes via its release mark in the engine.
+                if (mic === capture && finishingMic) stopDictation("mic button")
+            }
+        }) {
             main.post {
                 if (mic === capture) {
                     stopDictation("microphone lost", note = "microphone unavailable")
@@ -477,9 +487,9 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
         return false
     }
 
-    private fun pushAudio(samples: FloatArray, capturedNs: Long) {
+    private fun pushAudio(pcm: ByteArray, capturedNs: Long) {
         val age = (System.nanoTime() - capturedNs).coerceAtLeast(0L)
-        engine.push(samples.asList(), capturedNs.toULong(), age.toULong())
+        engine.pushPcm16(pcm, capturedNs.toULong(), age.toULong())
     }
 
     /**
@@ -500,6 +510,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             feedThread?.interrupt()
             feedThread = null
         }
+        finishingMic = false
         mic?.stop()
         mic = null
         if (dictating) {
@@ -508,8 +519,12 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             bg.execute { engine.stop() }
         }
         if (::kb.isInitialized) {
-            // The button follows the mic: it is not left on "listening" while the stop waits behind a model load.
-            kb.setMicState(if (hasMic()) MicState.IDLE else MicState.NEEDS_PERMISSION)
+            // Until Idle, a new session cannot start. Keep the pad in sync with that.
+            kb.setMicState(when {
+                !hasMic() -> MicState.NEEDS_PERMISSION
+                sessionPending && sessionEditor == sink.editor -> MicState.FINISHING
+                else -> MicState.IDLE
+            })
             if (note != null) flash("Stopped: $note", holdMs = STOP_NOTE_MS)
             scheduleUnload()
         }
@@ -522,16 +537,25 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
             if (debuggable()) Log.i(TAG, "mic refused in password field")
             return
         }
-        if (holdDown) return
-        if (dictating) { stopDictation("mic button"); return }
+        if (holdDown || commandOnly || finishingMic) return
+        if (dictating) {
+            val capture = mic ?: return stopDictation("mic button")
+            // Wait for the recorder to reach this tap on its own audio clock.
+            // Focus changes and cancellations still stop immediately.
+            finishingMic = true
+            capture.finishAt(System.nanoTime())
+            kb.setMicState(MicState.FINISHING)
+            return
+        }
         if (!hasMic()) {
             requestMicPermission()
             return
         }
         if (tr.missing) { announceMissingPack(); return }
-        if (startDictation { startMic() } && !engine.isLoaded()) {
-            kb.setMicState(MicState.LOADING, "Loading English model")
-        }
+        // Open on the tap. Model installation, translation and warm-up can
+        // take longer than the entire utterance on a cold start.
+        if (!startDictation { mic?.activate() }) return
+        if (startMic(deferFrames = true)) kb.setMicState(MicState.LISTENING)
     }
 
     private fun requestMicPermission() {
@@ -566,7 +590,7 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
     }
 
     private fun beginHold(atNs: Long) {
-        if (holdDown || commandOnly || (sessionPending && !dictating)) return
+        if (holdDown || commandOnly || finishingMic || (sessionPending && !dictating)) return
         if (dictating) {
             if (!sessionListening) return
             if (mic == null && feedThread == null) {
@@ -782,7 +806,10 @@ class TalkTypeIme : InputMethodService(), KeyboardView.Listener {
                         if (feedThread !== current) {
                             false
                         } else {
-                            pushAudio(samples.copyOfRange(i, end), captured)
+                            // Exercise the same PCM transport as AudioRecord.
+                            val pcm = java.nio.ByteBuffer.allocate((end - i) * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                            for (j in i until end) pcm.putShort((samples[j] * 32768f).toInt().coerceIn(-32768, 32767).toShort())
+                            pushAudio(pcm.array(), captured)
                             true
                         }
                     }
