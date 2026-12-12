@@ -141,12 +141,14 @@ impl Sink for Transcript {
 /// then the CPU time used, not counting model loading.
 fn transcribe(options: Options, files: &[PathBuf], gated: bool, realtime: bool) -> Result<()> {
     #[cfg(windows)]
-    let models_dir = std::env::var_os("TALKTYPE_MODELS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(MODELS));
+    let models_override = std::env::var_os("TALKTYPE_MODELS_DIR").map(PathBuf::from);
+    #[cfg(windows)]
+    let models_dir = models_override
+        .as_deref()
+        .unwrap_or_else(|| Path::new(MODELS));
     #[cfg(not(windows))]
     let models_dir = Path::new(MODELS);
-    let models = Models::load(options, models_dir.as_ref(), None, gated, listener())?;
+    let models = Models::load(options, models_dir, None, gated, listener())?;
     let cpu_before = cpu_seconds()?;
     let mut audio_seconds = 0.0;
     for path in files {

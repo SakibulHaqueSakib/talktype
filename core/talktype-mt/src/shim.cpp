@@ -17,7 +17,10 @@
 #include "translator/parser.h"
 #include "translator/service.h"
 
-using namespace marian::bergamot;
+using marian::bergamot::BlockingService;
+using marian::bergamot::parseOptionsFromString;
+using marian::bergamot::ResponseOptions;
+using marian::bergamot::TranslationModel;
 
 struct tt_model {
   std::shared_ptr<TranslationModel> model;
