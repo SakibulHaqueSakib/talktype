@@ -39,8 +39,10 @@ pub enum CommandOutcome {
     /// Shown only after the target editor confirmed the deletion.
     Erased { text: String },
     Undone { text: String },
-    /// Erase refused without sending backspaces: cursor, window or text changed.
-    Refused,
+    /// Command refused or cancelled with a plain-language reason.
+    Refused { reason: String },
+    /// Waiting for a second matching hold within 5 s to confirm an edit.
+    Confirm { text: String },
     /// CMD held, nothing matched: nothing typed.
     NotACommand { heard: String },
     /// "Hey TalkType" heard, nothing matched: the buffered speech was typed as text.

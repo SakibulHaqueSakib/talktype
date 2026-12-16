@@ -15,6 +15,8 @@ fn t2s(text: &str) -> String {
             '詞' => '词',
             '換' => '换',
             '兩' => '两',
+            '請' => '请',
+            '該' => '该',
             '停' => '停',
             '聽' => '听',
             '寫' => '写',
@@ -46,7 +48,31 @@ fn english() {
     all(
         Language::English,
         &[
+            ("delete", edit(DeleteWords(1))),
+            ("please delete that", edit(DeleteSegment)),
+            ("delete 1 words", edit(DeleteWords(1))),
+            ("delete two", edit(DeleteWords(2))),
+            ("new line please", edit(NewLine)),
             ("delete word", edit(DeleteWords(1))),
+            ("Uh, DELETE three words, please!", edit(DeleteWords(3))),
+            ("erase", edit(DeleteWords(1))),
+            ("delete last 3 words", edit(DeleteWords(3))),
+            ("erase three", edit(DeleteWords(3))),
+            ("back space", Some(Command::Backspace)),
+            ("erase sentence", Some(Command::DeleteSentence)),
+            ("delete last sentence", Some(Command::DeleteSentence)),
+            ("erase last phrase", edit(DeleteSegment)),
+            ("delete all", Some(Command::DeleteAll)),
+            ("redo", Some(Command::Redo)),
+            ("select last word", Some(Command::SelectWord)),
+            ("select last sentence", Some(Command::SelectSentence)),
+            ("select all", Some(Command::SelectAll)),
+            ("copy", Some(Command::Copy)),
+            ("cut", Some(Command::Cut)),
+            ("paste", Some(Command::Paste)),
+            ("send", Some(Command::Send)),
+            ("enter", Some(Command::Send)),
+            ("newline", edit(NewLine)),
             ("Delete last word.", edit(DeleteWords(1))),
             ("delete the last word", edit(DeleteWords(1))),
             ("Delete one word", edit(DeleteWords(1))),
@@ -63,6 +89,7 @@ fn english() {
             ("Undo that.", edit(Undo)),
             ("new line", edit(NewLine)),
             ("New paragraph.", edit(NewParagraph)),
+            ("stop", Some(Command::Stop)),
             ("stop listening", Some(Command::Stop)),
             ("Stop dictation.", Some(Command::Stop)),
         ],
@@ -76,24 +103,32 @@ fn english_near_misses_are_not_commands() {
         &[
             ("", None),
             ("hello world", None),
-            ("delete", None),
             ("delete the word", None),
             ("delete that word", None),
-            ("please delete that", None),
             ("delete that now", None),
             ("i said delete that", None),
-            ("delete 1 words", None),
             ("delete 21 words", None),
             ("delete 0 words", None),
             ("delete 02 words", None),
             ("delete 2.5 words", None),
-            ("delete two", None),
             ("delete to words", None),
+            ("delete for words", None),
+            ("delete 2.5", None),
+            ("delete -two words", None),
+            ("delete -\"two\" words", None),
+            ("delete 2 0 words", None),
+            ("delete 1২ words", None),
+            ("delete all please", None),
+            ("please send", None),
+            ("uh enter", None),
+            ("copy and paste", None),
+            ("don't enter", None),
+            ("uh um delete", None),
+            ("please delete please", None),
+            ("delete please three words", None),
             ("delete twenty one words", None),
             ("undo it", None),
             ("new lines", None),
-            ("new line please", None),
-            ("stop", None),
             ("stop listening to me", None),
         ],
     );
@@ -104,6 +139,8 @@ fn spanish_with_accents_and_number_words() {
     all(
         Language::Spanish,
         &[
+            ("borrar 1 palabras", edit(DeleteWords(1))),
+            ("por favor borra eso", edit(DeleteSegment)),
             ("borrar palabra", edit(DeleteWords(1))),
             ("Borra la última palabra.", edit(DeleteWords(1))),
             ("borra la ultima palabra", edit(DeleteWords(1))),
@@ -130,8 +167,6 @@ fn spanish_with_accents_and_number_words() {
             // Near-misses.
             ("borra esa", None),
             ("borrar veintiuna palabras", None),
-            ("borrar 1 palabras", None),
-            ("por favor borra eso", None),
             ("nueva", None),
         ],
     );
@@ -146,8 +181,8 @@ fn bengali_with_digits_number_words_and_suffixes() {
             ("শব্দ মুছুন।", edit(DeleteWords(1))),
             ("একটি শব্দ মুছুন", edit(DeleteWords(1))),
             ("তিনটি শব্দ মুছুন", edit(DeleteWords(3))),
+            ("৩ টি শব্দ মুছুন", edit(DeleteWords(3))),
             ("৩টি শব্দ মুছুন", edit(DeleteWords(3))),
-            ("৩ টি শব্দ মুছুন", None),
             ("দুটি শব্দ মুছুন", edit(DeleteWords(2))),
             ("দুটো শব্দ মুছো", edit(DeleteWords(2))),
             ("শেষ পাঁচটি শব্দ মুছুন", edit(DeleteWords(5))),
@@ -174,6 +209,8 @@ fn mandarin_in_either_script_with_chinese_numerals() {
     all(
         Language::Mandarin,
         &[
+            ("请删除那个", edit(DeleteSegment)),
+            ("删除", edit(DeleteWords(1))),
             ("删除一个词", edit(DeleteWords(1))),
             ("刪除一個詞", edit(DeleteWords(1))),
             ("删除两个词。", edit(DeleteWords(2))),
@@ -184,6 +221,11 @@ fn mandarin_in_either_script_with_chinese_numerals() {
             ("删除二十个词", edit(DeleteWords(20))),
             ("删除最后5个词", edit(DeleteWords(5))),
             ("删除那个", edit(DeleteSegment)),
+            ("删掉那个", edit(DeleteSegment)),
+            ("删除这句", Some(Command::DeleteSentence)),
+            ("删除这句话", Some(Command::DeleteSentence)),
+            ("删掉这句", Some(Command::DeleteSentence)),
+            ("請刪除兩個詞", edit(DeleteWords(2))),
             ("撤销", edit(Undo)),
             ("换行", edit(NewLine)),
             ("換行", edit(NewLine)),
@@ -195,8 +237,6 @@ fn mandarin_in_either_script_with_chinese_numerals() {
             // Near-misses.
             ("删除二十一个词", None),
             ("删除个词", None),
-            ("请删除那个", None),
-            ("删除", None),
             ("换行吧", None),
         ],
     );
@@ -207,17 +247,22 @@ fn cantonese_phrases_and_english() {
     all(
         Language::Cantonese,
         &[
+            ("删走", edit(DeleteWords(1))),
+            ("唔该删除嗰个", edit(DeleteSegment)),
             ("删走两个词", edit(DeleteWords(2))),
             ("刪除三個詞", edit(DeleteWords(3))),
             ("删除嗰个", edit(DeleteSegment)),
+            ("删走嗰个", edit(DeleteSegment)),
+            ("删除那个", edit(DeleteSegment)),
+            ("删除嗰句", Some(Command::DeleteSentence)),
+            ("删除呢句", Some(Command::DeleteSentence)),
+            ("唔該刪走兩個詞", edit(DeleteWords(2))),
             ("还原", edit(Undo)),
             ("還原", edit(Undo)),
             ("换行", edit(NewLine)),
             ("新段落", edit(NewParagraph)),
             ("停止收音", Some(Command::Stop)),
             ("scratch that", edit(DeleteSegment)),
-            ("删走", None),
-            ("唔该删除嗰个", None),
         ],
     );
 }
@@ -258,7 +303,8 @@ fn a_count_is_a_whole_unsigned_integer_or_a_number_word() {
         };
         for count in [
             "-2", "+2", "2.0", "2.5", "2,0", "1,5", ".2", "−2", "–2", "2.00", "02", "0", "21",
-            "２.０", "- 2", "+ 2", "− 2", "2 . 0", "2 , 5", "2 .0", "2. 0", ". 2", "2 - 3",
+            "1²", "⑩", "-!2", "２.０", "- 2", "+ 2", "− 2", "2 . 0", "2 , 5", "2 .0", "2. 0",
+            ". 2", "2 - 3",
         ] {
             assert_eq!(parse(language, &say(count)), None, "{language:?} {count:?}");
         }
@@ -280,6 +326,9 @@ fn a_count_is_a_whole_unsigned_integer_or_a_number_word() {
             ("删除20个词", edit(DeleteWords(20))),
             ("删除2.0个词", None),
             ("删除-2个词", None),
+            ("删除-！2个词", None),
+            ("删除1²个词", None),
+            ("删除⑩个词", None),
             ("删除+2个词", None),
             ("删除2,0个词", None),
             ("删除2。0个词", None),
@@ -290,6 +339,14 @@ fn a_count_is_a_whole_unsigned_integer_or_a_number_word() {
             ("删除2，0个词", None),
             ("删除二点五个词", None),
             ("删除2 0个词", None),
+            ("删除二，十个词", None),
+            ("删除二，，十个词", None),
+            ("删除 二 十 个 词", edit(DeleteWords(20))),
+            ("删除2十个词", None),
+            ("删除二 1个词", None),
+            ("删除-二个词", None),
+            ("删除零十个词", None),
+            ("删除两十个词", None),
             ("删除2 0 个词", None),
             ("删除2　0个词", None),
         ] {
@@ -307,8 +364,37 @@ fn a_command_that_ends_in_a_digit_run_does_not_panic() {
         Language::Mandarin,
         Language::Cantonese,
     ] {
-        for heard in ["delete 2", "删除2", "2", "", " ", "-", "2 ", "2 .", "02"] {
+        assert_eq!(parse(language, "delete 2"), edit(DeleteWords(2)));
+        let local_count = if matches!(language, Language::Mandarin | Language::Cantonese) {
+            edit(DeleteWords(2))
+        } else {
+            None
+        };
+        assert_eq!(parse(language, "删除2"), local_count);
+        for heard in ["2", "", " ", "-", "2 ", "2 .", "02"] {
             assert_eq!(parse(language, heard), None, "{language:?} {heard:?}");
         }
     }
+}
+
+#[test]
+fn conflicting_matches_across_languages_are_refused() {
+    // Simulate a script conversion introducing a collision with an English alias.
+    let commands = Commands::new(
+        Language::Mandarin,
+        Box::new(|text| {
+            if text == "undo" {
+                "换行".into()
+            } else {
+                text.into()
+            }
+        }),
+    );
+    assert!(commands.parse_unambiguous("undo").is_err());
+    assert_eq!(commands.parse("undo"), None);
+    // Multiple matching entries are fine when they agree on the action and count.
+    assert_eq!(
+        parse(Language::English, "delete one word"),
+        edit(DeleteWords(1))
+    );
 }

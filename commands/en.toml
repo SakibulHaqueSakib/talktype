@@ -4,8 +4,8 @@
 # Format: a small subset of TOML (the parser is in talktype-core/src/commands.rs):
 # `key = ["phrase", ...]` lists and `reviewed = true|false`, nothing else.
 # A phrase is matched after normalisation (case, punctuation and spacing are
-# ignored, number words become digits), and must then equal the whole utterance.
-# `{n}` stands for a number from 2 to 20 (digits or number words).
+# ignored, number words become digits), and matched against the whole utterance after optional edge fillers.
+# `{n}` stands for a number from 1 to 20 (digits or number words).
 reviewed = true
 
 delete_word = [
@@ -13,14 +13,60 @@ delete_word = [
   "delete last word",
   "delete the last word",
   "delete one word",
+  "delete",
+  "erase",
+  "erase word",
+  "erase last word",
+  "erase the last word",
 ]
 delete_words = [
   "delete {n} words",
   "delete last {n} words",
   "delete the last {n} words",
+  "delete {n}",
+  "delete {n} word",
+  "delete last {n}",
+  "delete last {n} word",
+  "delete the last {n}",
+  "delete the last {n} word",
+  "erase {n}",
+  "erase {n} word",
+  "erase {n} words",
+  "erase last {n}",
+  "erase last {n} word",
+  "erase last {n} words",
+  "erase the last {n}",
+  "erase the last {n} word",
+  "erase the last {n} words",
 ]
-delete_segment = ["delete that", "scratch that"]
+delete_segment = [
+  "delete that",
+  "scratch that",
+  "erase that",
+  "delete last phrase",
+  "erase last phrase",
+  "delete the last phrase",
+  "erase the last phrase",
+]
 undo = ["undo", "undo that"]
-new_line = ["new line"]
+new_line = ["new line", "newline"]
 new_paragraph = ["new paragraph"]
-stop = ["stop listening", "stop dictation"]
+stop = ["stop listening", "stop dictation", "stop"]
+delete_sentence = [
+  "delete sentence",
+  "erase sentence",
+  "delete last sentence",
+  "erase last sentence",
+  "delete the last sentence",
+  "erase the last sentence",
+]
+backspace = ["backspace", "back space"]
+delete_all = ["delete all"]
+redo = ["redo"]
+select_word = ["select word", "select last word"]
+select_sentence = ["select sentence", "select last sentence"]
+select_all = ["select all"]
+copy = ["copy"]
+cut = ["cut"]
+paste = ["paste"]
+send = ["send", "enter"]

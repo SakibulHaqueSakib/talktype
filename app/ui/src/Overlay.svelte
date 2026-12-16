@@ -48,7 +48,9 @@
         : "error"
       : toast?.kind === "outcome" && toast.result.kind === "refused"
         ? "warning"
-        : session.kind === "command"
+        : toast?.kind === "outcome" && toast.result.kind === "confirm"
+          ? "command"
+          : session.kind === "command"
           ? "command"
           : session.kind === "loading" || session.kind === "finishing"
             ? "warning"
@@ -69,12 +71,65 @@
     announce = t.kind === "error" ? t.message : outcomeText(t.result, true);
   }
 
+  function refusalText(reason: string): string {
+    const text = reason.trim();
+    switch (text) {
+      case "": return "Command refused";
+      case "Command decoders disagreed":
+      case "One command decoder did not recognize a command":
+        return "Unclear command — try again";
+      case "Could not run the biased command decoder":
+      case "biased decoder unavailable":
+        return "Command recognition unavailable";
+      case "Command has more than one meaning":
+        return "Ambiguous command — try again";
+      case "Hold needs speech with quiet audio at both edges":
+        return "Pause briefly at start and end of hold";
+      case "the focus moved while the key was held":
+        return "Focus changed while holding command key";
+      case "the focus moved":
+      case "focus changed":
+        return "Focus changed — command cancelled";
+      case "the state of the key was lost":
+        return "Command key lost — try again";
+      case "audio was lost":
+        return "Audio interrupted — try again";
+      case "the key came after its audio was typed":
+        return "Command key pressed too late";
+      case "the application did not answer":
+        return "App didn't respond — nothing changed";
+      case "a modifier key or Space is still held down":
+        return "Release modifier keys and try again";
+      default:
+        return text[0].toUpperCase() + text.slice(1);
+    }
+  }
+
+  function confirmText(text: string): string {
+    const trimmed = text.trim();
+    if (!trimmed || trimmed === "Hold and say the same command again to confirm") {
+      return "Hold and say it again to confirm";
+    }
+    return trimmed;
+  }
+
+  function clearConfirm() {
+    if (toast?.kind === "outcome" && toast.result.kind === "confirm") {
+      toast = null;
+      clearTimeout(toastTimer);
+    }
+  }
+
   function outcomeText(r: CommandOutcome, plain = false): string {
     switch (r.kind) {
       case "erased": return plain ? `Erased: ${r.text}` : r.text;
       case "undone": return plain ? `Restored: ${r.text}` : r.text;
-      case "refused": return "Can't delete — cursor or text changed";
-      case "notACommand": return `Not a command (heard: "${r.heard}")`;
+      case "refused": return refusalText(r.reason);
+      case "confirm": return confirmText(r.text);
+      case "notACommand": {
+        const heard = r.heard.trim();
+        return heard ? `Not a command: "${heard}"` : "Not a command";
+      }
       case "noCommandRecognized": return "No command recognized. Typed as text.";
       case "executed": return r.name;
     }
@@ -102,18 +157,21 @@
         }
         // A command's result (toast) arrives before the state goes back to listening: keep it up.
         if (e.state.kind !== "idle" && was !== "command") toast = null;
+        if (e.state.kind === "idle") clearConfirm();
         break;
       }
       case "level": level = e.level; break;
       case "tentative": tentative = { text: e.text, lang: e.lang }; break;
       case "commit":
+        clearConfirm();
         committed = (committed + e.text).slice(-240);
         break;
       case "translationPreview":
+        clearConfirm();
         dual = true;
         tr = { source: e.source, sourceLang: e.sourceLang, draft: e.draft, targetLang: e.targetLang, isFinal: e.isFinal };
         break;
-      case "commandResult": showToast({ kind: "outcome", result: e.result }, 2500); break;
+      case "commandResult": showToast({ kind: "outcome", result: e.result }, e.result.kind === "confirm" ? 5000 : 2500); break;
       case "error": showToast({ kind: "error", error: e.kind, message: e.message, saved: e.savedText }, 8000); break;
     }
   }
@@ -213,13 +271,18 @@
                 <span class="cap wide">Undo</span>
               </button>
             </div>
+          {:else if toast.kind === "outcome" && toast.result.kind === "confirm"}
+            <div class="prow notice">
+              <span class="badge fill-command"><Icon name="lightningFill" size={12} />CONFIRM</span>
+              <span class="pgrow text">{confirmText(toast.result.text)}</span>
+            </div>
           {:else if toast.kind === "outcome"}
             <div class="prow notice">
               <span class="glyph {toast.result.kind === 'refused' ? 'warn' : 'cmd'}">
                 <Icon name={toast.result.kind === "refused" ? "warningFill" : toast.result.kind === "undone" ? "undo" : "lightningFill"} size={16} />
               </span>
               <span class="pgrow text">
-                {#if toast.result.kind === "undone"}Restored: <q>{toast.result.text}</q>{:else}{outcomeText(toast.result)}{/if}
+                {#if toast.result.kind === "undone"}Restored: <q>{toast.result.text}</q>{:else if toast.result.kind === "notACommand" && toast.result.heard.trim()}Not a command: <q>{toast.result.heard.trim()}</q>{:else}{outcomeText(toast.result)}{/if}
               </span>
             </div>
           {:else}
