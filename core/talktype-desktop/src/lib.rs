@@ -226,6 +226,12 @@ pub(crate) struct KeyBatch {
     through: Instant,
     uncertainty: Duration,
     keys_up: Option<bool>,
+    /// Right Ctrl was seen going down and not up. Separate from `keys_up`,
+    /// which is also false while the key's state is only doubtful.
+    down: bool,
+    /// Right Ctrl input was late or lost in a way that may reach audio the
+    /// source's earlier batches already let go.
+    fault: bool,
 }
 
 trait Route: Sink {
@@ -254,6 +260,8 @@ trait Route: Sink {
             through,
             uncertainty: Duration::from_millis(1),
             keys_up: Some(!self.commands_held()),
+            down: self.commands_held(),
+            fault: false,
         })
     }
     fn start_editor(&mut self, requested: Option<u64>) -> std::result::Result<u64, &'static str>;
@@ -792,15 +800,25 @@ impl InputBatch {
         Option<bool>,
         bool,
     ) {
+        // An edge is placed within its uncertainty. A press that may have come
+        // before the cut is kept, so audio around it is not dictated; one that
+        // certainly came after is not obeyed. A release counts only once its
+        // whole interval is before the cut, otherwise the hold is open at the
+        // cut and cancelled.
+        let error = self.keyboard.uncertainty;
+        let press_before = |at: Instant| {
+            cut.is_none_or(|cut| at.checked_sub(error).is_none_or(|first| first <= cut))
+        };
+        let release_before = |at: Instant| cut.is_none_or(|cut| at + error <= cut);
         let before_cut = |at: Instant| cut.is_none_or(|cut| at <= cut);
         let (mut times, mut held, mut cancelled) = (Vec::new(), None, false);
         for key in &self.keyboard.events {
             match *key {
-                KeyEvent::CmdDown(at, editor) if before_cut(at) => {
+                KeyEvent::CmdDown(at, editor) if press_before(at) => {
                     held = Some(true);
                     times.push((at, self.keyboard.uncertainty, true, false, editor));
                 }
-                KeyEvent::CmdUp { at, used, editor } if before_cut(at) => {
+                KeyEvent::CmdUp { at, used, editor } if release_before(at) => {
                     held = Some(false);
                     times.push((at, self.keyboard.uncertainty, false, used, editor));
                 }
@@ -830,7 +848,7 @@ impl InputBatch {
                 recovering: !clean,
                 ..CaptureBuffer::default()
             },
-            self.keyboard.keys_up == Some(false),
+            self.keyboard.down,
             clean.then_some(0),
         )
     }
@@ -857,6 +875,19 @@ impl Active<'_> {
         finish: bool,
         cut: Option<Instant>,
     ) -> bool {
+        if batch.keyboard.fault {
+            // Late or lost input that may reach audio already released.
+            let mut sink = SessionInput {
+                session: &mut self.session,
+                route,
+            };
+            self.buffer.discard(
+                &mut sink,
+                "command input arrived after its audio was released",
+            );
+            self.resync = None;
+            return false;
+        }
         let mic = self.mic.is_some();
         let clock = self.mic.as_ref().and_then(Mic::sample_clock);
         let index = |time| {
@@ -953,9 +984,9 @@ impl Active<'_> {
         listener: &Listener,
         cut: Option<Instant>,
     ) -> Result<()> {
-        let cut = route.settle(cut);
         let mut safe_to_type = true;
         if !self.session.stopping() && !self.session.failed() {
+            let cut = route.settle(cut);
             match self
                 .read(true)
                 .and_then(|chunks| InputBatch::read(route, button).map(|batch| (chunks, batch)))
@@ -1572,12 +1603,23 @@ mod boundary_tests {
     }
 
     fn input(events: Vec<KeyEvent>, keys_up: bool) -> InputBatch {
+        input_with(events, keys_up, !keys_up, Duration::ZERO)
+    }
+
+    fn input_with(
+        events: Vec<KeyEvent>,
+        keys_up: bool,
+        down: bool,
+        uncertainty: Duration,
+    ) -> InputBatch {
         InputBatch {
             keyboard: KeyBatch {
                 events,
                 through: Instant::now(),
-                uncertainty: Duration::ZERO,
+                uncertainty,
                 keys_up: Some(keys_up),
+                down,
+                fault: false,
             },
             button: None,
         }
@@ -1746,5 +1788,81 @@ mod boundary_tests {
         assert!(fifo.recovering && !keyboard_down && resync.is_none());
         let (fifo, _, resync) = input(Vec::new(), true).start_state();
         assert!(!fifo.recovering && resync == Some(0));
+    }
+
+    /// A press stamped just after the stop's cut may have happened before it,
+    /// within the keyboard's uncertainty. The audio around it is neither
+    /// dictated nor obeyed.
+    #[test]
+    fn a_press_whose_interval_straddles_the_stop_is_not_dictated_or_obeyed() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let error = ms(20);
+        let batch = input_with(
+            vec![
+                KeyEvent::CmdDown(t + ms(5), 0),  // 15 ms..25 ms: straddles
+                KeyEvent::CmdDown(t + ms(30), 0), // 10 ms..: certainly after
+            ],
+            false,
+            true,
+            error,
+        );
+        let (times, held, _) = batch.edges_until(Some(t), 0);
+        assert_eq!(times.len(), 1);
+        assert_eq!(times[0].0, t + ms(5));
+        assert_eq!(held, Some(true));
+
+        // A release only counts if its whole interval is before the cut.
+        let batch = input_with(
+            vec![KeyEvent::CmdDown(t - ms(200), 0), up_at(t - ms(5))],
+            true,
+            false,
+            error,
+        );
+        let (times, held, _) = batch.edges_until(Some(t), 0);
+        assert_eq!(times.len(), 1);
+        assert_eq!(held, Some(true));
+        let (times, held, _) = batch.edges_until(None, 0);
+        assert_eq!((times.len(), held), (2, Some(false)));
+
+        // Placed in samples: the cut is 650 and the press is 600..700.
+        let mut fifo = CaptureBuffer::new(100, 250);
+        let mut routed = Routed::default();
+        let mut down = edge(600, true);
+        down.last = 700;
+        let progress = |cut| InputProgress {
+            through: 650,
+            keys_up: None,
+            cut,
+        };
+        assert!(fifo.update(
+            &mut routed,
+            vec![chunk(0, 650)],
+            vec![down],
+            progress(None),
+            false
+        ));
+        assert!(fifo.update(
+            &mut routed,
+            vec![chunk(650, 800)],
+            vec![],
+            progress(Some(650)),
+            true
+        ));
+        assert_eq!(routed.dictation, samples(0..600));
+        assert!(routed.commands.is_empty());
+        assert_eq!(routed.decisions, ["discard"]);
+    }
+
+    /// A hold the hook never reported is doubt, not an observed press: when it
+    /// is over, capture resumes without waiting for another recognized hold.
+    #[test]
+    fn starting_on_an_unknown_hold_resumes_after_its_release_alone() {
+        let (fifo, keyboard_down, resync) =
+            input_with(Vec::new(), false, false, Duration::ZERO).start_state();
+        assert!(fifo.recovering && !keyboard_down && resync.is_none());
+        // The next batch has no events; only keys-up changed.
+        let after = input_with(Vec::new(), true, false, Duration::ZERO);
+        assert!(after.keys_up() && !keyboard_down);
     }
 }

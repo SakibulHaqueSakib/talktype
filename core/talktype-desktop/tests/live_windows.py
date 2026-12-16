@@ -114,6 +114,11 @@ skipped = 0
 failures: list[str] = []
 
 
+# Shorter than the 5 s modifier wait in typing: a toggle that waited for
+# modifiers before delivery would miss this.
+MODIFIER_WAIT_BEFORE = 2.5
+
+
 def check(name: str, ok: bool, detail: str = "") -> None:
     global passed, failed
     if ok:
@@ -466,7 +471,11 @@ def run_editor_suite(
     time.sleep(0.3)
     off_before = read_log(log_path).count("dictation off")
     send_hotkey_toggle()
-    stopped_in_hold = wait_until(lambda: read_log(log_path).count("dictation off") > off_before, timeout=8.0)
+    # Right Ctrl is still down. The toggle must not wait for modifiers (the
+    # typing wait is 5 s), so the transition is seen well before that.
+    stopped_in_hold = wait_until(
+        lambda: read_log(log_path).count("dictation off") > off_before, timeout=MODIFIER_WAIT_BEFORE
+    )
     time.sleep(0.2)
     send_inputs([vk_input(VK_RCONTROL, False, extended=True)])
     time.sleep(0.5)
@@ -491,7 +500,10 @@ def run_editor_suite(
     send_inputs([vk_input(VK_RCONTROL, True, extended=True)])
     time.sleep(0.3)
     send_hotkey_toggle()
-    started_in_hold = wait_until(lambda: read_log(log_path).count("dictation on") > on_before, timeout=8.0)
+    # Right Ctrl is still down: see the start before the modifier wait could end.
+    started_in_hold = wait_until(
+        lambda: read_log(log_path).count("dictation on") > on_before, timeout=MODIFIER_WAIT_BEFORE
+    )
     time.sleep(0.2)
     send_inputs([vk_input(VK_RCONTROL, False, extended=True)])
     time.sleep(0.6)

@@ -8,14 +8,20 @@
 //! - Every edge is stamped and queued, and the queue is drained, under one lock
 //!   held by the caller, so a drain never misses an edge with an earlier stamp.
 //! - An edge's stamp is its delivery time minus its measured lag (the hook's own
-//!   tick count against ours). A lag over [`LAG_MAX`] is not trusted: the hold
-//!   is cancelled and Right Ctrl is treated as unknown until it is seen up.
-//! - A drain certifies only up to `now - LAG_MAX - TICK`. A valid edge delivered
-//!   later then always carries a later stamp, so nothing certified changes.
+//!   tick count against ours). A lag over [`LAG_MAX`], or one that cannot be
+//!   measured, is not trusted: a late press is an ordering fault (the buffer is
+//!   discarded; if audio already released could be affected, capture stops).
+//! - A drain certifies only up to `min(now, last heartbeat) - SETTLE`. The
+//!   heartbeat is a timer message the hook thread handles after every hook call
+//!   already sent to it, so a stalled hook thread holds the cut back. A valid
+//!   edge delivered later then always carries a later stamp.
 //! - Physical key state (`GetAsyncKeyState`) must match the queue's. Until it
 //!   does, nothing new is certified; if it still differs after
-//!   [`RECONCILE_GRACE`], the hook missed an edge (an elevated window) and the
-//!   hold is cancelled or Right Ctrl is marked unknown.
+//!   [`RECONCILE_GRACE`], the hook missed an edge: an ordering fault. That API
+//!   returns 0 when it fails, so "up" is believed only after it has said "down"
+//!   during the same hold; otherwise only the hook's release ends the doubt.
+//! - Nothing here allocates: the queue has a fixed capacity and a full queue is
+//!   an ordering fault, so the hook callbacks never wait on the allocator.
 //!
 //! The Win32 calls stay in `windows.rs`; this holds the logic only.
 
@@ -30,18 +36,43 @@ pub(crate) const TICK: Duration = Duration::from_millis(20);
 /// How far behind the present a drain certifies, so how long after a time its
 /// edges can be.
 pub(crate) const SETTLE: Duration = LAG_MAX.saturating_add(TICK);
+/// The longest the hook thread's heartbeat is expected to be stale.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const BEAT_MAX: Duration = Duration::from_millis(30);
 /// How long physical state may disagree with the queue before the hook is
 /// believed to have missed an edge.
 pub(crate) const RECONCILE_GRACE: Duration = Duration::from_millis(80);
+/// How far ahead of our tick count an edge's may be (clock read granularity).
+const FUTURE_SKEW: Duration = TICK;
+/// The longest the two clock reads may take for them to describe one moment.
+const PAIR_MAX: Duration = Duration::from_millis(5);
+/// Queue capacity. Edges stop at `CAP - CANCELS`; the rest is for cancels.
+pub(crate) const CAP: usize = 64;
+const CANCELS: usize = 4;
 
 /// How far the hook's tick count `event` is behind `now` (both `GetTickCount`
-/// style, wrapping milliseconds). An event slightly ahead of `now` counts as 0.
+/// style, wrapping milliseconds). `Duration::MAX` when that cannot be believed:
+/// an event more than [`FUTURE_SKEW`] ahead of `now`.
 pub(crate) fn tick_lag(now: u32, event: u32) -> Duration {
     let behind = now.wrapping_sub(event);
-    if behind > u32::MAX / 2 {
+    if behind <= u32::MAX / 2 {
+        return Duration::from_millis(u64::from(behind));
+    }
+    if Duration::from_millis(u64::from(event.wrapping_sub(now))) <= FUTURE_SKEW {
         Duration::ZERO
     } else {
-        Duration::from_millis(u64::from(behind))
+        Duration::MAX
+    }
+}
+
+/// [`tick_lag`] for a tick count read between the monotonic readings `before`
+/// and `after`. If the thread paused between them the two clocks were not read
+/// at one moment, and nothing about the lag is known.
+pub(crate) fn paired_lag(before: Instant, after: Instant, now: u32, event: u32) -> Duration {
+    if after.saturating_duration_since(before) > PAIR_MAX {
+        Duration::MAX
+    } else {
+        tick_lag(now, event)
     }
 }
 
@@ -81,15 +112,25 @@ impl CommandKey {
 
 pub(crate) struct KeyQueue {
     key: CommandKey,
-    /// Right Ctrl is down but the hook's report of it was missed or late, so
-    /// no command can come from it. Keys are not up while this holds.
+    /// Right Ctrl may be down but the hook's report of it was missed, late or
+    /// lost, so no command can come from it. Keys are not up while this holds.
     unknown: bool,
+    /// `GetAsyncKeyState` has said "down" since the doubt began (or the hold
+    /// did), so it works and its "up" can be believed.
+    phys_ok: bool,
     /// Queued events with their stamps. Command edges are in stamp order.
+    /// Never grows past [`CAP`], so pushing never allocates.
     pending: Vec<(Instant, KeyEvent)>,
+    /// An event did not fit, or a callback could not publish.
+    overflow: bool,
+    /// An ordering fault that may reach audio already released.
+    affected: bool,
     /// The newest edge stamp.
     newest: Instant,
     /// The last cut handed out.
     certified: Instant,
+    /// The hook thread's last heartbeat.
+    heartbeat: Instant,
     /// When physical state first disagreed with the queue.
     disagree_since: Option<Instant>,
 }
@@ -99,11 +140,21 @@ impl KeyQueue {
         Self {
             key: CommandKey::default(),
             unknown: false,
-            pending: Vec::new(),
+            phys_ok: false,
+            pending: Vec::with_capacity(CAP),
+            overflow: false,
+            affected: false,
             newest: now,
             certified: now,
+            heartbeat: now,
             disagree_since: None,
         }
+    }
+
+    /// The hook thread was running, with every hook call sent to it handled,
+    /// at `now`.
+    pub(crate) fn beat(&mut self, now: Instant) {
+        self.heartbeat = self.heartbeat.max(now);
     }
 
     /// Stamp for an edge delivered at `now` with `lag`, never before the last
@@ -117,11 +168,32 @@ impl KeyQueue {
         Some(at)
     }
 
+    /// Queue `event` if it fits (edges leave room for cancels).
+    fn push(&mut self, at: Instant, event: KeyEvent, cancel: bool) {
+        let room = if cancel { CAP } else { CAP - CANCELS };
+        if self.pending.len() < room {
+            self.pending.push((at, event));
+        } else {
+            self.overflow = true;
+        }
+    }
+
     /// Queue a cancel in order with the edges around it.
     fn cancel(&mut self, now: Instant) {
         let at = now.max(self.newest);
         self.newest = at;
-        self.pending.push((at, KeyEvent::CmdCancel));
+        self.push(at, KeyEvent::CmdCancel, true);
+    }
+
+    /// An ordering fault: what Right Ctrl did is not known. Cancels any hold
+    /// (so the buffer is discarded), and leaves Right Ctrl `unknown` (keys not
+    /// up) if `unknown`. `affected`: audio already released could be wrong.
+    fn fault(&mut self, now: Instant, affected: bool, unknown: bool) {
+        self.cancel(now);
+        self.key = CommandKey::default();
+        self.unknown = unknown;
+        self.phys_ok = false;
+        self.affected |= affected;
     }
 
     /// Right Ctrl went down (`down`) or up, delivered at `now` (taken under the
@@ -135,16 +207,26 @@ impl KeyQueue {
         editor: u64,
     ) -> bool {
         let Some(at) = self.stamp(now, lag) else {
-            if self.key.down {
-                self.cancel(now);
+            if down {
+                // Pressed some time ago and only now reported: audio since may
+                // have been released as dictation.
+                let affected = now
+                    .checked_sub(lag)
+                    .is_none_or(|time| time <= self.certified);
+                self.fault(now, affected, true);
+            } else {
+                // A late release: audio since went to the hold, never typed.
+                if self.key.down {
+                    self.cancel(now);
+                }
+                self.key = CommandKey::default();
+                self.unknown = false;
             }
-            self.key = CommandKey::default();
-            self.unknown = down;
             return false;
         };
         if self.unknown {
             // Down again is key repeat; up ends the unknown hold.
-            self.unknown = down;
+            self.unknown &= down;
             return false;
         }
         let event = if down {
@@ -152,9 +234,12 @@ impl KeyQueue {
         } else {
             self.key.released(at, editor)
         };
+        if down && event.is_some() {
+            self.phys_ok = false;
+        }
         let queued = event.is_some();
         if let Some(event) = event {
-            self.pending.push((at, event));
+            self.push(at, event, false);
         }
         queued
     }
@@ -171,14 +256,32 @@ impl KeyQueue {
 
     /// A registered hotkey, at `now` under the caller's lock.
     pub(crate) fn hotkey(&mut self, hotkey: Hotkey, now: Instant) {
-        self.pending.push((now, KeyEvent::Hotkey(hotkey, now)));
+        self.push(now, KeyEvent::Hotkey(hotkey, now), false);
     }
 
-    /// Take what can be certified. `now` is read under the lock and `physical`
-    /// is whether `GetAsyncKeyState` has Right Ctrl down, read just before.
-    pub(crate) fn drain(&mut self, now: Instant, physical: bool) -> KeyBatch {
+    /// Take what can be certified into `events` (which has room for [`CAP`]).
+    /// `now` is read under the lock and `physical` is whether `GetAsyncKeyState`
+    /// has Right Ctrl down, read just before. `missed`: a callback could not
+    /// publish its edge.
+    pub(crate) fn drain(
+        &mut self,
+        now: Instant,
+        physical: bool,
+        missed: bool,
+        mut events: Vec<KeyEvent>,
+    ) -> KeyBatch {
+        if missed || std::mem::take(&mut self.overflow) {
+            // Whatever was lost came after the last cut handed out. If Right Ctrl
+            // is up and was not held, the loss is over.
+            let doubt = physical || self.key.down || self.unknown;
+            self.fault(now, false, doubt);
+        }
+        if physical && (self.key.down || self.unknown) {
+            self.phys_ok = true;
+        }
         let mut certify = true;
-        if (self.key.down || self.unknown) == physical {
+        let blind = self.unknown && !self.key.down && !self.phys_ok && !physical;
+        if (self.key.down || self.unknown) == physical || blind {
             self.disagree_since = None;
         } else {
             let since = *self.disagree_since.get_or_insert(now);
@@ -186,17 +289,24 @@ impl KeyQueue {
                 // An edge may be on its way.
                 certify = false;
             } else {
-                // The hook missed one: a release never came, or a press never did.
                 self.disagree_since = None;
-                if self.key.down {
-                    self.cancel(now);
-                    self.key = CommandKey::default();
+                if physical {
+                    // Down, and the hook never said so.
+                    self.fault(now, false, true);
+                    self.phys_ok = true;
+                } else if self.key.down {
+                    // The release never came. Believe "up" only from a working API.
+                    let works = self.phys_ok;
+                    self.fault(now, false, !works);
+                } else {
+                    // Doubted, the API works, and it says up.
+                    self.unknown = false;
                 }
-                self.unknown = physical;
             }
         }
         let cut = if certify {
             let cut = now
+                .min(self.heartbeat)
                 .checked_sub(SETTLE)
                 .unwrap_or(self.certified)
                 .max(self.certified);
@@ -205,21 +315,27 @@ impl KeyQueue {
         } else {
             self.certified
         };
-        let (take, keep) = std::mem::take(&mut self.pending)
-            .into_iter()
-            .partition::<Vec<_>, _>(|(at, event)| {
-                matches!(event, KeyEvent::Hotkey(..)) || (certify && *at <= cut)
-            });
-        self.pending = keep;
+        let mut i = 0;
+        while i < self.pending.len() {
+            let (at, event) = self.pending[i];
+            if matches!(event, KeyEvent::Hotkey(..)) || (certify && at <= cut) {
+                events.push(event);
+                self.pending.remove(i);
+            } else {
+                i += 1;
+            }
+        }
         let edges_waiting = self
             .pending
             .iter()
             .any(|(_, event)| !matches!(event, KeyEvent::Hotkey(..)));
         KeyBatch {
-            events: take.into_iter().map(|(_, event)| event).collect(),
+            events,
             through: cut,
             uncertainty: TICK,
             keys_up: Some(!self.key.down && !self.unknown && !edges_waiting && certify),
+            down: self.key.down,
+            fault: std::mem::take(&mut self.affected),
         }
     }
 }
@@ -229,6 +345,12 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    /// Drain with the hook thread's heartbeat current.
+    fn drain(queue: &mut KeyQueue, now: Instant, physical: bool) -> KeyBatch {
+        queue.beat(now);
+        queue.drain(now, physical, false, Vec::with_capacity(CAP))
+    }
 
     fn down(batch: &KeyBatch) -> usize {
         batch
@@ -243,6 +365,20 @@ mod tests {
         assert_eq!(tick_lag(1_000, 970), 30 * MS);
         assert_eq!(tick_lag(10, u32::MAX - 4), 15 * MS);
         assert_eq!(tick_lag(1_000, 1_008), Duration::ZERO);
+    }
+
+    #[test]
+    fn implausible_future_stamps_and_a_paused_clock_read_are_not_believed() {
+        // Just ahead (clock granularity), also across the rollover.
+        assert_eq!(tick_lag(u32::MAX - 3, 5), Duration::ZERO);
+        // Far ahead, or about half the counter behind: nothing is known.
+        assert_eq!(tick_lag(1_000, 1_500), Duration::MAX);
+        // A 100 ms stale stamp is a believable number, but too late to use.
+        assert!(tick_lag(1_100, 1_000) > LAG_MAX);
+        // The two clocks were read together, or the thread paused between.
+        let t = Instant::now();
+        assert_eq!(paired_lag(t, t + 2 * MS, 1_000, 990), 10 * MS);
+        assert_eq!(paired_lag(t, t + 50 * MS, 1_000, 990), Duration::MAX);
     }
 
     #[test]
@@ -272,10 +408,10 @@ mod tests {
         let mut queue = KeyQueue::new(t0);
         queue.command_edge(t0 + 100 * MS, 10 * MS, true, 7);
         // Delivered at 100 ms, pressed at 90 ms: not settled until 160 ms.
-        let early = queue.drain(t0 + 120 * MS, true);
+        let early = drain(&mut queue, t0 + 120 * MS, true);
         assert_eq!(down(&early), 0);
         assert_eq!(early.keys_up, Some(false));
-        let late = queue.drain(t0 + 151 * MS, true);
+        let late = drain(&mut queue, t0 + 151 * MS, true);
         assert_eq!(late.events, [KeyEvent::CmdDown(t0 + 90 * MS, 7)]);
         assert_eq!(late.keys_up, Some(false)); // still held
         assert!(late.through < t0 + 100 * MS);
@@ -285,10 +421,10 @@ mod tests {
     fn a_valid_late_edge_never_lands_before_a_certified_cut() {
         let t0 = Instant::now();
         let mut queue = KeyQueue::new(t0);
-        let first = queue.drain(t0 + 200 * MS, false);
+        let first = drain(&mut queue, t0 + 200 * MS, false);
         // Delivered right after the drain with the worst believable lag.
         queue.command_edge(t0 + 200 * MS, LAG_MAX, true, 1);
-        let second = queue.drain(t0 + 400 * MS, true);
+        let second = drain(&mut queue, t0 + 400 * MS, true);
         let KeyEvent::CmdDown(at, _) = second.events[0] else {
             panic!("expected a down edge");
         };
@@ -301,7 +437,7 @@ mod tests {
         let mut queue = KeyQueue::new(t0);
         queue.command_edge(t0 + 100 * MS, 5 * MS, true, 1);
         queue.command_edge(t0 + 101 * MS, 40 * MS, false, 1);
-        let batch = queue.drain(t0 + 300 * MS, false);
+        let batch = drain(&mut queue, t0 + 300 * MS, false);
         let [KeyEvent::CmdDown(down, _), KeyEvent::CmdUp { at: up, .. }] = batch.events[..] else {
             panic!("expected down then up, got {:?}", batch.events);
         };
@@ -316,7 +452,7 @@ mod tests {
         queue.command_edge(t0 + 100 * MS, Duration::ZERO, true, 1);
         // The release comes 500 ms late.
         queue.command_edge(t0 + 700 * MS, 500 * MS, false, 1);
-        let batch = queue.drain(t0 + 800 * MS, false);
+        let batch = drain(&mut queue, t0 + 800 * MS, false);
         assert!(batch.events.contains(&KeyEvent::CmdCancel));
         assert!(
             !batch
@@ -332,11 +468,11 @@ mod tests {
         let t0 = Instant::now();
         let mut queue = KeyQueue::new(t0);
         queue.command_edge(t0 + 700 * MS, 500 * MS, true, 1);
-        let held = queue.drain(t0 + 800 * MS, true);
+        let held = drain(&mut queue, t0 + 800 * MS, true);
         assert_eq!(down(&held), 0);
         assert_eq!(held.keys_up, Some(false));
         queue.command_edge(t0 + 900 * MS, 5 * MS, false, 1);
-        let released = queue.drain(t0 + 1_000 * MS, false);
+        let released = drain(&mut queue, t0 + 1_000 * MS, false);
         assert!(released.events.is_empty());
         assert_eq!(released.keys_up, Some(true));
     }
@@ -346,19 +482,19 @@ mod tests {
         let t0 = Instant::now();
         let mut queue = KeyQueue::new(t0);
         queue.command_edge(t0 + 10 * MS, Duration::ZERO, true, 1);
-        assert_eq!(down(&queue.drain(t0 + 200 * MS, true)), 1);
+        assert_eq!(down(&drain(&mut queue, t0 + 200 * MS, true)), 1);
         // Physically up, no hook release: wait out the grace period.
-        let waiting = queue.drain(t0 + 300 * MS, false);
+        let waiting = drain(&mut queue, t0 + 300 * MS, false);
         assert!(waiting.events.is_empty());
         assert_eq!(waiting.keys_up, Some(false));
         assert_eq!(waiting.through, queue.certified);
-        let lost = queue.drain(t0 + 300 * MS + RECONCILE_GRACE, false);
+        let lost = drain(&mut queue, t0 + 300 * MS + RECONCILE_GRACE, false);
         assert!(lost.events.is_empty());
         assert_eq!(lost.keys_up, Some(false)); // the cancel is not yet certified
-        let settled = queue.drain(t0 + 500 * MS, false);
+        let settled = drain(&mut queue, t0 + 500 * MS, false);
         assert_eq!(settled.events, [KeyEvent::CmdCancel]);
         assert_eq!(settled.keys_up, Some(true));
-        assert!(queue.drain(t0 + 600 * MS, false).events.is_empty());
+        assert!(drain(&mut queue, t0 + 600 * MS, false).events.is_empty());
     }
 
     #[test]
@@ -366,10 +502,10 @@ mod tests {
         let t0 = Instant::now();
         let mut queue = KeyQueue::new(t0);
         queue.command_edge(t0 + 10 * MS, Duration::ZERO, true, 1);
-        queue.drain(t0 + 200 * MS, true);
-        assert!(queue.drain(t0 + 300 * MS, false).events.is_empty());
+        drain(&mut queue, t0 + 200 * MS, true);
+        assert!(drain(&mut queue, t0 + 300 * MS, false).events.is_empty());
         queue.command_edge(t0 + 305 * MS, 8 * MS, false, 1);
-        let done = queue.drain(t0 + 400 * MS, false);
+        let done = drain(&mut queue, t0 + 400 * MS, false);
         assert!(matches!(
             done.events[..],
             [KeyEvent::CmdUp { used: false, .. }]
@@ -381,15 +517,15 @@ mod tests {
     fn a_press_the_hook_never_saw_leaves_keys_not_up() {
         let t0 = Instant::now();
         let mut queue = KeyQueue::new(t0);
-        assert_eq!(queue.drain(t0 + 100 * MS, true).keys_up, Some(false));
-        let held = queue.drain(t0 + 100 * MS + RECONCILE_GRACE, true);
+        assert_eq!(drain(&mut queue, t0 + 100 * MS, true).keys_up, Some(false));
+        let held = drain(&mut queue, t0 + 100 * MS + RECONCILE_GRACE, true);
         assert!(held.events.is_empty());
         assert_eq!(held.keys_up, Some(false));
-        assert_eq!(queue.drain(t0 + 400 * MS, true).keys_up, Some(false));
+        assert_eq!(drain(&mut queue, t0 + 400 * MS, true).keys_up, Some(false));
         // Up, and the hook never said so: the same wait.
-        assert_eq!(queue.drain(t0 + 500 * MS, false).keys_up, Some(false));
+        assert_eq!(drain(&mut queue, t0 + 500 * MS, false).keys_up, Some(false));
         let end = t0 + 500 * MS + RECONCILE_GRACE;
-        assert_eq!(queue.drain(end, false).keys_up, Some(true));
+        assert_eq!(drain(&mut queue, end, false).keys_up, Some(true));
     }
 
     #[test]
@@ -402,8 +538,7 @@ mod tests {
         queue.command_edge(t0 + 60 * MS, Duration::ZERO, true, 1);
         queue.click();
         queue.command_edge(t0 + 90 * MS, Duration::ZERO, false, 1);
-        let used: Vec<_> = queue
-            .drain(t0 + 400 * MS, false)
+        let used: Vec<_> = drain(&mut queue, t0 + 400 * MS, false)
             .events
             .iter()
             .filter_map(|e| match e {
@@ -420,7 +555,7 @@ mod tests {
         let mut queue = KeyQueue::new(t0);
         queue.command_edge(t0 + 100 * MS, Duration::ZERO, true, 1);
         queue.hotkey(Hotkey::Toggle, t0 + 105 * MS);
-        let batch = queue.drain(t0 + 110 * MS, true);
+        let batch = drain(&mut queue, t0 + 110 * MS, true);
         assert_eq!(
             batch.events,
             [KeyEvent::Hotkey(Hotkey::Toggle, t0 + 105 * MS)]
@@ -428,5 +563,103 @@ mod tests {
         // The edge before the stop is not yet certified, so keys are not up.
         assert_eq!(batch.keys_up, Some(false));
         assert!(batch.through < t0 + 100 * MS);
+    }
+
+    #[test]
+    fn a_late_press_that_reaches_released_audio_is_a_fault_to_stop_capture() {
+        let t0 = Instant::now();
+        let mut queue = KeyQueue::new(t0);
+        drain(&mut queue, t0 + 500 * MS, false); // cut handed out: 440 ms
+        // Pressed at 200 ms, reported at 700 ms: audio since was released.
+        queue.command_edge(t0 + 700 * MS, 500 * MS, true, 1);
+        let batch = drain(&mut queue, t0 + 720 * MS, true);
+        assert!(batch.fault);
+        assert_eq!(batch.keys_up, Some(false));
+        // A lag that cannot be measured is as bad.
+        let mut queue = KeyQueue::new(t0);
+        queue.command_edge(t0 + 100 * MS, Duration::MAX, true, 1);
+        assert!(drain(&mut queue, t0 + 120 * MS, true).fault);
+    }
+
+    #[test]
+    fn a_late_press_before_the_cut_only_discards() {
+        let t0 = Instant::now();
+        let mut queue = KeyQueue::new(t0);
+        queue.command_edge(t0 + 700 * MS, 500 * MS, true, 1);
+        let held = drain(&mut queue, t0 + 800 * MS, true);
+        // The cut never passed the real press, so nothing released is wrong.
+        assert!(!held.fault);
+        assert_eq!(held.events, [KeyEvent::CmdCancel]);
+        assert_eq!(held.keys_up, Some(false));
+    }
+
+    #[test]
+    fn a_hold_the_hook_never_saw_end_is_a_discard_then_keys_up_after_the_api_says_up() {
+        let t0 = Instant::now();
+        let mut queue = KeyQueue::new(t0);
+        assert!(!drain(&mut queue, t0 + 100 * MS, true).fault);
+        let late = drain(&mut queue, t0 + 100 * MS + RECONCILE_GRACE, true);
+        assert_eq!(late.keys_up, Some(false));
+        let discard = drain(&mut queue, t0 + 400 * MS, true);
+        assert_eq!(discard.events, [KeyEvent::CmdCancel]);
+    }
+
+    #[test]
+    fn a_failing_key_state_api_never_ends_a_hold_the_hook_saw_begin() {
+        let t0 = Instant::now();
+        let mut queue = KeyQueue::new(t0);
+        queue.command_edge(t0 + 10 * MS, Duration::ZERO, true, 1);
+        // GetAsyncKeyState returns 0 throughout: it never said "down".
+        for step in 0..30 {
+            let batch = drain(&mut queue, t0 + (100 + 20 * step) * MS, false);
+            assert_eq!(batch.keys_up, Some(false), "step {step}");
+        }
+        // Only the hook's release ends it.
+        queue.command_edge(t0 + 800 * MS, Duration::ZERO, false, 1);
+        assert_eq!(drain(&mut queue, t0 + 900 * MS, false).keys_up, Some(true));
+    }
+
+    #[test]
+    fn a_stalled_hook_thread_holds_the_cut_back() {
+        let t0 = Instant::now();
+        let mut queue = KeyQueue::new(t0);
+        queue.beat(t0 + 1_000 * MS);
+        let batch = queue.drain(t0 + 2_000 * MS, false, false, Vec::with_capacity(CAP));
+        // No heartbeat for a second: a press could be waiting inside the hook.
+        assert!(batch.through <= t0 + 1_000 * MS - SETTLE);
+        queue.beat(t0 + 2_000 * MS);
+        let batch = queue.drain(t0 + 2_000 * MS, false, false, Vec::with_capacity(CAP));
+        assert_eq!(batch.through, t0 + 2_000 * MS - SETTLE);
+    }
+
+    #[test]
+    fn a_missed_callback_or_a_full_queue_is_a_fault_not_a_wait() {
+        let t0 = Instant::now();
+        let mut queue = KeyQueue::new(t0);
+        let missed = queue.drain(t0 + 100 * MS, true, true, Vec::with_capacity(CAP));
+        assert_eq!(missed.keys_up, Some(false)); // Right Ctrl is down, hook silent
+        // Nothing held: the loss is over once the cancel is certified.
+        let mut queue = KeyQueue::new(t0);
+        queue.beat(t0 + 100 * MS);
+        queue.drain(t0 + 100 * MS, false, true, Vec::with_capacity(CAP));
+        let after = drain(&mut queue, t0 + 300 * MS, false);
+        assert_eq!(after.events, [KeyEvent::CmdCancel]);
+        assert_eq!(after.keys_up, Some(true));
+
+        // A full queue drops the event, never grows, and cancels.
+        let mut queue = KeyQueue::new(t0);
+        let capacity = queue.pending.capacity();
+        for _ in 0..CAP + 10 {
+            queue.hotkey(Hotkey::NextLanguage, t0 + 5 * MS);
+        }
+        assert_eq!(queue.pending.capacity(), capacity);
+        queue.beat(t0 + 300 * MS);
+        let events = Vec::with_capacity(CAP);
+        let room = events.capacity();
+        let full = queue.drain(t0 + 300 * MS, false, false, events);
+        assert_eq!(full.events.capacity(), room);
+        assert!(full.events.len() < CAP);
+        let after = drain(&mut queue, t0 + 500 * MS, false);
+        assert!(after.events.contains(&KeyEvent::CmdCancel));
     }
 }

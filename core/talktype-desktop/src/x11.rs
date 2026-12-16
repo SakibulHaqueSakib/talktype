@@ -469,6 +469,8 @@ impl X11 {
                 through,
                 uncertainty: Duration::ZERO,
                 keys_up: Some(true),
+                down: self.watch.command.down,
+                fault: false,
             });
         }
         Ok(self.barrier(BARRIER_WAIT)?.unwrap_or_else(|| KeyBatch {
@@ -476,6 +478,8 @@ impl X11 {
             through: self.certified,
             uncertainty: Duration::ZERO,
             keys_up: Some(false),
+            down: self.watch.command.down,
+            fault: false,
         }))
     }
 
@@ -581,6 +585,8 @@ impl X11 {
             through: self.certified,
             uncertainty: half + millisecond,
             keys_up: Some(!self.watch.command.down && (edge_seen || !phys_down)),
+            down: self.watch.command.down,
+            fault: false,
         }))
     }
 

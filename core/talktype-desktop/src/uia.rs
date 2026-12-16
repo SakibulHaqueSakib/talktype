@@ -12,6 +12,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::{
     Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
     mpsc::{self, Receiver, Sender},
 };
 use std::thread::{self, JoinHandle, sleep};
@@ -51,10 +52,32 @@ const SETTLE: Duration = Duration::from_millis(1000);
 /// Maximum single-character adjustments when locating the suffix range.
 const MAX_ADJUST: i32 = 32;
 
-/// Shared focus/event state read by the keyboard hook thread (instant, no COM)
-/// and updated by UIA event callbacks.
+/// What the keyboard hook reads of the focus: atomics, so the hook callback
+/// takes no lock (Windows silently removes a low-level hook that is slow).
+#[derive(Default)]
+pub struct FocusSnapshot {
+    /// The focus epoch's low 32 bits, then the focus token.
+    focus: AtomicU64,
+    /// Input that was not ours; added to the locked generation.
+    external: AtomicU64,
+}
+
+impl FocusSnapshot {
+    /// The focus token and epoch now.
+    pub fn focus_at_key(&self) -> (u32, u64) {
+        let packed = self.focus.load(Ordering::Acquire);
+        (packed as u32, packed >> 32)
+    }
+
+    pub fn external_input(&self) {
+        self.external.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Shared focus/event state updated by UIA event callbacks.
 #[derive(Default)]
 pub struct UiaShared {
+    snapshot: Arc<FocusSnapshot>,
     /// Distinct UIA RuntimeIds seen so far, numbered from 1.
     // ponytail: grows by one entry per distinct focused control; bound it if a
     // session ever runs for days.
@@ -89,12 +112,16 @@ impl UiaShared {
         self.focused.map_or(0, |at| at as u32 + 1)
     }
 
-    pub fn focus_at_key(&self) -> (u32, u64) {
-        (self.focus_token(), self.focus_epoch)
+    /// Moves on every focus change, every external text/selection event and
+    /// every key or click that was not ours.
+    fn generation(&self) -> u64 {
+        self.generation + self.snapshot.external.load(Ordering::Acquire)
     }
 
     fn focus_changed(&mut self) {
         self.focus_epoch += 1;
+        let packed = (self.focus_epoch << 32) | u64::from(self.focus_token());
+        self.snapshot.focus.store(packed, Ordering::Release);
         self.bump();
     }
 
@@ -149,10 +176,6 @@ impl UiaShared {
 
     fn bump(&mut self) {
         self.generation += 1;
-    }
-
-    pub fn external_input(&mut self) {
-        self.bump();
     }
 }
 
@@ -335,8 +358,8 @@ impl Uia {
         }
     }
 
-    pub fn shared(&self) -> Arc<Mutex<UiaShared>> {
-        self.shared.clone()
+    pub fn snapshot(&self) -> Arc<FocusSnapshot> {
+        self.shared.lock().unwrap().snapshot.clone()
     }
 
     pub fn focus(&self) -> u32 {
@@ -367,7 +390,7 @@ impl Uia {
         let (runtime_id, generation) = {
             let mut state = self.shared.lock().unwrap();
             let rid = state.runtime_id_if_focused(token);
-            let generation = state.generation;
+            let generation = state.generation();
             state.set_in_op(true);
             (rid, generation)
         };
@@ -427,7 +450,7 @@ impl Uia {
         let still_quiet = {
             let mut state = self.shared.lock().unwrap();
             state.set_in_op(false);
-            let ok = state.generation == generation
+            let ok = state.generation() == generation
                 && state
                     .focused
                     .is_some_and(|at| state.elements.get(at) == Some(&runtime_id));
@@ -503,7 +526,7 @@ impl Uia {
         let expected_chars = expected_norm.chars().count();
         let generation_ok = {
             let state = self.shared.lock().unwrap();
-            state.generation == owned.generation
+            state.generation() == owned.generation
                 && state
                     .focused
                     .is_some_and(|at| state.elements.get(at) == Some(&runtime_id))
@@ -563,7 +586,7 @@ impl Uia {
         // Re-check generation after Select() (FocusChanged always bumps it).
         let still_ok = {
             let state = self.shared.lock().unwrap();
-            state.generation == owned.generation
+            state.generation() == owned.generation
                 && state
                     .focused
                     .is_some_and(|at| state.elements.get(at) == Some(&runtime_id))
@@ -586,7 +609,7 @@ impl Uia {
 
     pub fn erase_is_current(&self, token: u32, pending: &PendingErase) -> bool {
         let state = self.shared.lock().unwrap();
-        state.generation == pending.owned.generation && state.focus_token() == token
+        state.generation() == pending.owned.generation && state.focus_token() == token
     }
 
     /// Step 2 of verified erase: after `VK_DELETE` was sent, re-read via UIA
@@ -602,7 +625,7 @@ impl Uia {
         let still_ok = {
             let mut state = self.shared.lock().unwrap();
             state.set_in_op(false);
-            let ok = state.generation == pending.owned.generation
+            let ok = state.generation() == pending.owned.generation
                 && state
                     .focused
                     .is_some_and(|at| state.elements.get(at) == Some(&pending.owned.runtime_id));
@@ -651,7 +674,7 @@ impl Uia {
         let text_norm = normalize_newlines(text);
         let generation_ok = {
             let state = self.shared.lock().unwrap();
-            state.generation == owned.generation
+            state.generation() == owned.generation
                 && state
                     .focused
                     .is_some_and(|at| state.elements.get(at) == Some(&runtime_id))
@@ -682,7 +705,7 @@ impl Uia {
 
     pub fn reinsert_is_current(&self, token: u32, pending: &PendingReinsert) -> bool {
         let state = self.shared.lock().unwrap();
-        state.generation == pending.owned.generation && state.focus_token() == token
+        state.generation() == pending.owned.generation && state.focus_token() == token
     }
 
     /// Step 2 of verified undo: after `SendInput` typed `text`, confirm via UIA.
@@ -697,7 +720,7 @@ impl Uia {
         let still_ok = {
             let mut state = self.shared.lock().unwrap();
             state.set_in_op(false);
-            let ok = state.generation == pending.owned.generation
+            let ok = state.generation() == pending.owned.generation
                 && state
                     .focused
                     .is_some_and(|at| state.elements.get(at) == Some(&pending.owned.runtime_id));
@@ -1257,20 +1280,20 @@ mod tests {
         let mut shared = UiaShared::default();
         assert_eq!(shared.focus_token(), 0);
         shared.on_focus(vec![42, 100, 1]);
-        let g1 = shared.generation;
+        let g1 = shared.generation();
         assert_eq!(shared.focus_token(), 1);
         assert_eq!(shared.runtime_id_if_focused(1), Some(vec![42, 100, 1]));
 
         // Focus change ALWAYS bumps generation even during an op.
         shared.on_focus(vec![42, 100, 2]);
-        assert!(shared.generation > g1);
+        assert!(shared.generation() > g1);
         assert_eq!(shared.focus_token(), 2);
         assert_eq!(shared.runtime_id_if_focused(1), None);
 
         // Text events are informational; content hashes are the authority.
-        let g2 = shared.generation;
+        let g2 = shared.generation();
         shared.on_text_event();
-        assert_eq!(shared.generation, g2);
+        assert_eq!(shared.generation(), g2);
         assert_eq!(shared.text_events, 1);
     }
 }

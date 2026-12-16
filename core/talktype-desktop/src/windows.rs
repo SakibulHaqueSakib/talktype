@@ -10,7 +10,8 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError, mpsc};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
@@ -35,14 +36,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-    GetWindowThreadProcessId, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    GetWindowThreadProcessId, KBDLLHOOKSTRUCT, KillTimer, MSG, PostThreadMessageW, SetTimer,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
 };
 
-use crate::hookbatch::{KeyQueue, SETTLE, tick_lag};
-use crate::uia::{self, Uia, UiaShared};
+use crate::hookbatch::{BEAT_MAX, CAP, KeyQueue, SETTLE, paired_lag};
+use crate::uia::{self, FocusSnapshot, Uia};
 use crate::{Hotkey, KeyBatch, KeyEvent, Result, Route};
 
 const HOTKEY_TOGGLE_ID: i32 = 1;
@@ -58,27 +59,51 @@ const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 /// Everything the hook callbacks and the capture thread share. Edges are stamped,
 /// queued, and drained while holding this lock (see `hookbatch`).
 struct HookContext {
-    uia: Option<Arc<Mutex<UiaShared>>>,
+    focus: Option<Arc<FocusSnapshot>>,
     queue: KeyQueue,
     command_focus: Option<(u64, u32)>,
 }
 
 impl HookContext {
     fn external_input(&self) {
-        if let Some(uia) = &self.uia {
-            uia.lock().unwrap().external_input();
+        if let Some(focus) = &self.focus {
+            focus.external_input();
         }
     }
 }
 
 static HOOK_CTX: OnceLock<Mutex<Option<HookContext>>> = OnceLock::new();
+/// A hook callback could not publish what it saw. Taken by the next drain,
+/// which treats it as an ordering fault.
+static HOOK_MISSED: AtomicBool = AtomicBool::new(false);
+/// How often a callback retries a busy lock. The lock is held for microseconds.
+const HOOK_SPINS: u32 = 2_000;
 
 fn hook_ctx() -> &'static Mutex<Option<HookContext>> {
     HOOK_CTX.get_or_init(|| Mutex::new(None))
 }
 
+/// Run `f` on the hook context from a hook callback. Never blocks past a short
+/// spin and never panics: Windows silently removes a low-level hook that is
+/// slow. A busy or poisoned lock is recorded for the next drain to fault on.
+fn publish(f: impl FnOnce(&mut HookContext)) {
+    for _ in 0..HOOK_SPINS {
+        match hook_ctx().try_lock() {
+            Ok(mut guard) => {
+                if let Some(ctx) = guard.as_mut() {
+                    f(ctx);
+                }
+                return;
+            }
+            Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+            Err(TryLockError::Poisoned(_)) => break,
+        }
+    }
+    HOOK_MISSED.store(true, Ordering::Release);
+}
+
 /// SAFETY: Win32 `WH_KEYBOARD_LL` callback invoked on our dedicated hook thread.
-/// Reads Win32 focus and the in-memory UIA focus stamp without cross-process COM.
+/// Takes no UIA lock or COM call, waits on nothing, allocates nothing.
 unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     if n_code >= 0 && l_param.0 != 0 {
         let kb = unsafe { *(l_param.0 as *const KBDLLHOOKSTRUCT) };
@@ -88,13 +113,13 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
             let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
             if is_down || is_up {
                 let is_rctrl = kb.vkCode == u32::from(VK_RCONTROL.0);
-                if let Ok(mut guard) = hook_ctx().lock()
-                    && let Some(ctx) = guard.as_mut()
-                {
-                    // Stamped under the lock, so a drain that has run has not
-                    // missed an edge with an earlier stamp.
+                publish(|ctx| {
+                    // Both clocks are read under the lock, close together, so a
+                    // drain that has run has not missed an edge stamped earlier.
+                    let before = Instant::now();
+                    let tick = unsafe { GetTickCount() };
                     let at = Instant::now();
-                    let lag = tick_lag(unsafe { GetTickCount() }, kb.time);
+                    let lag = paired_lag(before, at, tick, kb.time);
                     if is_down
                         && !matches!(
                             VIRTUAL_KEY(kb.vkCode as u16),
@@ -113,19 +138,11 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
                     {
                         ctx.external_input();
                     }
-                    let (mut editor, focus) = if is_rctrl {
-                        let (token, epoch) = ctx
-                            .uia
-                            .as_ref()
-                            .map_or((0, 0), |u| u.lock().unwrap().focus_at_key());
-                        (
-                            encode_editor(foreground_hwnd_u32(), token),
-                            (epoch, native_focus()),
-                        )
-                    } else {
-                        (0, (0, 0))
-                    };
                     if is_rctrl {
+                        let (token, epoch) =
+                            ctx.focus.as_ref().map_or((0, 0), |f| f.focus_at_key());
+                        let mut editor = encode_editor(foreground_hwnd_u32(), token);
+                        let focus = (epoch, native_focus());
                         if !is_down && ctx.command_focus.take() != Some(focus) {
                             editor = 0;
                         }
@@ -135,7 +152,7 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
                     } else if is_down {
                         ctx.queue.other_key();
                     }
-                }
+                });
             }
         }
     }
@@ -155,11 +172,11 @@ unsafe extern "system" fn mouse_proc(n_code: i32, w_param: WPARAM, l_param: LPAR
                 | WM_XBUTTONDOWN
                 | WM_MOUSEWHEEL
                 | WM_MOUSEHWHEEL
-        ) && let Ok(mut guard) = hook_ctx().lock()
-            && let Some(ctx) = guard.as_mut()
-        {
-            ctx.queue.click();
-            ctx.external_input();
+        ) {
+            publish(|ctx| {
+                ctx.queue.click();
+                ctx.external_input();
+            });
         }
     }
     unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
@@ -171,7 +188,7 @@ struct HookThread {
 }
 
 impl HookThread {
-    fn start(language_hotkey: bool, uia: Option<Arc<Mutex<UiaShared>>>) -> Result<Self> {
+    fn start(language_hotkey: bool, focus: Option<Arc<FocusSnapshot>>) -> Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<u32, String>>();
         let handle = thread::Builder::new()
             .name("talktype-win-hooks".into())
@@ -201,11 +218,12 @@ impl HookThread {
                     false
                 };
 
-                *hook_ctx().lock().unwrap() = Some(HookContext {
-                    uia,
+                let ctx = HookContext {
+                    focus,
                     queue: KeyQueue::new(Instant::now()),
                     command_focus: None,
-                });
+                };
+                *hook_ctx().lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
 
                 let kb_hook =
                     unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0) }.ok();
@@ -214,9 +232,20 @@ impl HookThread {
 
                 if kb_hook.is_some() && mouse_hook.is_some() {
                     let _ = ready_tx.send(Ok(tid));
+                    // A timer message is handled only after every hook call
+                    // already sent to this thread, so each one tells the queue
+                    // that nothing older is still waiting here.
+                    let timer = unsafe { SetTimer(None, 0, 10, None) };
                     let mut msg = MSG::default();
                     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-                        if msg.message == WM_HOTKEY {
+                        if msg.message == WM_TIMER {
+                            let at = Instant::now();
+                            if let Ok(mut guard) = hook_ctx().lock()
+                                && let Some(ctx) = guard.as_mut()
+                            {
+                                ctx.queue.beat(at);
+                            }
+                        } else if msg.message == WM_HOTKEY {
                             let hotkey = match msg.wParam.0 as i32 {
                                 HOTKEY_TOGGLE_ID => Hotkey::Toggle,
                                 HOTKEY_LANG_ID => Hotkey::NextLanguage,
@@ -229,6 +258,9 @@ impl HookThread {
                             }
                         }
                     }
+                    if timer != 0 {
+                        let _ = unsafe { KillTimer(None, timer) };
+                    }
                 } else {
                     let _ = ready_tx.send(Err("cannot install Windows input hooks".into()));
                 }
@@ -239,7 +271,7 @@ impl HookThread {
                 if let Some(h) = kb_hook {
                     let _ = unsafe { UnhookWindowsHookEx(h) };
                 }
-                *hook_ctx().lock().unwrap() = None;
+                *hook_ctx().lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if lang_registered {
                     let _ = unsafe { UnregisterHotKey(None, HOTKEY_LANG_ID) };
                 }
@@ -591,8 +623,7 @@ pub struct Windows {
 impl Windows {
     pub fn connect(language_hotkey: bool) -> Result<Self> {
         let uia = Uia::connect().ok();
-        let uia_shared = uia.as_ref().map(Uia::shared);
-        let hooks = HookThread::start(language_hotkey, uia_shared)?;
+        let hooks = HookThread::start(language_hotkey, uia.as_ref().map(Uia::snapshot))?;
         Ok(Self {
             _hooks: hooks,
             uia,
@@ -611,25 +642,21 @@ impl Windows {
     }
 
     /// What the hooks queued that is settled, with the physical Right Ctrl state
-    /// read under the hook lock so no callback runs between the two.
+    /// read under the hook lock so no callback runs between the two. Hotkeys
+    /// are delivered at once; modifier waits belong to typing and editing.
     fn drain_keys(&mut self) -> Result<KeyBatch> {
-        let batch = {
-            let mut guard = hook_ctx()
-                .lock()
-                .map_err(|_| "Windows input hooks failed")?;
-            let ctx = guard
-                .as_mut()
-                .ok_or("Windows input hooks are not running")?;
-            ctx.queue.drain(Instant::now(), is_vk_down(VK_RCONTROL))
-        };
-        if batch
-            .events
-            .iter()
-            .any(|k| matches!(k, KeyEvent::Hotkey(..)))
-        {
-            let _ = wait_released();
-        }
-        Ok(batch)
+        // Allocated here so the drain does none under the lock.
+        let events = Vec::with_capacity(CAP);
+        let mut guard = hook_ctx()
+            .lock()
+            .map_err(|_| "Windows input hooks failed")?;
+        let ctx = guard
+            .as_mut()
+            .ok_or("Windows input hooks are not running")?;
+        let missed = HOOK_MISSED.swap(false, Ordering::AcqRel);
+        Ok(ctx
+            .queue
+            .drain(Instant::now(), is_vk_down(VK_RCONTROL), missed, events))
     }
 }
 
@@ -740,11 +767,12 @@ impl Route for Windows {
         self.drain_keys()
     }
 
-    /// Edges are certified a little behind the present (see `hookbatch`), so
-    /// a stop waits that long after its cut before the final batch.
+    /// Edges are certified a little behind the present, and behind the hook
+    /// thread's heartbeat (see `hookbatch`), so a stop waits that long after its
+    /// cut before the final batch.
     fn settle(&mut self, cut: Option<Instant>) -> Option<Instant> {
         let cut = cut.unwrap_or_else(Instant::now);
-        sleep((cut + SETTLE).saturating_duration_since(Instant::now()));
+        sleep((cut + SETTLE + BEAT_MAX).saturating_duration_since(Instant::now()));
         Some(cut)
     }
 
