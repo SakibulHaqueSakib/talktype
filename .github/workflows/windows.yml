@@ -157,7 +157,7 @@ jobs:
         run: |
           python core/talktype-desktop/tests/live_windows.py
 
-      - name: Build Tauri app NSIS installer (v0.1.2, bundled English models)
+      - name: Build Tauri app NSIS installer (bundled English models)
         working-directory: app
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -168,10 +168,10 @@ jobs:
       - name: Verify NSIS installer output
         run: |
           $nsisDir = "app\src-tauri\target\release\bundle\nsis"
-          $installers = Get-ChildItem -Path $nsisDir -Filter "*0.1.2*setup.exe"
+          $installers = Get-ChildItem -Path $nsisDir -Filter "*setup.exe"
           if (-not $installers) {
             Get-ChildItem -Path $nsisDir
-            throw "Expected v0.1.2 NSIS installer in $nsisDir"
+            throw "Expected an NSIS installer in $nsisDir"
           }
           foreach ($f in $installers) {
             $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -181,6 +181,6 @@ jobs:
       - name: Upload NSIS installer artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: talktype-0.1.2-windows-x64-nsis
+          name: talktype-windows-x64-nsis
           path: app/src-tauri/target/release/bundle/nsis/*-setup.exe
           if-no-files-found: error

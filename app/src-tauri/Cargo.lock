@@ -4317,7 +4317,7 @@ dependencies = [
 
 [[package]]
 name = "talktype-app"
-version = "0.1.2"
+version = "0.1.6"
 dependencies = [
  "gdk",
  "gtk",
