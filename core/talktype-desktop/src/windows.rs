@@ -10,10 +10,7 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    mpsc::{self, Receiver, Sender},
-};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
@@ -24,6 +21,7 @@ use windows::Win32::Security::{
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevationType, TokenElevationTypeFull,
     TokenIntegrityLevel, TokenUIAccess,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -43,8 +41,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
+use crate::hookbatch::{KeyQueue, SETTLE, tick_lag};
 use crate::uia::{self, Uia, UiaShared};
-use crate::{Hotkey, KeyEvent, Result, Route};
+use crate::{Hotkey, KeyBatch, KeyEvent, Result, Route};
 
 const HOTKEY_TOGGLE_ID: i32 = 1;
 const HOTKEY_LANG_ID: i32 = 2;
@@ -56,72 +55,11 @@ const TALKTYPE_EXTRA_INFO: usize = 0x5454_5950;
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 
-/// Right Ctrl hold state, mirroring X11's `CommandKey`.
-#[derive(Debug, Default)]
-struct CommandKey {
-    down: bool,
-    used: bool,
-    /// When `GetAsyncKeyState` first disagreed with `down` (handles brief
-    /// scheduling lag between hardware key-up and the `WH_KEYBOARD_LL` callback).
-    missing_since: Option<Instant>,
-}
-
-/// How long `GetAsyncKeyState` must report Right Ctrl up without a hook
-/// release before treating the release as lost (e.g. released in an admin app).
-const RECONCILE_GRACE: Duration = Duration::from_millis(80);
-
-impl CommandKey {
-    fn pressed(&mut self, command: bool, at: Instant, editor: u64) -> Option<KeyEvent> {
-        if !command {
-            self.used |= self.down;
-            return None;
-        }
-        if self.down {
-            // Key repeat while Right Ctrl is already held.
-            return None;
-        }
-        *self = Self {
-            down: true,
-            used: false,
-            missing_since: None,
-        };
-        Some(KeyEvent::CmdDown(at, editor))
-    }
-
-    fn clicked(&mut self) {
-        self.used |= self.down;
-    }
-
-    fn released(&mut self, at: Instant, editor: u64) -> Option<KeyEvent> {
-        let used = self.used;
-        self.missing_since = None;
-        std::mem::take(&mut self.down).then_some(KeyEvent::CmdUp { used, at, editor })
-    }
-
-    fn reconcile(&mut self, held: bool, now: Instant) -> Option<KeyEvent> {
-        if !self.down || held {
-            self.missing_since = None;
-            return None;
-        }
-        match self.missing_since {
-            None => {
-                self.missing_since = Some(now);
-                None
-            }
-            Some(since) if now.saturating_duration_since(since) >= RECONCILE_GRACE => {
-                self.down = false;
-                self.missing_since = None;
-                Some(KeyEvent::CmdCancel)
-            }
-            Some(_) => None,
-        }
-    }
-}
-
+/// Everything the hook callbacks and the capture thread share. Edges are stamped,
+/// queued, and drained while holding this lock (see `hookbatch`).
 struct HookContext {
-    tx: Sender<KeyEvent>,
     uia: Option<Arc<Mutex<UiaShared>>>,
-    command: CommandKey,
+    queue: KeyQueue,
     command_focus: Option<(u64, u32)>,
 }
 
@@ -150,10 +88,13 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
             let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
             if is_down || is_up {
                 let is_rctrl = kb.vkCode == u32::from(VK_RCONTROL.0);
-                let at = Instant::now();
                 if let Ok(mut guard) = hook_ctx().lock()
                     && let Some(ctx) = guard.as_mut()
                 {
+                    // Stamped under the lock, so a drain that has run has not
+                    // missed an edge with an earlier stamp.
+                    let at = Instant::now();
+                    let lag = tick_lag(unsafe { GetTickCount() }, kb.time);
                     if is_down
                         && !matches!(
                             VIRTUAL_KEY(kb.vkCode as u16),
@@ -172,7 +113,7 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
                     {
                         ctx.external_input();
                     }
-                    let (editor, focus) = if is_rctrl {
+                    let (mut editor, focus) = if is_rctrl {
                         let (token, epoch) = ctx
                             .uia
                             .as_ref()
@@ -184,24 +125,15 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
                     } else {
                         (0, (0, 0))
                     };
-                    let event = if is_down {
-                        let event = ctx.command.pressed(is_rctrl, at, editor);
-                        if event.is_some() {
+                    if is_rctrl {
+                        if !is_down && ctx.command_focus.take() != Some(focus) {
+                            editor = 0;
+                        }
+                        if ctx.queue.command_edge(at, lag, is_down, editor) && is_down {
                             ctx.command_focus = Some(focus);
                         }
-                        event
-                    } else if is_rctrl {
-                        let editor = if ctx.command_focus.take() == Some(focus) {
-                            editor
-                        } else {
-                            0
-                        };
-                        ctx.command.released(at, editor)
-                    } else {
-                        None
-                    };
-                    if let Some(ev) = event {
-                        let _ = ctx.tx.send(ev);
+                    } else if is_down {
+                        ctx.queue.other_key();
                     }
                 }
             }
@@ -226,7 +158,7 @@ unsafe extern "system" fn mouse_proc(n_code: i32, w_param: WPARAM, l_param: LPAR
         ) && let Ok(mut guard) = hook_ctx().lock()
             && let Some(ctx) = guard.as_mut()
         {
-            ctx.command.clicked();
+            ctx.queue.click();
             ctx.external_input();
         }
     }
@@ -235,13 +167,11 @@ unsafe extern "system" fn mouse_proc(n_code: i32, w_param: WPARAM, l_param: LPAR
 
 struct HookThread {
     tid: u32,
-    rx: Receiver<KeyEvent>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl HookThread {
     fn start(language_hotkey: bool, uia: Option<Arc<Mutex<UiaShared>>>) -> Result<Self> {
-        let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<u32, String>>();
         let handle = thread::Builder::new()
             .name("talktype-win-hooks".into())
@@ -272,9 +202,8 @@ impl HookThread {
                 };
 
                 *hook_ctx().lock().unwrap() = Some(HookContext {
-                    tx: tx.clone(),
                     uia,
-                    command: CommandKey::default(),
+                    queue: KeyQueue::new(Instant::now()),
                     command_focus: None,
                 });
 
@@ -288,18 +217,15 @@ impl HookThread {
                     let mut msg = MSG::default();
                     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                         if msg.message == WM_HOTKEY {
-                            match msg.wParam.0 as i32 {
-                                HOTKEY_TOGGLE_ID => {
-                                    let _ =
-                                        tx.send(KeyEvent::Hotkey(Hotkey::Toggle, Instant::now()));
-                                }
-                                HOTKEY_LANG_ID => {
-                                    let _ = tx.send(KeyEvent::Hotkey(
-                                        Hotkey::NextLanguage,
-                                        Instant::now(),
-                                    ));
-                                }
-                                _ => {}
+                            let hotkey = match msg.wParam.0 as i32 {
+                                HOTKEY_TOGGLE_ID => Hotkey::Toggle,
+                                HOTKEY_LANG_ID => Hotkey::NextLanguage,
+                                _ => continue,
+                            };
+                            if let Ok(mut guard) = hook_ctx().lock()
+                                && let Some(ctx) = guard.as_mut()
+                            {
+                                ctx.queue.hotkey(hotkey, Instant::now());
                             }
                         }
                     }
@@ -323,7 +249,6 @@ impl HookThread {
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(tid)) => Ok(Self {
                 tid,
-                rx,
                 handle: Some(handle),
             }),
             Ok(Err(e)) => {
@@ -685,26 +610,26 @@ impl Windows {
         encode_editor(foreground_hwnd_u32(), token)
     }
 
-    fn drain_keys(&mut self) -> Vec<KeyEvent> {
-        let mut keys = Vec::new();
-        while let Ok(ev) = self._hooks.rx.try_recv() {
-            keys.push(ev);
-        }
-        // Reconcile Right Ctrl if its release was missed (e.g. elevated window).
-        let held = is_vk_down(VK_RCONTROL);
-        while let Ok(ev) = self._hooks.rx.try_recv() {
-            keys.push(ev);
-        }
-        if let Ok(mut guard) = hook_ctx().lock()
-            && let Some(ctx) = guard.as_mut()
-            && let Some(cancel) = ctx.command.reconcile(held, Instant::now())
+    /// What the hooks queued that is settled, with the physical Right Ctrl state
+    /// read under the hook lock so no callback runs between the two.
+    fn drain_keys(&mut self) -> Result<KeyBatch> {
+        let batch = {
+            let mut guard = hook_ctx()
+                .lock()
+                .map_err(|_| "Windows input hooks failed")?;
+            let ctx = guard
+                .as_mut()
+                .ok_or("Windows input hooks are not running")?;
+            ctx.queue.drain(Instant::now(), is_vk_down(VK_RCONTROL))
+        };
+        if batch
+            .events
+            .iter()
+            .any(|k| matches!(k, KeyEvent::Hotkey(..)))
         {
-            keys.push(cancel);
-        }
-        if keys.iter().any(|k| matches!(k, KeyEvent::Hotkey(..))) {
             let _ = wait_released();
         }
-        keys
+        Ok(batch)
     }
 }
 
@@ -808,7 +733,19 @@ impl talktype_engine::Sink for Windows {
 
 impl Route for Windows {
     fn keys(&mut self) -> Result<Vec<KeyEvent>> {
-        Ok(self.drain_keys())
+        Ok(self.drain_keys()?.events)
+    }
+
+    fn key_batch(&mut self) -> Result<KeyBatch> {
+        self.drain_keys()
+    }
+
+    /// Edges are certified a little behind the present (see `hookbatch`), so
+    /// a stop waits that long after its cut before the final batch.
+    fn settle(&mut self, cut: Option<Instant>) -> Option<Instant> {
+        let cut = cut.unwrap_or_else(Instant::now);
+        sleep((cut + SETTLE).saturating_duration_since(Instant::now()));
+        Some(cut)
     }
 
     fn start_editor(&mut self, _requested: Option<u64>) -> std::result::Result<u64, &'static str> {
@@ -962,59 +899,6 @@ mod tests {
         assert!(check_send_count(1, 2).is_err());
         assert!(check_send_count(0, 2).is_err());
         assert!(check_send_count(2, 4).is_err());
-    }
-
-    #[test]
-    fn command_key_tracks_shortcuts_clicks_and_lost_releases() {
-        let at = Instant::now();
-        let mut key = CommandKey::default();
-        assert_eq!(key.pressed(false, at, 0), None);
-        key.clicked();
-        assert_eq!(key.released(at, 0), None);
-
-        assert_eq!(key.pressed(true, at, 99), Some(KeyEvent::CmdDown(at, 99)));
-        assert_eq!(key.pressed(true, at, 99), None); // key repeat
-        assert_eq!(
-            key.released(at, 99),
-            Some(KeyEvent::CmdUp {
-                used: false,
-                at,
-                editor: 99,
-            })
-        );
-
-        // Ctrl+C and Ctrl+click mark `used = true`.
-        key.pressed(true, at, 5);
-        key.pressed(false, at, 0);
-        assert_eq!(
-            key.released(at, 5),
-            Some(KeyEvent::CmdUp {
-                used: true,
-                at,
-                editor: 5,
-            })
-        );
-
-        key.pressed(true, at, 5);
-        key.clicked();
-        assert_eq!(
-            key.released(at, 5),
-            Some(KeyEvent::CmdUp {
-                used: true,
-                at,
-                editor: 5,
-            })
-        );
-
-        // Lost release reconciles to CmdCancel once after grace period.
-        key.pressed(true, at, 5);
-        assert_eq!(key.reconcile(true, at), None);
-        assert_eq!(key.reconcile(false, at), None);
-        assert_eq!(
-            key.reconcile(false, at + RECONCILE_GRACE),
-            Some(KeyEvent::CmdCancel)
-        );
-        assert_eq!(key.reconcile(false, at + RECONCILE_GRACE * 2), None);
     }
 
     #[test]

@@ -12,7 +12,9 @@ Exercises:
    - Run "delete last word", "delete that", and "undo" via real `Right Ctrl` hold
      (`WH_KEYBOARD_LL`), verifying each via UIA;
    - Verify Right Ctrl + another key is treated as a shortcut (not a command);
-   - Simulate a manual edit and verify the next erase is REFUSED with zero text deleted.
+   - Simulate a manual edit and verify the next erase is REFUSED with zero text deleted;
+   - Stop and start dictation during a Right Ctrl hold: the release runs no command, and a
+     clean hold works afterwards.
 4. Password field refusal: opens a WinForms window with `UseSystemPasswordChar = true`
    (UIA `IsPassword == True`), focuses it, presses `Ctrl+Shift+Space`, and verifies
    `talktype-dictate` refuses BEFORE opening the mic (and `--type` also refuses).
@@ -452,6 +454,77 @@ def run_editor_suite(
         f"{app_name}: erase after manual edit is refused and text is untouched",
         refused and after_refusal == manual_text,
         f"refused={refused}\n     before={manual_text!r}\n     after ={after_refusal!r}\n     log={read_log(log_path)[-400:]}",
+    )
+
+    # 6) Stop during a hold: the release that follows must not run a command,
+    # and no later session may inherit the hold.
+    append_feed(feed_path, "cmd delete that")
+    time.sleep(0.15)
+    erased_before = read_log(log_path).count("erased:")
+    text_before_stop = read_uia_text(edit, strip_trailing_cr)
+    send_inputs([vk_input(VK_RCONTROL, True, extended=True)])
+    time.sleep(0.3)
+    off_before = read_log(log_path).count("dictation off")
+    send_hotkey_toggle()
+    stopped_in_hold = wait_until(lambda: read_log(log_path).count("dictation off") > off_before, timeout=8.0)
+    time.sleep(0.2)
+    send_inputs([vk_input(VK_RCONTROL, False, extended=True)])
+    time.sleep(0.5)
+    check(
+        f"{app_name}: Ctrl+Shift+Space stops dictation during a Right Ctrl hold",
+        stopped_in_hold,
+        read_log(log_path)[-500:],
+    )
+    check(
+        f"{app_name}: the release after a stop runs no command",
+        read_log(log_path).count("erased:") == erased_before
+        and read_uia_text(edit, strip_trailing_cr) == text_before_stop,
+        f"text={read_uia_text(edit, strip_trailing_cr)!r}\n     log={read_log(log_path)[-400:]}",
+    )
+
+    # 7) Start during a hold: audio and the release of a hold that began before
+    # dictation are not a command. Then commands work again.
+    focus_window_and_edit(win, edit)
+    append_feed(feed_path, "cmd delete that")
+    time.sleep(0.15)
+    on_before = read_log(log_path).count("dictation on")
+    send_inputs([vk_input(VK_RCONTROL, True, extended=True)])
+    time.sleep(0.3)
+    send_hotkey_toggle()
+    started_in_hold = wait_until(lambda: read_log(log_path).count("dictation on") > on_before, timeout=8.0)
+    time.sleep(0.2)
+    send_inputs([vk_input(VK_RCONTROL, False, extended=True)])
+    time.sleep(0.6)
+    check(
+        f"{app_name}: Ctrl+Shift+Space starts dictation during a Right Ctrl hold",
+        started_in_hold,
+        read_log(log_path)[-500:],
+    )
+    check(
+        f"{app_name}: the release of a hold that began before the start runs no command",
+        read_log(log_path).count("erased:") == erased_before
+        and read_uia_text(edit, strip_trailing_cr) == text_before_stop,
+        f"text={read_uia_text(edit, strip_trailing_cr)!r}\n     log={read_log(log_path)[-400:]}",
+    )
+    if not started_in_hold:
+        return
+    append_feed(feed_path, f"say {FLEURS_2}")
+    typed_again = wait_until(
+        lambda: read_uia_text(edit, strip_trailing_cr).endswith(FLEURS_2), timeout=8.0
+    )
+    check(f"{app_name}: dictation after a start during a hold types", typed_again, read_uia_text(edit, strip_trailing_cr))
+    append_feed(feed_path, "cmd delete that")
+    time.sleep(0.15)
+    hold_right_ctrl()
+    ok_again = wait_until(
+        lambda: read_log(log_path).count("erased:") > erased_before
+        and FLEURS_2 not in read_uia_text(edit, strip_trailing_cr),
+        timeout=8.0,
+    )
+    check(
+        f"{app_name}: a clean Right Ctrl hold runs a command after a start during a hold",
+        ok_again,
+        f"text={read_uia_text(edit, strip_trailing_cr)!r}\n     log={read_log(log_path)[-400:]}",
     )
 
     # Stop dictation via Ctrl+Shift+Space.

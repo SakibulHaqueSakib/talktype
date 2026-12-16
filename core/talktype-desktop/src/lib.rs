@@ -5,6 +5,8 @@
 #[cfg(target_os = "linux")]
 mod a11y;
 mod audio;
+#[cfg(any(windows, test))]
+mod hookbatch;
 #[cfg(target_os = "linux")]
 #[path = "../../../linux-im/ibus-engine/sink.rs"]
 mod ibus;
@@ -219,7 +221,7 @@ fn error(listener: &Listener, fault: Fault, text: impl Into<String>) {
     });
 }
 
-struct KeyBatch {
+pub(crate) struct KeyBatch {
     events: Vec<KeyEvent>,
     through: Instant,
     uncertainty: Duration,
@@ -235,12 +237,16 @@ trait Route: Sink {
         false
     }
 
+    /// Before the last batch of a stop: make `cut` (now, without one) a time
+    /// the next batch can certify, and return it. Routes whose batches reach
+    /// the present need nothing.
+    fn settle(&mut self, cut: Option<Instant>) -> Option<Instant> {
+        cut
+    }
+
     fn key_batch(&mut self) -> Result<KeyBatch> {
         let through = Instant::now();
-        let mut events = self.keys()?;
-        if cfg!(windows) {
-            events.retain(|event| matches!(event, KeyEvent::Hotkey(..)));
-        }
+        let events = self.keys()?;
         // IBus dispatches and drains events on this same thread. Events
         // queued after this drain have later producer timestamps.
         Ok(KeyBatch {
@@ -438,17 +444,10 @@ fn serve_on(
     );
     note(
         listener,
-        match (setup.language_hotkey, cfg!(windows)) {
-            (true, false) => {
-                "ready: Ctrl+Shift+Space starts and stops dictation, hold Right Ctrl for a command, Ctrl+Shift+L switches language, Ctrl+C quits"
-            }
-            (true, true) => {
-                "ready: Ctrl+Shift+Space starts and stops dictation, Ctrl+Shift+L switches language, Ctrl+C quits"
-            }
-            (false, false) => {
-                "ready: Ctrl+Shift+Space starts and stops dictation, hold Right Ctrl for a command"
-            }
-            (false, true) => "ready: Ctrl+Shift+Space starts and stops dictation",
+        if setup.language_hotkey {
+            "ready: Ctrl+Shift+Space starts and stops dictation, hold Right Ctrl for a command, Ctrl+Shift+L switches language, Ctrl+C quits"
+        } else {
+            "ready: Ctrl+Shift+Space starts and stops dictation, hold Right Ctrl for a command"
         },
     );
 
@@ -954,6 +953,7 @@ impl Active<'_> {
         listener: &Listener,
         cut: Option<Instant>,
     ) -> Result<()> {
+        let cut = route.settle(cut);
         let mut safe_to_type = true;
         if !self.session.stopping() && !self.session.failed() {
             match self
