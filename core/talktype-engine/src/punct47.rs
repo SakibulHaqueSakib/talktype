@@ -123,13 +123,7 @@ impl Punct47 {
         let model = dir.join("model.int8.onnx");
         let vocab = dir.join("vocab.tsv");
         for path in [&model, &vocab] {
-            if !path.is_file() {
-                return Err(format!(
-                    "missing model file {} (make it with tools/export/punct/export.py)",
-                    path.display()
-                )
-                .into());
-            }
+            crate::check_model_file(path)?;
         }
         if ENVIRONMENT.get().is_none() {
             // SAFETY: OrtGetApiBase returns a static table, and GetApi returns

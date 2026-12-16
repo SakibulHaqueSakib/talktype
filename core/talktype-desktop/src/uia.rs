@@ -167,7 +167,9 @@ impl UiaShared {
 
     fn runtime_id_if_focused(&self, token: u32) -> Option<Vec<i32>> {
         let at = (token as usize).checked_sub(1)?;
-        (self.focused == Some(at)).then(|| self.elements[at].clone())
+        (self.focused == Some(at))
+            .then(|| self.elements.get(at).cloned())
+            .flatten()
     }
 
     fn set_in_op(&mut self, active: bool) {
@@ -179,6 +181,10 @@ impl UiaShared {
     }
 }
 
+fn lock_shared(shared: &Mutex<UiaShared>) -> std::sync::MutexGuard<'_, UiaShared> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[implement(IUIAutomationFocusChangedEventHandler)]
 struct FocusHandler {
     shared: Arc<Mutex<UiaShared>>,
@@ -187,7 +193,7 @@ struct FocusHandler {
 impl IUIAutomationFocusChangedEventHandler_Impl for FocusHandler_Impl {
     fn HandleFocusChangedEvent(&self, sender: Ref<'_, IUIAutomationElement>) -> WinResult<()> {
         let runtime_id = sender.as_ref().and_then(read_runtime_id);
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = lock_shared(&self.shared);
         if let Some(rid) = runtime_id {
             shared.on_focus(rid);
         } else {
@@ -210,7 +216,7 @@ impl IUIAutomationEventHandler_Impl for TextEventHandler_Impl {
         _event_id: UIA_EVENT_ID,
     ) -> WinResult<()> {
         let runtime_id = sender.as_ref().and_then(read_runtime_id);
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = lock_shared(&self.shared);
         let matches = runtime_id.is_none_or(|rid| {
             shared
                 .focused
@@ -359,11 +365,11 @@ impl Uia {
     }
 
     pub fn snapshot(&self) -> Arc<FocusSnapshot> {
-        self.shared.lock().unwrap().snapshot.clone()
+        lock_shared(&self.shared).snapshot.clone()
     }
 
     pub fn focus(&self) -> u32 {
-        self.shared.lock().unwrap().focus_token()
+        lock_shared(&self.shared).focus_token()
     }
 
     /// Query focused element freshly and report whether it is a password box.
@@ -388,7 +394,7 @@ impl Uia {
     /// Snapshot the focused control right before our typing (or Shift+Enter).
     pub fn begin(&mut self, token: u32) {
         let (runtime_id, generation) = {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = lock_shared(&self.shared);
             let rid = state.runtime_id_if_focused(token);
             let generation = state.generation();
             state.set_in_op(true);
@@ -413,7 +419,7 @@ impl Uia {
     pub fn end_op(&mut self) {
         self.typing = None;
         self.owned = None;
-        let mut state = self.shared.lock().unwrap();
+        let mut state = lock_shared(&self.shared);
         state.set_in_op(false);
         state.bump();
     }
@@ -423,19 +429,19 @@ impl Uia {
     pub fn read_back(&mut self, token: u32, ledger: &str, typed: &str) -> String {
         let typing = self.typing.take();
         let prev_owned = self.owned.take();
-        let focused = self.shared.lock().unwrap().runtime_id_if_focused(token);
+        let focused = lock_shared(&self.shared).runtime_id_if_focused(token);
         let Some(Typing {
             runtime_id,
             generation,
             pre: Some(pre),
         }) = typing
         else {
-            self.shared.lock().unwrap().set_in_op(false);
+            lock_shared(&self.shared).set_in_op(false);
             return String::new();
         };
         let typed_norm = normalize_newlines(typed);
         if typed_norm.is_empty() || focused.as_ref() != Some(&runtime_id) {
-            self.shared.lock().unwrap().set_in_op(false);
+            lock_shared(&self.shared).set_in_op(false);
             return String::new();
         }
         let expected_before = format!("{}{}", pre.before, typed_norm);
@@ -448,7 +454,7 @@ impl Uia {
             pre.after_len,
         );
         let still_quiet = {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = lock_shared(&self.shared);
             state.set_in_op(false);
             let ok = state.generation() == generation
                 && state
@@ -461,9 +467,9 @@ impl Uia {
         };
         if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
             eprintln!(
-                "uia: read_back waited_ok={} still_quiet={still_quiet} typed={:?}",
+                "uia: read_back waited_ok={} still_quiet={still_quiet} typed_chars={}",
                 waited.is_ok(),
-                typed_norm
+                typed_norm.chars().count()
             );
         }
         let Ok(seen) = waited else {
@@ -505,10 +511,7 @@ impl Uia {
     /// select the exact suffix via `TextPattern`, and read back the selection to
     /// verify it matches `expected` byte-for-byte.
     pub fn prepare_erase(&mut self, token: u32, expected: &str) -> Result<PendingErase, String> {
-        let runtime_id = self
-            .shared
-            .lock()
-            .unwrap()
+        let runtime_id = lock_shared(&self.shared)
             .runtime_id_if_focused(token)
             .ok_or(CHANGED)?;
         let owned = self.owned.take();
@@ -525,7 +528,7 @@ impl Uia {
         let expected_norm = normalize_newlines(expected);
         let expected_chars = expected_norm.chars().count();
         let generation_ok = {
-            let state = self.shared.lock().unwrap();
+            let state = lock_shared(&self.shared);
             state.generation() == owned.generation
                 && state
                     .focused
@@ -533,7 +536,7 @@ impl Uia {
         };
         if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
             eprintln!(
-                "uia: erase check gen_ok={generation_ok} rid_eq={} chars={}/{} sel={} bh={} bl={}/{} ah={} al={}/{} ends={} before_tail={:?}",
+                "uia: erase check gen_ok={generation_ok} rid_eq={} chars={}/{} sel={} bh={} bl={}/{} ah={} al={}/{} ends={}",
                 owned.runtime_id == runtime_id,
                 expected_chars,
                 owned.chars,
@@ -545,7 +548,6 @@ impl Uia {
                 before.after_len,
                 owned.after_len,
                 before.before.ends_with(&expected_norm),
-                before.before.chars().rev().take(30).collect::<String>()
             );
         }
         if !generation_ok
@@ -559,7 +561,7 @@ impl Uia {
             || before.after_len != owned.after_len
             || !before.before.ends_with(&expected_norm)
         {
-            self.shared.lock().unwrap().bump();
+            lock_shared(&self.shared).bump();
             return Err(CHANGED.into());
         }
 
@@ -568,16 +570,16 @@ impl Uia {
         if !is_grapheme_boundary_in_window(&context, false, cut)
             || !is_grapheme_boundary_in_window(&context, false, before.before.len())
         {
-            self.shared.lock().unwrap().bump();
+            lock_shared(&self.shared).bump();
             return Err(CHANGED.into());
         }
 
         // Select the exact range through TextPattern and verify the selection.
         let expected_before = before.before[..cut].to_owned();
-        self.shared.lock().unwrap().set_in_op(true);
+        lock_shared(&self.shared).set_in_op(true);
         let selected = self.request_select_and_verify(&runtime_id, before, &expected_norm);
         if let Err(err) = selected {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = lock_shared(&self.shared);
             state.set_in_op(false);
             state.bump();
             return Err(err);
@@ -585,14 +587,14 @@ impl Uia {
 
         // Re-check generation after Select() (FocusChanged always bumps it).
         let still_ok = {
-            let state = self.shared.lock().unwrap();
+            let state = lock_shared(&self.shared);
             state.generation() == owned.generation
                 && state
                     .focused
                     .is_some_and(|at| state.elements.get(at) == Some(&runtime_id))
         };
         if !still_ok {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = lock_shared(&self.shared);
             state.set_in_op(false);
             state.bump();
             return Err(CHANGED.into());
@@ -608,7 +610,7 @@ impl Uia {
     }
 
     pub fn erase_is_current(&self, token: u32, pending: &PendingErase) -> bool {
-        let state = self.shared.lock().unwrap();
+        let state = lock_shared(&self.shared);
         state.generation() == pending.owned.generation && state.focus_token() == token
     }
 
@@ -623,7 +625,7 @@ impl Uia {
             pending.owned.after_len,
         );
         let still_ok = {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = lock_shared(&self.shared);
             state.set_in_op(false);
             let ok = state.generation() == pending.owned.generation
                 && state
@@ -645,7 +647,7 @@ impl Uia {
             before_len: seen.before_len,
             after_hash: seen.after_hash,
             after_len: seen.after_len,
-            chars: pending.owned.chars - pending.expected_chars,
+            chars: pending.owned.chars.saturating_sub(pending.expected_chars),
             ..pending.owned
         });
         Ok(())
@@ -658,10 +660,7 @@ impl Uia {
         text: &str,
         after: &str,
     ) -> Result<PendingReinsert, String> {
-        let runtime_id = self
-            .shared
-            .lock()
-            .unwrap()
+        let runtime_id = lock_shared(&self.shared)
             .runtime_id_if_focused(token)
             .ok_or(CHANGED)?;
         let owned = self.owned.take();
@@ -673,7 +672,7 @@ impl Uia {
         let after_norm = normalize_newlines(after);
         let text_norm = normalize_newlines(text);
         let generation_ok = {
-            let state = self.shared.lock().unwrap();
+            let state = lock_shared(&self.shared);
             state.generation() == owned.generation
                 && state
                     .focused
@@ -688,11 +687,11 @@ impl Uia {
             || now.after_len != owned.after_len
             || !now.before.ends_with(&after_norm)
         {
-            self.shared.lock().unwrap().bump();
+            lock_shared(&self.shared).bump();
             return Err(CHANGED.into());
         }
 
-        self.shared.lock().unwrap().set_in_op(true);
+        lock_shared(&self.shared).set_in_op(true);
         let expected_before = format!("{}{}", now.before, text_norm);
         let expected_before_hash = hash64(&expected_before);
         Ok(PendingReinsert {
@@ -704,7 +703,7 @@ impl Uia {
     }
 
     pub fn reinsert_is_current(&self, token: u32, pending: &PendingReinsert) -> bool {
-        let state = self.shared.lock().unwrap();
+        let state = lock_shared(&self.shared);
         state.generation() == pending.owned.generation && state.focus_token() == token
     }
 
@@ -718,7 +717,7 @@ impl Uia {
             pending.owned.after_len,
         );
         let still_ok = {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = lock_shared(&self.shared);
             state.set_in_op(false);
             let ok = state.generation() == pending.owned.generation
                 && state
@@ -849,6 +848,9 @@ fn worker_main(
     .into();
     if let Err(e) = unsafe { automation.AddFocusChangedEventHandler(None, &focus_handler) } {
         let _ = init_tx.send(Err(format!("AddFocusChangedEventHandler: {e}")));
+        drop(focus_handler);
+        drop(text_handler);
+        drop(automation);
         if com_inited {
             unsafe { CoUninitialize() };
         }
@@ -919,6 +921,8 @@ fn worker_main(
     unwatch(&automation, &text_handler, &mut watched);
     let _ = unsafe { automation.RemoveFocusChangedEventHandler(&focus_handler) };
     let _ = unsafe { automation.RemoveAllEventHandlers() };
+    drop(focus_handler);
+    drop(text_handler);
     drop(automation);
     if com_inited {
         unsafe { CoUninitialize() };
@@ -1001,7 +1005,7 @@ fn refresh_focus(
     if let (Some(elem), Some(rid)) = (&elem, &rid) {
         watch_element(automation, text_handler, watched, rid, elem);
     }
-    shared.lock().unwrap().on_focus_refresh(rid)
+    lock_shared(shared).on_focus_refresh(rid)
 }
 
 fn preflight_focused(
@@ -1018,7 +1022,7 @@ fn preflight_focused(
     if let Some(rid) = &rid {
         watch_element(automation, text_handler, watched, rid, &elem);
     }
-    let token = shared.lock().unwrap().on_focus_refresh(rid);
+    let token = lock_shared(shared).on_focus_refresh(rid);
     Ok(Preflight { token, is_password })
 }
 
@@ -1221,18 +1225,30 @@ fn read_runtime_id(elem: &IUIAutomationElement) -> Option<Vec<i32>> {
         return None;
     }
     let out = (|| -> Option<Vec<i32>> {
+        let (dims, elem_size) = unsafe { ((*psa).cDims, (*psa).cbElements) };
+        if dims != 1 || elem_size as usize != std::mem::size_of::<i32>() {
+            return None;
+        }
         let lo = unsafe { SafeArrayGetLBound(psa, 1) }.ok()?;
         let hi = unsafe { SafeArrayGetUBound(psa, 1) }.ok()?;
         if hi < lo {
             return None;
         }
-        let len = usize::try_from(hi - lo + 1).ok()?;
+        let len = usize::try_from(i64::from(hi) - i64::from(lo) + 1).ok()?;
+        if len == 0 || len > 1024 {
+            return None;
+        }
         let mut ptr = std::ptr::null_mut();
         unsafe { SafeArrayAccessData(psa, &mut ptr) }.ok()?;
-        let slice = unsafe { std::slice::from_raw_parts(ptr as *const i32, len) };
-        let rid = slice.to_vec();
+        let data = ptr as *const i32;
+        let rid = if !data.is_null() && data.is_aligned() {
+            let slice = unsafe { std::slice::from_raw_parts(data, len) };
+            Some(slice.to_vec())
+        } else {
+            None
+        };
         let _ = unsafe { SafeArrayUnaccessData(psa) };
-        Some(rid)
+        rid
     })();
     let _ = unsafe { SafeArrayDestroy(psa) };
     out.filter(|v| !v.is_empty())

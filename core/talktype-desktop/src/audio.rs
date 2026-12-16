@@ -203,6 +203,13 @@ impl Mic {
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
         let rate = config.sample_rate;
+        if rate == 0 || config.channels == 0 {
+            return Err(format!(
+                "invalid microphone format: {rate} Hz, {} channels",
+                config.channels
+            )
+            .into());
+        }
         let (producer, ring) = rtrb::RingBuffer::new(rate as usize * RING_SECONDS);
         let (anchor_tx, anchors) = rtrb::RingBuffer::new(4 * RETAINED);
         let clock = Arc::new(Clock {

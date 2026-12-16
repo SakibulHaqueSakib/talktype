@@ -40,25 +40,64 @@ pub fn init(app: &AppHandle) {
     }
 }
 
+/// Disambiguate a `0` return from `GetWindowLongPtrW`/`SetWindowLongPtrW` using the
+/// `GetLastError()` code captured after clearing `SetLastError(ERROR_SUCCESS)`.
+#[cfg(any(windows, test))]
+fn check_window_long_ptr(ret: isize, last_error: u32) -> Result<isize, u32> {
+    if ret == 0 && last_error != 0 {
+        Err(last_error)
+    } else {
+        Ok(ret)
+    }
+}
+
 #[cfg(windows)]
 pub fn init(app: &AppHandle) {
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, HWND, SetLastError};
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW,
     };
 
-    let Some(w) = app.get_webview_window("overlay") else { return };
-    let Ok(raw) = w.hwnd() else { return };
+    let Some(w) = app.get_webview_window("overlay") else {
+        crate::log::line("overlay: overlay window missing during init");
+        return;
+    };
+    let raw = match w.hwnd() {
+        Ok(raw) => raw,
+        Err(e) => {
+            crate::log::line(&format!("overlay: hwnd unavailable during init: {e}"));
+            return;
+        }
+    };
     let hwnd = HWND(raw.0);
-    // SAFETY: `hwnd` is a valid top-level overlay window owned by this process.
+    if hwnd.0.is_null() {
+        crate::log::line("overlay: null HWND during init");
+        return;
+    }
+    // SAFETY: `hwnd` is a non-null top-level overlay window owned by this process.
     unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetLastError(ERROR_SUCCESS);
+        let raw_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let get_err = if raw_ex == 0 { GetLastError().0 } else { 0 };
+        let ex = match check_window_long_ptr(raw_ex, get_err) {
+            Ok(ex) => ex,
+            Err(code) => {
+                crate::log::line(&format!("overlay: GetWindowLongPtrW in init failed (Win32 error {code})"));
+                return;
+            }
+        };
         let next = (ex | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize)
             & !(WS_EX_APPWINDOW.0 as isize);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-        let _ = SetWindowPos(
+        SetLastError(ERROR_SUCCESS);
+        let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        let set_err = if prev == 0 { GetLastError().0 } else { 0 };
+        if let Err(code) = check_window_long_ptr(prev, set_err) {
+            crate::log::line(&format!("overlay: SetWindowLongPtrW in init failed (Win32 error {code})"));
+            return;
+        }
+        if let Err(e) = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
             0,
@@ -66,7 +105,9 @@ pub fn init(app: &AppHandle) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        ) {
+            crate::log::line(&format!("overlay: SetWindowPos in init failed: {e}"));
+        }
     }
 }
 
@@ -110,11 +151,14 @@ pub fn set(app: &AppHandle, variant: Option<&str>) -> Result<(), String> {
             SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
         };
         let hwnd = HWND(w.hwnd().map_err(|e| e.to_string())?.0);
-        // SAFETY: `hwnd` is our overlay window; SW_SHOWNOACTIVATE + SWP_NOACTIVATE
+        if hwnd.0.is_null() {
+            return Err("overlay window handle is null".into());
+        }
+        // SAFETY: `hwnd` is our non-null overlay window; SW_SHOWNOACTIVATE + SWP_NOACTIVATE
         // displays it topmost without stealing foreground focus.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
+            if let Err(e) = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
                 0,
@@ -122,10 +166,26 @@ pub fn set(app: &AppHandle, variant: Option<&str>) -> Result<(), String> {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            ) {
+                crate::log::line(&format!("overlay: SetWindowPos in set failed: {e}"));
+                return Err(format!("overlay positioning failed: {e}"));
+            }
         }
         Ok(())
     }
     #[cfg(not(windows))]
     w.show().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_long_ptr_disambiguates_zero_returns_with_last_error() {
+        assert_eq!(check_window_long_ptr(0, 0), Ok(0));
+        assert_eq!(check_window_long_ptr(0, 1400), Err(1400));
+        assert_eq!(check_window_long_ptr(0x0800_0000, 0), Ok(0x0800_0000));
+        assert_eq!(check_window_long_ptr(0x0800_0000, 1400), Ok(0x0800_0000));
+    }
 }

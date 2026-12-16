@@ -190,6 +190,12 @@ struct HookThread {
 impl HookThread {
     fn start(language_hotkey: bool, focus: Option<Arc<FocusSnapshot>>) -> Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<u32, String>>();
+        // Set by `start` when it gives up waiting. The thread reports ready
+        // only while holding this lock, so a late start either is seen by the
+        // final check below or sees the flag and releases the hotkeys itself,
+        // instead of keeping them registered for nobody.
+        let abandoned = Arc::new(Mutex::new(false));
+        let gave_up = Arc::clone(&abandoned);
         let handle = thread::Builder::new()
             .name("talktype-win-hooks".into())
             .spawn(move || {
@@ -225,13 +231,26 @@ impl HookThread {
                 };
                 *hook_ctx().lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
 
-                let kb_hook =
-                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0) }.ok();
-                let mouse_hook =
-                    unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) }.ok();
+                let (kb_hook, kb_err) = match unsafe {
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0)
+                } {
+                    Ok(h) => (Some(h), None),
+                    Err(e) => (None, Some(e)),
+                };
+                let (mouse_hook, mouse_err) = match unsafe {
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0)
+                } {
+                    Ok(h) => (Some(h), None),
+                    Err(e) => (None, Some(e)),
+                };
 
-                if kb_hook.is_some() && mouse_hook.is_some() {
-                    let _ = ready_tx.send(Ok(tid));
+                let reported = kb_hook.is_some()
+                    && mouse_hook.is_some()
+                    && {
+                        let gave_up = gave_up.lock().unwrap_or_else(|e| e.into_inner());
+                        !*gave_up && ready_tx.send(Ok(tid)).is_ok()
+                    };
+                if reported {
                     // A timer message is handled only after every hook call
                     // already sent to this thread, so each one tells the queue
                     // that nothing older is still waiting here.
@@ -261,8 +280,13 @@ impl HookThread {
                     if timer != 0 {
                         let _ = unsafe { KillTimer(None, timer) };
                     }
-                } else {
-                    let _ = ready_tx.send(Err("cannot install Windows input hooks".into()));
+                } else if kb_hook.is_none() || mouse_hook.is_none() {
+                    let detail = kb_err
+                        .or(mouse_err)
+                        .map_or_else(|| "unknown error".into(), |e| e.to_string());
+                    let _ = ready_tx.send(Err(format!(
+                        "cannot install Windows input hooks: {detail}"
+                    )));
                 }
 
                 if let Some(h) = mouse_hook {
@@ -287,7 +311,20 @@ impl HookThread {
                 let _ = handle.join();
                 Err(e.into())
             }
-            Err(_) => Err("Windows hotkey thread timed out during startup".into()),
+            Err(_) => {
+                let mut gave_up = abandoned.lock().unwrap_or_else(|e| e.into_inner());
+                match ready_rx.try_recv() {
+                    Ok(Ok(tid)) => Ok(Self {
+                        tid,
+                        handle: Some(handle),
+                    }),
+                    Ok(Err(e)) => Err(e.into()),
+                    Err(_) => {
+                        *gave_up = true;
+                        Err("Windows hotkey thread timed out during startup".into())
+                    }
+                }
+            }
         }
     }
 }
@@ -615,6 +652,7 @@ fn send_shift_enter(hwnd: HWND) -> std::result::Result<(), String> {
 pub struct Windows {
     _hooks: HookThread,
     uia: Option<Uia>,
+    uia_error: Option<String>,
     self_priv: ProcessPrivilege,
     /// Last text typed into each editor (for inter-utterance spacing).
     typed: HashMap<u64, String>,
@@ -622,18 +660,22 @@ pub struct Windows {
 
 impl Windows {
     pub fn connect(language_hotkey: bool) -> Result<Self> {
-        let uia = Uia::connect().ok();
+        let (uia, uia_error) = match Uia::connect() {
+            Ok(uia) => (Some(uia), None),
+            Err(err) => (None, Some(err)),
+        };
         let hooks = HookThread::start(language_hotkey, uia.as_ref().map(Uia::snapshot))?;
         Ok(Self {
             _hooks: hooks,
             uia,
+            uia_error,
             self_priv: ProcessPrivilege::current(),
             typed: HashMap::new(),
         })
     }
 
-    pub fn has_uia(&self) -> bool {
-        self.uia.is_some()
+    pub fn uia_error(&self) -> Option<&str> {
+        self.uia_error.as_deref()
     }
 
     fn editor(&self) -> u64 {

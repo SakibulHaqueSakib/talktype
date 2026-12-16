@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { app, navigate, onAndroid, ROUTES, saveSettings, type Route } from "./lib/app.svelte";
+  import { app, dismissError, navigate, onAndroid, openLogs, retryDictation, ROUTES, saveSettings, type Route } from "./lib/app.svelte";
   import Icon from "./lib/Icon.svelte";
   import type { IconName } from "./lib/icons";
   import Logo from "./lib/Logo.svelte";
@@ -58,8 +58,43 @@
 <a class="skip" href="#main" onclick={(e) => { e.preventDefault(); document.getElementById("main")?.focus(); }}>Skip to content</a>
 <div class="sr-only" role="status" aria-live="polite">{app.toast}</div>
 
+{#snippet errorBanner()}
+  {#if app.error}
+    <div class="banner" class:error={app.error.kind !== "modelMissing"} role="alert">
+      <Icon name={app.error.kind === "micPermission" ? "microphoneSlash" : "warningFill"} size={24} />
+      <div class="body">
+        <strong>
+          {#if app.error.kind === "micPermission"}Microphone unavailable
+          {:else if app.error.kind === "modelMissing"}Language models missing
+          {:else}Dictation needs attention{/if}
+        </strong>
+        <span>{app.error.message}</span>
+        {#if app.error.kind === "micPermission" && app.platform.os === "windows"}
+          <span class="caption">Check Windows Settings → Privacy &amp; security → Microphone and allow desktop apps to access your microphone.</span>
+        {/if}
+        <div class="actions">
+          {#if app.error.kind === "modelMissing"}
+            <button class="btn primary" onclick={() => navigate("models")}>Open Models</button>
+          {:else}
+            <button class="btn primary" onclick={retryDictation}>Retry</button>
+          {/if}
+          {#if !onAndroid()}
+            <button class="btn" onclick={openLogs}><Icon name="external" size={16} />Open log folder</button>
+          {/if}
+          <button class="btn ghost" onclick={dismissError}>Dismiss</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+{/snippet}
+
 {#if app.route === "onboarding"}
-  <main id="main" tabindex="-1" class="onboard-main"><Onboarding /></main>
+  <main id="main" tabindex="-1" class="onboard-main">
+    <div class="onboard-col">
+      {@render errorBanner()}
+      <Onboarding />
+    </div>
+  </main>
 {:else}
   <div class="shell">
     <nav class="rail" aria-label="TalkType">
@@ -80,6 +115,7 @@
     </nav>
     <main id="main" tabindex="-1">
       <div class="page">
+        {@render errorBanner()}
         {#if app.route === "home"}<Home />
         {:else if app.route === "models"}<Models />
         {:else if app.route === "history"}<History />
@@ -117,6 +153,7 @@
   main { min-width: 0; outline: none; }
   .page { max-width: 760px; margin: 0 auto; padding: var(--space-6); display: flex; flex-direction: column; gap: var(--space-6); }
   .onboard-main { min-height: 100vh; display: flex; justify-content: center; padding: var(--space-6) var(--space-4); }
+  .onboard-col { width: min(640px, 100%); display: flex; flex-direction: column; gap: var(--space-4); align-self: flex-start; }
   .toast {
     position: fixed; left: 50%; bottom: var(--space-6); transform: translateX(-50%); max-width: calc(100vw - 32px);
     padding: var(--space-3) var(--space-4); background: var(--color-text-primary); color: var(--color-bg-surface);

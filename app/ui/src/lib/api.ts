@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { HistoryEntry, KeyboardState, LaunchArgs, ModelPack, ModelProgress, PlatformInfo, Settings, StorageInfo, Word } from "./types";
+import type { DictationSnapshot, HistoryEntry, KeyboardState, LaunchArgs, ModelPack, ModelProgress, PlatformInfo, Settings, StorageInfo, Word } from "./types";
 
 export const api = {
   launchArgs: () => invoke<LaunchArgs>("launch_args"),
@@ -21,12 +21,16 @@ export const api = {
   },
   modelsDelete: (pack: string) => invoke<void>("models_delete", { pack }),
   storageInfo: () => invoke<StorageInfo>("storage_info"),
+  dictationState: () => invoke<DictationSnapshot>("dictation_state"),
+  dictationRetry: () => invoke<void>("dictation_retry"),
+  dictationClearError: () => invoke<void>("dictation_clear_error"),
   dictationToggle: () => invoke<void>("dictation_toggle"),
   commandKey: (down: boolean) => invoke<void>("dictation_command_key", { down }),
   dictationUndo: (text: string) => invoke<void>("dictation_undo", { text }),
   overlayReady: () => invoke<void>("overlay_ready"),
   overlaySet: (variant: string | null) => invoke<void>("overlay_set", { variant }),
   openMain: (page: string | null) => invoke<void>("open_main_window", { page }),
+  openLogFolder: () => invoke<void>("open_log_folder"),
   /** Android only: state | openKeyboardSettings | showKeyboardPicker | askMic | openAppSettings | setSystemBars. */
   keyboard: (method: string, args?: object) => invoke<KeyboardState | null>("keyboard", { method, args }),
   quit: () => invoke<void>("quit_app"),

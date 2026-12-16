@@ -5,7 +5,7 @@ use std::ffi::c_int;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{self, NonNull};
 
-use crate::Result;
+use crate::{Error, Result};
 
 unsafe extern "C" {
     fn tt_load(config: *const c_char, error: *mut *mut c_char) -> *mut c_void;
@@ -29,10 +29,15 @@ unsafe extern "C" {
 }
 
 #[cfg(not(target_os = "android"))]
-fn opencc_failure(what: &str) -> String {
+fn opencc_failure(what: &str) -> Error {
     // SAFETY: opencc_error returns a C string owned by the library.
-    let why = unsafe { CStr::from_ptr(opencc_error()) };
-    format!("OpenCC {what}: {}", why.to_string_lossy())
+    let ptr = unsafe { opencc_error() };
+    let why = if ptr.is_null() {
+        std::borrow::Cow::Borrowed("unknown error")
+    } else {
+        unsafe { CStr::from_ptr(ptr) }.to_string_lossy()
+    };
+    Error::Script(format!("OpenCC {what}: {why}"))
 }
 
 /// Copy a string from the shim and free it.
@@ -55,15 +60,16 @@ unsafe impl Send for Model {}
 
 impl Model {
     pub fn load(config: &str) -> Result<Self> {
-        let config = CString::new(config).map_err(|_| "NUL in model config")?;
+        let config =
+            CString::new(config).map_err(|_| Error::Model("NUL in model config".into()))?;
         let mut error = ptr::null_mut();
         // SAFETY: a NUL-terminated config and a place for the error.
         let model = unsafe { tt_load(config.as_ptr(), &mut error) };
         NonNull::new(model).map(Self).ok_or_else(|| {
             // SAFETY: on failure the shim sets the error.
-            format!("cannot load the translation model: {}", unsafe {
+            Error::Model(format!("cannot load the translation model: {}", unsafe {
                 take(error)
-            })
+            }))
         })
     }
 
@@ -80,7 +86,9 @@ impl Model {
         };
         if out.is_null() {
             // SAFETY: on failure the shim sets the error.
-            return Err(format!("translation failed: {}", unsafe { take(error) }));
+            return Err(Error::Model(format!("translation failed: {}", unsafe {
+                take(error)
+            })));
         }
         // SAFETY: on success `out` is the shim's string.
         Ok(unsafe { take(out) })
@@ -112,7 +120,8 @@ mod opencc {
             let resolved = super::resolve_opencc_config(config);
             #[cfg(windows)]
             let config = resolved.as_deref().unwrap_or(config);
-            let name = CString::new(config).map_err(|_| "NUL in OpenCC config name")?;
+            let name = CString::new(config)
+                .map_err(|_| Error::Script("NUL in OpenCC config name".into()))?;
             // SAFETY: a NUL-terminated name.
             let handle = unsafe { opencc_open(name.as_ptr()) };
             // OpenCC reports failure as (opencc_t)-1.
@@ -157,7 +166,9 @@ pub struct OpenCc;
 #[cfg(target_os = "android")]
 impl OpenCc {
     pub fn open(config: &str) -> Result<Self> {
-        Err(format!("OpenCC ({config}) is not available on Android"))
+        Err(Error::Script(format!(
+            "OpenCC ({config}) is not available on Android"
+        )))
     }
 
     pub fn convert(&self, text: &str) -> Result<String> {

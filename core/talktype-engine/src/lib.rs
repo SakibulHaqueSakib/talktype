@@ -50,6 +50,82 @@ use wake::Wake;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Typed filesystem cause when loading a model file or pack, so callers can tell a missing
+/// download apart from a permissions or I/O failure without parsing formatted strings.
+#[derive(Debug)]
+pub enum ModelLoadError {
+    Missing {
+        path: PathBuf,
+        detail: Option<String>,
+    },
+    AccessDenied {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for ModelLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing {
+                path,
+                detail: Some(detail),
+            } => write!(f, "missing model file {} ({detail})", path.display()),
+            Self::Missing { path, detail: None } => {
+                write!(f, "missing model file {}", path.display())
+            }
+            Self::AccessDenied { path, source } => {
+                write!(f, "cannot access model file {}: {source}", path.display())
+            }
+            Self::Io { path, source } => {
+                write!(f, "cannot read model file {}: {source}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ModelLoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::AccessDenied { source, .. } | Self::Io { source, .. } => Some(source),
+            Self::Missing { .. } => None,
+        }
+    }
+}
+
+pub(crate) fn map_model_io(path: &Path, source: std::io::Error) -> Box<dyn std::error::Error> {
+    let err = match source.kind() {
+        std::io::ErrorKind::NotFound => ModelLoadError::Missing {
+            path: path.to_path_buf(),
+            detail: None,
+        },
+        std::io::ErrorKind::PermissionDenied => ModelLoadError::AccessDenied {
+            path: path.to_path_buf(),
+            source,
+        },
+        _ => ModelLoadError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+    };
+    Box::new(err)
+}
+
+pub(crate) fn check_model_file(path: &Path) -> Result<()> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(Box::new(ModelLoadError::Missing {
+            path: path.to_path_buf(),
+            detail: Some("not a regular file".into()),
+        })),
+        Err(source) => Err(map_model_io(path, source)),
+    }
+}
+
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const ASR_THREADS: i32 = asr::THREADS;
 pub const VAD_THREADS: i32 = vad::THREADS;
@@ -2374,5 +2450,44 @@ mod tests {
         // Main stream taking over clears speculative state.
         peek.mark_main();
         assert!(!peek.showing);
+    }
+
+    #[test]
+    fn check_model_file_separates_missing_from_access_denied() {
+        let base = std::env::temp_dir().join(format!(
+            "talktype-engine-model-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let missing = base.join("missing.onnx");
+        let err = check_model_file(&missing).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ModelLoadError>(),
+            Some(ModelLoadError::Missing { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = base.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            let file = locked.join("model.onnx");
+            std::fs::write(&file, b"x").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = check_model_file(&file).unwrap_err();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                matches!(
+                    err.downcast_ref::<ModelLoadError>(),
+                    Some(ModelLoadError::AccessDenied { .. })
+                ),
+                "{err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

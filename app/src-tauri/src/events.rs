@@ -89,4 +89,6 @@ pub enum DictationEvent {
         message: String,
         saved_text: Option<String>,
     },
+    /// Previous startup or model error resolved after the retried operation succeeded.
+    ErrorCleared,
 }
