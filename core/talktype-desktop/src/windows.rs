@@ -128,7 +128,9 @@ struct HookContext {
 impl HookContext {
     fn external_input(&self) {
         if let Some(uia) = &self.uia {
-            uia.lock().unwrap().external_input();
+            uia.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .external_input();
         }
     }
 }
@@ -173,10 +175,11 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
                         ctx.external_input();
                     }
                     let (editor, focus) = if is_rctrl {
-                        let (token, epoch) = ctx
-                            .uia
-                            .as_ref()
-                            .map_or((0, 0), |u| u.lock().unwrap().focus_at_key());
+                        let (token, epoch) = ctx.uia.as_ref().map_or((0, 0), |u| {
+                            u.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .focus_at_key()
+                        });
                         (
                             encode_editor(foreground_hwnd_u32(), token),
                             (epoch, native_focus()),
@@ -271,17 +274,25 @@ impl HookThread {
                     false
                 };
 
-                *hook_ctx().lock().unwrap() = Some(HookContext {
+                *hook_ctx().lock().unwrap_or_else(|e| e.into_inner()) = Some(HookContext {
                     tx: tx.clone(),
                     uia,
                     command: CommandKey::default(),
                     command_focus: None,
                 });
 
-                let kb_hook =
-                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0) }.ok();
-                let mouse_hook =
-                    unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) }.ok();
+                let (kb_hook, kb_err) = match unsafe {
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0)
+                } {
+                    Ok(h) => (Some(h), None),
+                    Err(e) => (None, Some(e)),
+                };
+                let (mouse_hook, mouse_err) = match unsafe {
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0)
+                } {
+                    Ok(h) => (Some(h), None),
+                    Err(e) => (None, Some(e)),
+                };
 
                 if kb_hook.is_some() && mouse_hook.is_some() {
                     let _ = ready_tx.send(Ok(tid));
@@ -304,7 +315,12 @@ impl HookThread {
                         }
                     }
                 } else {
-                    let _ = ready_tx.send(Err("cannot install Windows input hooks".into()));
+                    let detail = kb_err
+                        .or(mouse_err)
+                        .map_or_else(|| "unknown error".into(), |e| e.to_string());
+                    let _ = ready_tx.send(Err(format!(
+                        "cannot install Windows input hooks: {detail}"
+                    )));
                 }
 
                 if let Some(h) = mouse_hook {
@@ -313,7 +329,7 @@ impl HookThread {
                 if let Some(h) = kb_hook {
                     let _ = unsafe { UnhookWindowsHookEx(h) };
                 }
-                *hook_ctx().lock().unwrap() = None;
+                *hook_ctx().lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if lang_registered {
                     let _ = unsafe { UnregisterHotKey(None, HOTKEY_LANG_ID) };
                 }
@@ -658,6 +674,7 @@ fn send_shift_enter(hwnd: HWND) -> std::result::Result<(), String> {
 pub struct Windows {
     _hooks: HookThread,
     uia: Option<Uia>,
+    uia_error: Option<String>,
     self_priv: ProcessPrivilege,
     /// Last text typed into each editor (for inter-utterance spacing).
     typed: HashMap<u64, String>,
@@ -665,19 +682,23 @@ pub struct Windows {
 
 impl Windows {
     pub fn connect(language_hotkey: bool) -> Result<Self> {
-        let uia = Uia::connect().ok();
+        let (uia, uia_error) = match Uia::connect() {
+            Ok(uia) => (Some(uia), None),
+            Err(err) => (None, Some(err)),
+        };
         let uia_shared = uia.as_ref().map(Uia::shared);
         let hooks = HookThread::start(language_hotkey, uia_shared)?;
         Ok(Self {
             _hooks: hooks,
             uia,
+            uia_error,
             self_priv: ProcessPrivilege::current(),
             typed: HashMap::new(),
         })
     }
 
-    pub fn has_uia(&self) -> bool {
-        self.uia.is_some()
+    pub fn uia_error(&self) -> Option<&str> {
+        self.uia_error.as_deref()
     }
 
     fn editor(&self) -> u64 {

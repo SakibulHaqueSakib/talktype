@@ -2,7 +2,7 @@
   import { getVersion } from "@tauri-apps/api/app";
   import { onMount } from "svelte";
   import { api } from "../lib/api";
-  import { app, navigate, onAndroid, refreshHistory, saveSettings, toast } from "../lib/app.svelte";
+  import { app, navigate, onAndroid, openLogs, refreshHistory, saveSettings, toast } from "../lib/app.svelte";
   import Icon from "../lib/Icon.svelte";
   import type { Settings, ThemeSetting } from "../lib/types";
 
@@ -160,6 +160,12 @@
   <div class="rows">
     <div class="row"><span class="grow">TalkType <span class="mono caption">{#if version}{version} · {/if}{onAndroid() ? "Android" : "desktop shell"}</span></span><button class="btn" onclick={() => navigate("onboarding/1")}>Run setup again</button></div>
     <div class="row"><div class="grow"><span>Data folder</span><span class="caption mono wrap">{app.platform.dataDir}</span></div></div>
+    {#if !onAndroid()}
+    <div class="row">
+      <div class="grow"><span>Diagnostic log</span><span class="caption mono wrap">{app.platform.logDir}</span></div>
+      <button class="btn" onclick={openLogs}><Icon name="external" size={16} />Open log folder</button>
+    </div>
+    {/if}
   </div>
   <details class="card lic">
     <summary>Open-source licences</summary>

@@ -372,10 +372,11 @@ pub fn serve(
         listener,
         "Right Ctrl commands are unavailable on this route. Use the command button in the app.",
     );
-    if !route.has_uia() {
-        note(
+    if let Some(err) = route.uia_error() {
+        error(
             listener,
-            "no UI Automation connection: dictation needs it to check for password fields",
+            Fault::Other,
+            format!("UI Automation is unavailable ({err}): dictation needs it to check for password fields"),
         );
     }
     serve_on(setup, models, route, control, quit, listener)

@@ -49,16 +49,29 @@ pub fn init(app: &AppHandle) {
         WS_EX_TOOLWINDOW,
     };
 
-    let Some(w) = app.get_webview_window("overlay") else { return };
-    let Ok(raw) = w.hwnd() else { return };
+    let Some(w) = app.get_webview_window("overlay") else {
+        crate::log::line("overlay: overlay window missing during init");
+        return;
+    };
+    let raw = match w.hwnd() {
+        Ok(raw) => raw,
+        Err(e) => {
+            crate::log::line(&format!("overlay: hwnd unavailable during init: {e}"));
+            return;
+        }
+    };
     let hwnd = HWND(raw.0);
-    // SAFETY: `hwnd` is a valid top-level overlay window owned by this process.
+    if hwnd.0.is_null() {
+        crate::log::line("overlay: null HWND during init");
+        return;
+    }
+    // SAFETY: `hwnd` is a non-null top-level overlay window owned by this process.
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next = (ex | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize)
             & !(WS_EX_APPWINDOW.0 as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-        let _ = SetWindowPos(
+        if let Err(e) = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
             0,
@@ -66,7 +79,9 @@ pub fn init(app: &AppHandle) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        ) {
+            crate::log::line(&format!("overlay: SetWindowPos in init failed: {e}"));
+        }
     }
 }
 
@@ -110,11 +125,14 @@ pub fn set(app: &AppHandle, variant: Option<&str>) -> Result<(), String> {
             SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
         };
         let hwnd = HWND(w.hwnd().map_err(|e| e.to_string())?.0);
-        // SAFETY: `hwnd` is our overlay window; SW_SHOWNOACTIVATE + SWP_NOACTIVATE
+        if hwnd.0.is_null() {
+            return Err("overlay window handle is null".into());
+        }
+        // SAFETY: `hwnd` is our non-null overlay window; SW_SHOWNOACTIVATE + SWP_NOACTIVATE
         // displays it topmost without stealing foreground focus.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
+            if let Err(e) = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
                 0,
@@ -122,7 +140,9 @@ pub fn set(app: &AppHandle, variant: Option<&str>) -> Result<(), String> {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            ) {
+                crate::log::line(&format!("overlay: SetWindowPos in set failed: {e}"));
+            }
         }
         Ok(())
     }

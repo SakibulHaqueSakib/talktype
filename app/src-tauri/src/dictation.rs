@@ -62,6 +62,35 @@ fn options(s: &Settings) -> (Options, Key, View) {
     (o, key, view)
 }
 
+fn classify_startup_error(err: &str) -> (Fault, String) {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("missing model")
+        || lower.contains("missing translation model")
+        || lower.contains("missing wake model")
+    {
+        return (
+            Fault::ModelMissing,
+            "Required language models are missing. Open Models to download them.".into(),
+        );
+    }
+    if lower.contains("cannot register ctrl+shift+space") {
+        return (
+            Fault::Other,
+            "Couldn't register Ctrl+Shift+Space — another app or keyboard switcher may already use it.".into(),
+        );
+    }
+    if lower.contains("cannot register ctrl+shift+l") {
+        return (
+            Fault::Other,
+            "Couldn't register Ctrl+Shift+L — another app may already use it.".into(),
+        );
+    }
+    if lower.contains("cannot open the microphone") || lower.contains("no default input device") {
+        return (Fault::Mic, format!("Microphone unavailable: {err}"));
+    }
+    (Fault::Other, format!("Dictation is not available: {err}"))
+}
+
 /// Start the service. Models load on its thread: the overlay shows "Loading…" meanwhile.
 pub fn start(app: &AppHandle, paths: &Paths, s: &Settings, feed: Option<String>) -> Dictation {
     let (o, key, view) = options(s);
@@ -73,24 +102,35 @@ pub fn start(app: &AppHandle, paths: &Paths, s: &Settings, feed: Option<String>)
     let (models, flag) = (paths.models.clone(), quit.clone());
     let button = CommandButton::default();
     let service_button = button.clone();
+    let err_app = app.clone();
     let spawned = std::thread::Builder::new().name("dictation".into()).spawn(move || {
         let mut options = o;
         while !flag.load(Ordering::Relaxed) {
-            let feed = feed.as_ref().and_then(|path| Feed::open(path.into()).map_err(|e| eprintln!("talktype: --test-feed: {e}")).ok());
+            let feed = feed.as_ref().and_then(|path| {
+                Feed::open(path.into()).map_err(|e| crate::log::line(&format!("talktype: --test-feed: {e}"))).ok()
+            });
             let setup = Setup { options, models: &models, asr_dir: None, feed, language_hotkey: false, command_button: Some(service_button.clone()) };
             match serve(setup, Some(&rx), &flag, &listener) {
                 Ok(()) => return,
                 Err(e) => {
+                    let raw = e.to_string();
+                    crate::log::line(&format!("talktype: startup failed: {raw}"));
+                    let (fault, message) = classify_startup_error(&raw);
                     listener(Status::State(State::Idle));
-                    listener(Status::Error { fault: Fault::Other, message: format!("Dictation is not available: {e}") });
+                    listener(Status::Error { fault, message });
                 }
             }
-            // A fresh install can start with an empty models folder. Keep
-            // receiving configuration so downloads can make dictation ready.
+            // A fresh install, missing model, or hotkey conflict can be resolved while running.
+            // Retry when configuration changes or when the user asks to start dictation again.
             loop {
                 match rx.recv_timeout(std::time::Duration::from_millis(250)) {
                     Ok(Control::Configure(next)) => {
                         options = next;
+                        crate::log::line("talktype: retrying dictation after configuration change");
+                        break;
+                    }
+                    Ok(Control::Toggle(_) | Control::Start(_)) => {
+                        crate::log::line("talktype: retrying dictation after user request");
                         break;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -101,7 +141,9 @@ pub fn start(app: &AppHandle, paths: &Paths, s: &Settings, feed: Option<String>)
         }
     });
     if let Err(e) = spawned {
-        eprintln!("talktype: cannot start the dictation thread: {e}");
+        let msg = format!("Couldn't start the dictation service: {e}");
+        crate::log::line(&format!("talktype: cannot start the dictation thread: {e}"));
+        crate::emit(&err_app, E::Error { kind: ErrorKind::Other, message: msg, saved_text: None });
     }
     Dictation { tx, quit, applied: Mutex::new(key), button, view }
 }
@@ -130,10 +172,10 @@ impl Dictation {
 
     fn configure(&self, s: &Settings, reload: bool) {
         let (o, key, view) = options(s);
-        let mut applied = self.applied.lock().unwrap();
+        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
         if reload || *applied != key {
             *applied = key;
-            *self.view.lock().unwrap() = view;
+            *self.view.lock().unwrap_or_else(|e| e.into_inner()) = view;
             let _ = self.tx.send(Control::Configure(o));
         }
     }
@@ -171,11 +213,12 @@ impl Mapper {
     }
 
     fn handle(&self, status: Status) {
-        let view = self.view.lock().unwrap().clone();
-        let mut inner = self.inner.lock().unwrap();
+        let view = self.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let lang = view.src.clone();
         match status {
             Status::State(State::Loading(name)) => {
+                crate::log::line(&format!("talktype: loading {name} model"));
                 self.emit(E::State { state: S::Loading { message: format!("Loading {name} model…") } });
             }
             Status::State(State::Idle) => {
@@ -250,7 +293,7 @@ impl Mapper {
                 });
             }
             Status::TranslationFailed { error, source } => {
-                eprintln!("talktype: translation failed: {error}");
+                crate::log::line(&format!("talktype: translation failed: {error}"));
                 self.error(ErrorKind::DeliveryFailed, "Couldn't translate that. The original is saved.", Some(source));
             }
             Status::Heard(text) => self.emit(E::State { state: S::Command { text } }),
@@ -260,7 +303,7 @@ impl Mapper {
             Status::LineBreak => self.emit(E::CommandResult { result: C::Executed { name: "New line".into() } }),
             Status::Stopped => self.emit(E::CommandResult { result: C::Executed { name: "Stop listening".into() } }),
             Status::Refused(reason) | Status::CommandCancelled(reason) => {
-                eprintln!("talktype: {reason}");
+                crate::log::line(&format!("talktype: {reason}"));
                 self.emit(E::CommandResult { result: C::Refused { reason } });
             }
             Status::NotTyped(text) => {
@@ -270,7 +313,7 @@ impl Mapper {
                 self.error(ErrorKind::DeliveryFailed, "Couldn't type that. It is saved so you can copy it.", Some(text));
             }
             Status::Error { fault, message } => {
-                eprintln!("talktype: {message}");
+                crate::log::line(&format!("talktype: error ({fault:?}): {message}"));
                 let kind = match fault {
                     // Followed by `NotTyped` with the text.
                     Fault::Delivery => return,
@@ -283,7 +326,7 @@ impl Mapper {
             Status::ConfirmPending(text) => {
                 self.emit(E::CommandResult { result: C::Confirm { text } });
             }
-            Status::Note(text) => eprintln!("talktype: {text}"),
+            Status::Note(text) => crate::log::line(&format!("talktype: {text}")),
         }
     }
 
@@ -312,7 +355,31 @@ impl Mapper {
             ..HistoryEntry::default()
         };
         if let Err(err) = store::history_add(&self.paths, entry) {
-            eprintln!("talktype: history not saved: {err}");
+            crate::log::line(&format!("talktype: history not saved: {err}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_startup_failures_into_ui_faults() {
+        assert_eq!(
+            classify_startup_error("missing model file /tmp/tokens.txt").0,
+            Fault::ModelMissing
+        );
+        let (fault, msg) = classify_startup_error("cannot register Ctrl+Shift+Space (already taken?): 0x80070581");
+        assert_eq!(fault, Fault::Other);
+        assert!(msg.contains("Ctrl+Shift+Space"));
+        assert_eq!(
+            classify_startup_error("no default input device").0,
+            Fault::Mic
+        );
+        assert_eq!(
+            classify_startup_error("can't type here: this IBus route requires a GNOME Wayland session").0,
+            Fault::Other
+        );
     }
 }

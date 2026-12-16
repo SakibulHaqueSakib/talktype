@@ -5,6 +5,7 @@ mod demo;
 #[cfg(any(target_os = "linux", windows))]
 mod dictation;
 mod events;
+mod log;
 mod overlay;
 mod store;
 #[cfg(target_os = "android")]
@@ -58,9 +59,21 @@ impl LaunchArgs {
     }
 }
 
-#[derive(Default)]
 struct Session {
-    listening: bool,
+    state: SessionState,
+    last_error: Option<DictationEvent>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self { state: SessionState::Idle, last_error: None }
+    }
+}
+
+impl Session {
+    fn listening(&self) -> bool {
+        !matches!(self.state, SessionState::Idle)
+    }
 }
 
 /// No dictation engine off Linux/Windows yet: the window, tray and overlay run on the placeholders.
@@ -73,6 +86,7 @@ mod dictation {
         pub fn undo(&self) {}
         pub fn quit(&self) {}
         pub fn settings_changed(&self, _: &crate::store::Settings) {}
+        pub fn models_changed(&self, _: &crate::store::Settings) {}
     }
 }
 
@@ -89,10 +103,22 @@ struct Ctx {
 pub fn emit(app: &AppHandle, ev: DictationEvent) {
     match &ev {
         DictationEvent::State { state } => {
-            app.state::<Ctx>().session.lock().unwrap().listening = !matches!(state, SessionState::Idle);
+            {
+                let ctx = app.state::<Ctx>();
+                let mut s = ctx.session.lock().unwrap_or_else(|e| e.into_inner());
+                s.state = state.clone();
+                if matches!(state, SessionState::Listening { .. } | SessionState::Loading { .. }) {
+                    s.last_error = None;
+                }
+            }
             tray::on_session(app, state);
         }
-        DictationEvent::Error { kind, .. } => tray::on_error(app, *kind),
+        DictationEvent::Error { kind, .. } => {
+            if *kind != events::ErrorKind::DeliveryFailed {
+                app.state::<Ctx>().session.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(ev.clone());
+            }
+            tray::on_error(app, *kind);
+        }
         _ => {}
     }
     // Testing (end-to-end): every event as a JSON line in this file.
@@ -122,7 +148,7 @@ pub fn set_mode(app: &AppHandle, mode: &str) {
     let mut s = store::settings_get(&ctx.paths);
     s.mode = mode.into();
     if let Ok(s) = store::settings_set(&ctx.paths, s) {
-        if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
+        if let Some(d) = ctx.dictation.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             d.settings_changed(&s);
         }
         tray::on_mode(app, &s.mode);
@@ -133,11 +159,11 @@ pub fn set_mode(app: &AppHandle, mode: &str) {
 /// Start or stop dictation: the engine's, or in `--demo` a placeholder that only flips the events.
 pub fn toggle_dictation(app: &AppHandle) {
     let ctx = app.state::<Ctx>();
-    if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
+    if let Some(d) = ctx.dictation.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         d.toggle();
         return;
     }
-    let listening = ctx.session.lock().unwrap().listening;
+    let listening = ctx.session.lock().unwrap_or_else(|e| e.into_inner()).listening();
     if listening {
         emit(app, DictationEvent::State { state: SessionState::Finishing });
         emit(app, DictationEvent::State { state: SessionState::Idle });
@@ -166,7 +192,28 @@ struct PlatformInfo {
     desktop: String,
     data_dir: String,
     models_dir: String,
+    log_dir: String,
     default_mandarin_script: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DictationSnapshot {
+    state: SessionState,
+    error: Option<DictationEvent>,
+}
+
+pub fn quit(app: &AppHandle) {
+    if let Some(d) = app.state::<Ctx>().dictation.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        d.quit();
+    }
+    app.exit(0);
+}
+
+#[cfg(desktop)]
+pub fn open_log_folder_for(app: &AppHandle) -> Result<(), String> {
+    let dir = app.state::<Ctx>().paths.data.join("logs");
+    log::open_folder(&dir)
 }
 
 #[tauri::command]
@@ -198,7 +245,33 @@ fn platform_info(ctx: State<Ctx>) -> PlatformInfo {
         desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
         data_dir: ctx.paths.data.to_string_lossy().into_owned(),
         models_dir: ctx.paths.models.to_string_lossy().into_owned(),
+        log_dir: ctx.paths.data.join("logs").to_string_lossy().into_owned(),
     }
+}
+
+#[tauri::command]
+fn dictation_state(ctx: State<Ctx>) -> DictationSnapshot {
+    let s = ctx.session.lock().unwrap_or_else(|e| e.into_inner());
+    DictationSnapshot { state: s.state.clone(), error: s.last_error.clone() }
+}
+
+#[tauri::command]
+fn dictation_retry(ctx: State<Ctx>) {
+    ctx.session.lock().unwrap_or_else(|e| e.into_inner()).last_error = None;
+    let settings = store::settings_get(&ctx.paths);
+    if let Some(d) = ctx.dictation.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        d.models_changed(&settings);
+    }
+}
+
+#[tauri::command]
+fn dictation_clear_error(ctx: State<Ctx>) {
+    ctx.session.lock().unwrap_or_else(|e| e.into_inner()).last_error = None;
+}
+
+#[tauri::command]
+fn open_log_folder(ctx: State<Ctx>) -> Result<(), String> {
+    log::open_folder(&ctx.paths.data.join("logs"))
 }
 
 #[tauri::command]
@@ -209,7 +282,7 @@ fn settings_get(ctx: State<Ctx>) -> Settings {
 #[tauri::command]
 fn settings_set(app: AppHandle, ctx: State<Ctx>, settings: Settings) -> Result<Settings, String> {
     let s = store::settings_set(&ctx.paths, settings)?;
-    if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
+    if let Some(d) = ctx.dictation.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         d.settings_changed(&s);
     }
     #[cfg(desktop)]
@@ -306,7 +379,7 @@ async fn models_download(
         #[cfg(any(target_os = "linux", windows))]
         {
             let ctx = app.state::<Ctx>();
-            if let Some(dictation) = ctx.dictation.lock().unwrap().as_ref() {
+            if let Some(dictation) = ctx.dictation.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 dictation.models_changed(&store::settings_get(&paths));
             }
         }
@@ -334,8 +407,8 @@ async fn models_delete(app: AppHandle, pack: String) -> Result<(), String> {
     let ctx = app.state::<Ctx>();
     let paths = ctx.paths.clone();
     #[cfg(any(target_os = "linux", windows))]
-    if ctx.dictation.lock().unwrap().is_some() {
-        if ctx.session.lock().unwrap().listening {
+    if ctx.dictation.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if ctx.session.lock().unwrap_or_else(|e| e.into_inner()).listening() {
             return Err("Stop dictation before deleting model packs.".into());
         }
         let settings = store::settings_get(&paths);
@@ -360,11 +433,11 @@ fn dictation_toggle(app: AppHandle) {
 /// The overlay's HOLD CMD button (Right Ctrl is read by the engine itself).
 #[tauri::command]
 fn dictation_command_key(app: AppHandle, ctx: State<Ctx>, down: bool) {
-    if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
+    if let Some(d) = ctx.dictation.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         d.command_key(down);
         return;
     }
-    if !ctx.session.lock().unwrap().listening {
+    if !ctx.session.lock().unwrap_or_else(|e| e.into_inner()).listening() {
         return;
     }
     if down {
@@ -389,7 +462,7 @@ fn dictation_command_key(app: AppHandle, ctx: State<Ctx>, down: bool) {
 /// The overlay's Undo button after a verified erase.
 #[tauri::command]
 fn dictation_undo(app: AppHandle, ctx: State<Ctx>, text: String) {
-    if let Some(d) = ctx.dictation.lock().unwrap().as_ref() {
+    if let Some(d) = ctx.dictation.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         d.undo();
         return;
     }
@@ -399,7 +472,7 @@ fn dictation_undo(app: AppHandle, ctx: State<Ctx>, text: String) {
 /// The overlay UI calls this once it is listening; the demo starts then.
 #[tauri::command]
 fn overlay_ready(app: AppHandle, ctx: State<Ctx>) {
-    let mut started = ctx.demo_started.lock().unwrap();
+    let mut started = ctx.demo_started.lock().unwrap_or_else(|e| e.into_inner());
     if !*started && (ctx.args.demo || ctx.args.demo_state.is_some()) {
         *started = true;
         demo::start(app.clone(), ctx.args.demo, ctx.args.demo_state.clone());
@@ -427,10 +500,7 @@ fn keyboard(app: AppHandle, method: String, args: Option<serde_json::Value>) -> 
 }
 #[tauri::command]
 fn quit_app(app: AppHandle) {
-    if let Some(d) = app.state::<Ctx>().dictation.lock().unwrap().as_ref() {
-        d.quit();
-    }
-    app.exit(0);
+    quit(&app);
 }
 
 fn data_paths(app: &tauri::App) -> Paths {
@@ -466,11 +536,13 @@ fn model_fallback() -> Option<&'static std::path::Path> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    log::set_dir(log::default_log_dir());
+    log::install_panic_hook();
     let args = LaunchArgs::parse();
     let builder = tauri::Builder::default();
     #[cfg(target_os = "android")]
     let builder = builder.plugin(keyboard_android::plugin());
-    builder
+    let run_res = builder
         .manage(tray::TrayState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             launch_args,
@@ -490,12 +562,16 @@ pub fn run() {
             models_download,
             models_delete,
             storage_info,
+            dictation_state,
+            dictation_retry,
+            dictation_clear_error,
             dictation_toggle,
             dictation_command_key,
             dictation_undo,
             overlay_ready,
             overlay_set,
             open_main_window,
+            open_log_folder,
             keyboard,
             quit_app,
         ])
@@ -508,6 +584,15 @@ pub fn run() {
                 }
             }
             let paths = data_paths(app);
+            log::set_dir(paths.data.join("logs"));
+            log::line(&format!(
+                "talktype {} starting on {} (data={}, models={}, bundled={})",
+                app.package_info().version,
+                std::env::consts::OS,
+                paths.data.display(),
+                paths.models.display(),
+                model_fallback().map_or_else(|| "none".into(), |p| p.display().to_string()),
+            ));
             let settings = store::settings_get(&paths);
             let hide_main = args.hide_main;
             let test_feed = args.test_feed.clone();
@@ -521,15 +606,17 @@ pub fn run() {
                 dictation: Mutex::new(None),
             });
             let handle = app.handle().clone();
-            // After `manage`: the engine's thread emits events (and so reads `Ctx`) at once.
+            overlay::init(&handle);
+            let tray_ok = tray::init(&handle, &settings.mode);
+            log::line(&format!("talktype: tray_ok={tray_ok} engine_wanted={engine_wanted}"));
+            // After `manage`, `overlay::init`, and `tray::init`: the engine's thread emits events at once.
             #[cfg(any(target_os = "linux", windows))]
             if engine_wanted {
-                *app.state::<Ctx>().dictation.lock().unwrap() = Some(dictation::start(&handle, &engine_paths, &settings, test_feed));
+                *app.state::<Ctx>().dictation.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(dictation::start(&handle, &engine_paths, &settings, test_feed));
             }
             #[cfg(not(any(target_os = "linux", windows)))]
             let _ = (engine_wanted, engine_paths, test_feed);
-            overlay::init(&handle);
-            let tray_ok = tray::init(&handle, &settings.mode);
             if let Some(main) = app.get_webview_window("main") {
                 #[cfg(desktop)]
                 let _ = main.set_zoom(settings.ui_zoom);
@@ -548,6 +635,9 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running TalkType");
+        .run(tauri::generate_context!());
+    if let Err(e) = run_res {
+        log::line(&format!("talktype: fatal error while running app: {e}"));
+        panic!("error while running TalkType: {e}");
+    }
 }

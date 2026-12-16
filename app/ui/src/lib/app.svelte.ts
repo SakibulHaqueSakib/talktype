@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { applyTheme } from "./theme";
-import type { DictationEvent, HistoryEntry, KeyboardState, LaunchArgs, ModelPack, ModelProgress, PlatformInfo, SessionState, Settings, StorageInfo, Word } from "./types";
+import type { DictationEvent, ErrorKind, HistoryEntry, KeyboardState, LaunchArgs, ModelPack, ModelProgress, PlatformInfo, SessionState, Settings, StorageInfo, Word } from "./types";
 
 export const ROUTES = ["home", "models", "history", "words", "settings"] as const;
 export type Route = (typeof ROUTES)[number] | "onboarding";
@@ -16,9 +16,11 @@ export const app = $state({
   modelOperation: null as { id: string; progress: ModelProgress | null; deleting: boolean } | null,
   modelError: "",
   storage: { freeBytes: null, totalBytes: null } as StorageInfo,
-  platform: { os: "", session: "other", desktop: "", dataDir: "", modelsDir: "", defaultMandarinScript: "traditional" } as PlatformInfo,
+  platform: { os: "", session: "other", desktop: "", dataDir: "", modelsDir: "", logDir: "", defaultMandarinScript: "traditional" } as PlatformInfo,
   launch: { demo: false, demoState: null, page: null, hideMain: false } as LaunchArgs,
   session: { kind: "idle" } as SessionState,
+  /** Startup, hotkey, microphone, or model error surfaced from the dictation service. */
+  error: null as { kind: ErrorKind; message: string } | null,
   /** Text a target window rejected, kept for Copy (plan-ui §4.2 rescue). */
   rescue: null as string | null,
   kb: { enabled: false, selected: false, mic: false } as KeyboardState,
@@ -148,9 +150,32 @@ export async function deleteModels(id: string) {
 function onDictation(e: DictationEvent) {
   if (e.type === "state") {
     app.session = e.state;
+    if (e.state.kind === "listening" || e.state.kind === "loading") app.error = null;
     if (e.state.kind === "listening") app.rescue = null;
-  } else if (e.type === "error" && e.kind === "deliveryFailed") {
-    app.rescue = e.savedText ?? e.message;
+  } else if (e.type === "error") {
+    if (e.kind === "deliveryFailed") {
+      app.rescue = e.savedText ?? e.message;
+    } else {
+      app.error = { kind: e.kind, message: e.message };
+    }
+  }
+}
+
+export async function dismissError() {
+  app.error = null;
+  await api.dictationClearError();
+}
+
+export async function retryDictation() {
+  app.error = null;
+  await api.dictationRetry();
+}
+
+export async function openLogs() {
+  try {
+    await api.openLogFolder();
+  } catch (error) {
+    toast(String(error));
   }
 }
 
@@ -178,6 +203,9 @@ export async function init() {
   await listen<DictationEvent>("dictation", (ev) => onDictation(ev.payload));
   await listen<Settings>("settings-changed", (ev) => sync(ev.payload));
   await listen<string>("navigate", (ev) => navigate(ev.payload));
+  const current = await api.dictationState();
+  app.session = current.state;
+  if (current.error) onDictation(current.error);
   // Live-region text is set only on stop, command result or refusal/error (plan-ui §7.5): no speech into an open mic.
   app.ready = true;
 }

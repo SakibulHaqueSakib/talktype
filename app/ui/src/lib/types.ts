@@ -120,7 +120,13 @@ export interface PlatformInfo {
   desktop: string;
   dataDir: string;
   modelsDir: string;
+  logDir: string;
   defaultMandarinScript: "simplified" | "traditional";
+}
+
+export interface DictationSnapshot {
+  state: SessionState;
+  error: Extract<DictationEvent, { type: "error" }> | null;
 }
 
 export interface LaunchArgs {

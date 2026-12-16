@@ -145,7 +145,7 @@ pub fn start(app: AppHandle, demo: bool, state: Option<String>) {
     std::thread::spawn(move || {
         if let Some(name) = state {
             let Some(events) = hold(&name) else {
-                eprintln!("unknown --demo-state {name}; one of {STATE_NAMES:?}");
+                crate::log::line(&format!("unknown --demo-state {name}; one of {STATE_NAMES:?}"));
                 return;
             };
             LEVEL_MODE.store(2, Ordering::Relaxed);

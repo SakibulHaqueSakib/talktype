@@ -211,7 +211,8 @@
     (async () => {
       settings = await api.settingsGet();
       applyTheme(settings.theme);
-      hold = (await api.launchArgs()).demoState !== null;
+      const launch = await api.launchArgs();
+      hold = launch.demoState !== null;
       unlisten.push(await listen<DictationEvent>("dictation", (e) => onEvent(e.payload)));
       unlisten.push(
         await listen<Settings>("settings-changed", (e) => {
@@ -220,6 +221,11 @@
         }),
       );
       await api.overlayReady();
+      if (!launch.demo && !hold) {
+        const snap = await api.dictationState();
+        if (snap.state.kind !== "idle") onEvent({ type: "state", state: snap.state });
+        if (snap.error) onEvent(snap.error);
+      }
     })();
     return () => unlisten.forEach((u) => u());
   });
