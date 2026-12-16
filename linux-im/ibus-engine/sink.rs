@@ -9,7 +9,7 @@ use talktype_core::{Key, SinkAck, TextOp, TextOpKind, commands::is_grapheme_boun
 use talktype_engine::{Sink, UNSUPPORTED};
 
 use crate::{
-    Result, Route,
+    CommandHold, Result, Route,
     a11y::{A11y, CHANGED, IbusPosition},
     x11::{Hotkey, KeyEvent},
 };
@@ -106,6 +106,8 @@ pub(crate) struct Ibus {
     recording: Option<u64>,
     owned: Option<Owned>,
     a11y: Option<A11y>,
+    /// Kept across batches with no dictation: the hold may have begun before.
+    hold: CommandHold,
 }
 
 impl Ibus {
@@ -122,6 +124,7 @@ impl Ibus {
             recording: None,
             owned: None,
             a11y: None,
+            hold: CommandHold::default(),
         })
     }
 
@@ -458,9 +461,9 @@ impl Route for Ibus {
             let at = now.checked_sub(age).unwrap_or(now);
             keys.push(match event.kind {
                 1 if self.context().editor == event.editor => {
-                    KeyEvent::Hotkey(Hotkey::ToggleIn(event.editor))
+                    KeyEvent::Hotkey(Hotkey::ToggleIn(event.editor), at)
                 }
-                2 if self.focused() == event.editor => KeyEvent::Hotkey(Hotkey::NextLanguage),
+                2 if self.focused() == event.editor => KeyEvent::Hotkey(Hotkey::NextLanguage, at),
                 3 => KeyEvent::CmdDown(at, event.editor),
                 4 | 5 => KeyEvent::CmdUp {
                     used: event.kind == 5,
@@ -471,7 +474,12 @@ impl Route for Ibus {
                 _ => continue,
             });
         }
+        self.hold.observe(&keys);
         Ok(keys)
+    }
+
+    fn commands_held(&self) -> bool {
+        self.hold.held()
     }
 
     fn start_editor(&mut self, requested: Option<u64>) -> std::result::Result<u64, &'static str> {

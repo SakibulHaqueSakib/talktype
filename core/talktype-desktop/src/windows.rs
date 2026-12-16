@@ -290,10 +290,14 @@ impl HookThread {
                         if msg.message == WM_HOTKEY {
                             match msg.wParam.0 as i32 {
                                 HOTKEY_TOGGLE_ID => {
-                                    let _ = tx.send(KeyEvent::Hotkey(Hotkey::Toggle));
+                                    let _ =
+                                        tx.send(KeyEvent::Hotkey(Hotkey::Toggle, Instant::now()));
                                 }
                                 HOTKEY_LANG_ID => {
-                                    let _ = tx.send(KeyEvent::Hotkey(Hotkey::NextLanguage));
+                                    let _ = tx.send(KeyEvent::Hotkey(
+                                        Hotkey::NextLanguage,
+                                        Instant::now(),
+                                    ));
                                 }
                                 _ => {}
                             }
@@ -697,7 +701,7 @@ impl Windows {
         {
             keys.push(cancel);
         }
-        if keys.iter().any(|k| matches!(k, KeyEvent::Hotkey(_))) {
+        if keys.iter().any(|k| matches!(k, KeyEvent::Hotkey(..))) {
             let _ = wait_released();
         }
         keys

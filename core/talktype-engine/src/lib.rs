@@ -882,6 +882,44 @@ impl<'a> Session<'a> {
         self.timeline = timeline;
     }
 
+    /// Apply a command edge after the desktop has reconciled its input sources.
+    pub fn placed_edge(&mut self, sink: &mut impl Sink, mark: Mark) {
+        Driver {
+            session: self,
+            sink,
+        }
+        .mark(mark);
+    }
+
+    /// Reset the live hypothesis and cancel any hold when capture has a hole
+    /// or its edges cannot be placed. Earlier acknowledged text stays owned.
+    pub fn discard_input(&mut self, sink: &mut impl Sink, reason: &str) {
+        if let Some(command) = &mut self.command {
+            command.audio.clear();
+            command.pre_roll.clear();
+            command.cancelled = Some("command timing could not be resolved");
+        }
+        self.audio.clear();
+        let capture = self.policy.capture();
+        let op = self.policy.handle(Event::Hypothesis(capture, Vec::new()));
+        self.deliver(sink, op);
+        let op = self.policy.handle(Event::Endpoint(capture.generation));
+        self.deliver(sink, op);
+        self.new_utterance();
+        self.gate = self.models.vad.as_ref().map(Gate::new);
+        self.reset_level();
+        self.emit(Status::CommandCancelled(reason.into()));
+        self.emit(Status::State(State::Listening));
+    }
+
+    /// Deliver pre-hold text only after the desktop has observed both
+    /// controls up. The cancelled command's audio was already discarded.
+    pub fn resume_input(&mut self, sink: &mut impl Sink) {
+        if let Some(command) = self.command.take() {
+            self.deliver(sink, command.held);
+        }
+    }
+
     /// Hand audio to the parser while the command key is held, else to
     /// dictation.
     fn route(&mut self, sink: &mut impl Sink, samples: Vec<f32>) {
@@ -1108,6 +1146,28 @@ impl<'a> Session<'a> {
         self.finish(sink, last, lost, Event::Stop);
     }
 
+    /// Save pending speech for Copy when capture ends with modifiers held
+    /// or its input ordering is unknown. Avoid sending keys into the editor.
+    pub fn stop_without_typing(self, sink: &impl Sink) {
+        struct SaveForCopy<'a, S>(&'a S);
+
+        impl<S: Sink> Sink for SaveForCopy<'_, S> {
+            fn focused(&self) -> u64 {
+                self.0.focused()
+            }
+
+            fn typed_before(&self, editor: u64) -> &str {
+                self.0.typed_before(editor)
+            }
+
+            fn type_text(&mut self, _: u64, _: &str) -> std::result::Result<(), (usize, String)> {
+                Err((0, "capture ended with unresolved command input".into()))
+            }
+        }
+
+        self.stop(&mut SaveForCopy(sink), Vec::new(), 0);
+    }
+
     /// Close the current utterance but keep the same editor's verified edit
     /// history for a later hold or mic start.
     pub fn park(mut self, sink: &mut impl Sink) -> Option<CommitPolicy> {
@@ -1328,10 +1388,6 @@ impl<'a> Session<'a> {
             ));
             return;
         }
-        if let Some(why) = focus_refusal(down, at_up, sink.focused()) {
-            self.emit(Status::CommandCancelled(why.into()));
-            return;
-        }
         sleep(slow);
         #[cfg(target_os = "android")]
         perf::log(&format!(
@@ -1378,8 +1434,9 @@ impl<'a> Session<'a> {
             }
             return;
         };
-        // Hearing took time: have the same editor still.
-        if let Some(why) = focus_refusal(down, at_up, sink.focused()) {
+        if let Command::Edit(_) = command
+            && let Some(why) = focus_refusal(down, at_up, sink.focused())
+        {
             self.emit(Status::CommandCancelled(why.into()));
             return;
         }

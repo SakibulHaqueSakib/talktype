@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -16,67 +16,181 @@ pub use talktype_engine::SAMPLE_RATE;
 /// Capacity of the ring: how long the decoder or the typing may stall.
 const RING_SECONDS: usize = 30;
 
-/// Where the stream's samples were on this machine's clock, so that events
-/// from elsewhere (a key press) can be placed among them. The capture callback
-/// writes it, once per block, and nobody else does; a sequence number lets a
-/// reader tell when it saw half an update.
+/// What the capture callback publishes besides the samples: the count of
+/// hardware frames captured so far, and whether an anchor could not be queued.
 struct Clock {
     base: Instant,
-    seq: AtomicU64,
-    /// Samples (at 16 kHz) captured up to the end of the last block.
-    end: AtomicU64,
-    /// When that was, in nanoseconds after `base`.
-    at: AtomicU64,
+    /// Hardware frames captured up to the end of the last block.
+    frames: AtomicU64,
+    lost: AtomicBool,
 }
 
-impl Clock {
-    fn set(&self, end: u64, at: Duration) {
-        self.seq.fetch_add(1, Ordering::AcqRel);
-        self.end.store(end, Ordering::Release);
-        self.at.store(at.as_nanos() as u64, Ordering::Release);
-        self.seq.fetch_add(1, Ordering::AcqRel);
-    }
+/// One block as the callback saw it: where its first sample is on the 16 kHz
+/// timeline and when, on this machine's clock, it was captured.
+#[derive(Clone, Copy)]
+struct Anchor {
+    start: u64,
+    period_ns: u64,
+    /// Nanoseconds after the clock's base, or `NO_STAMP`.
+    at: i64,
+}
 
-    fn get(&self) -> Option<(u64, u64)> {
-        loop {
-            let before = self.seq.load(Ordering::Acquire);
-            if before == 0 {
-                return None;
-            }
-            let pair = (
-                self.end.load(Ordering::Acquire),
-                self.at.load(Ordering::Acquire),
-            );
-            if before.is_multiple_of(2) && self.seq.load(Ordering::Acquire) == before {
-                return Some(pair);
-            }
-            std::hint::spin_loop();
+const NO_STAMP: i64 = i64::MIN;
+/// Allowed difference between a block's timestamp and the frame count's
+/// prediction, on top of the block, and the same margin for filter latency.
+const SLACK: Duration = Duration::from_millis(5);
+/// How far past the last block a time is still placed by its clock. The
+/// capture loop reads the keyboard some time after it reads the microphone.
+const AHEAD: Duration = Duration::from_millis(250);
+/// Blocks kept: far more than the FIFO holds.
+const RETAINED: usize = 512;
+/// One 16 kHz sample.
+const SAMPLE_NS: i128 = 62_500;
+
+struct Placed {
+    start: u64,
+    period_ns: i64,
+    at: Option<i64>,
+    /// The timestamp does not follow from the previous block's by the frames
+    /// between them (or is missing, or an anchor was lost before it): time
+    /// before and after cannot be joined.
+    jump: bool,
+}
+
+/// The timestamps of the retained blocks, so that events from elsewhere (a key
+/// press) are placed by the block they fell in and never by a later one.
+pub struct SampleClock {
+    base: Instant,
+    anchors: std::collections::VecDeque<Placed>,
+    lost: bool,
+}
+
+impl SampleClock {
+    fn new(base: Instant) -> Self {
+        Self {
+            base,
+            anchors: Default::default(),
+            lost: false,
         }
     }
 
-    /// The index of the sample captured at `when`, which may be one that has
-    /// not reached us yet (past the end of what was read) or one before the
-    /// stream began (negative).
-    fn index_at(&self, when: Instant) -> Option<i64> {
-        let (end, at) = self.get()?;
-        let nanos = match when.checked_duration_since(self.base) {
-            Some(after) => after.as_nanos() as i128,
-            None => -(self.base.duration_since(when).as_nanos() as i128),
-        };
-        // 16 samples per millisecond.
-        Some((i128::from(end) + (nanos - i128::from(at)) / 62_500) as i64)
+    fn push(&mut self, anchor: Anchor, lost: bool) {
+        let at = (anchor.at != NO_STAMP).then_some(anchor.at);
+        let period_ns = anchor.period_ns as i64;
+        let tolerance = |previous: &Placed| previous.period_ns + SLACK.as_nanos() as i64;
+        let jump = std::mem::take(&mut self.lost)
+            || lost
+            || match (self.anchors.back(), at) {
+                (_, None) => true,
+                (None, Some(_)) => false,
+                (Some(previous), Some(at)) => previous.at.is_none_or(|before| {
+                    (at - before - previous.period_ns).abs() > tolerance(previous)
+                }),
+            };
+        self.anchors.push_back(Placed {
+            start: anchor.start,
+            period_ns,
+            at,
+            jump,
+        });
+        if self.anchors.len() > RETAINED {
+            self.anchors.pop_front();
+        }
     }
+
+    /// CPAL backends expose one timestamp per block. Include the block's
+    /// duration and the resampling filter margin in the uncertain interval.
+    pub fn uncertainty(&self) -> Duration {
+        self.anchors.back().map_or(Duration::ZERO, |last| {
+            Duration::from_nanos(last.period_ns as u64) + SLACK
+        })
+    }
+
+    fn nanos(&self, when: Instant) -> i128 {
+        nanos_from(self.base, when)
+    }
+
+    /// The block `when` (nanoseconds after the base) falls in, if it can be
+    /// projected from it.
+    fn block(&self, when: i128) -> Option<usize> {
+        let i = self
+            .anchors
+            .iter()
+            .rposition(|block| block.at.is_some_and(|at| i128::from(at) <= when))?;
+        let block = &self.anchors[i];
+        let past = when - i128::from(block.at?);
+        let ahead = block.period_ns as i128 + AHEAD.as_nanos() as i128;
+        (i + 1 < self.anchors.len() || past <= ahead).then_some(i)
+    }
+
+    fn project(&self, block: usize, when: i128) -> Option<u64> {
+        let block = &self.anchors[block];
+        let index = i128::from(block.start) + (when - i128::from(block.at?)).div_euclid(SAMPLE_NS);
+        u64::try_from(index).ok()
+    }
+
+    /// Whether the blocks from `lo` to `hi` and the one after join up.
+    fn continuous(&self, lo: usize, hi: usize) -> bool {
+        let end = (hi + 1).min(self.anchors.len() - 1);
+        !self.anchors.range(lo + 1..=end).any(|block| block.jump)
+    }
+
+    /// The samples an edge at `at` may be at, given the source's own `error`:
+    /// the first and the last. None when its time is before the stream, past
+    /// what the clock supports, or next to a discontinuity.
+    pub fn place(&self, at: Instant, error: Duration) -> Option<(u64, u64)> {
+        let at = self.nanos(at);
+        let own = Duration::from_nanos(self.anchors[self.block(at)?].period_ns as u64) + SLACK;
+        let margin = (error + own).as_nanos() as i128;
+        let (first, last) = (at - margin, at + margin + SAMPLE_NS - 1);
+        let (lo, hi) = (self.block(first)?, self.block(last)?);
+        self.continuous(lo, hi)
+            .then(|| Some((self.project(lo, first)?, self.project(hi, last)?)))
+            .flatten()
+    }
+
+    /// The sample being captured at `when`, if it can be placed.
+    pub fn index_at(&self, when: Instant) -> Option<u64> {
+        let when = self.nanos(when);
+        let block = self.block(when)?;
+        self.continuous(block, block)
+            .then(|| self.project(block, when))
+            .flatten()
+    }
+}
+
+fn nanos_from(base: Instant, when: Instant) -> i128 {
+    match when.checked_duration_since(base) {
+        Some(after) => after.as_nanos() as i128,
+        None => -(base.duration_since(when).as_nanos() as i128),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct AudioChunk {
+    pub start: u64,
+    pub samples: Vec<f32>,
+    /// A loss ended here, even if it is shorter than one output sample.
+    pub after_loss: bool,
+}
+
+struct Frame {
+    index: u64,
+    sample: f32,
 }
 
 pub struct Mic {
     _stream: cpal::Stream,
-    ring: rtrb::Consumer<f32>,
+    ring: rtrb::Consumer<Frame>,
+    anchors: rtrb::Consumer<Anchor>,
+    stamps: SampleClock,
     resampler: LinearResampler,
     /// The device's rate.
     rate: u32,
-    /// Frames the ring had no room for, since `read` last said.
-    lost: Arc<AtomicU64>,
+    next_frame: u64,
+    next_sample: u64,
     clock: Arc<Clock>,
+    stream_failed: Arc<AtomicBool>,
 }
 
 impl Mic {
@@ -90,93 +204,161 @@ impl Mic {
         let config: cpal::StreamConfig = supported.into();
         let rate = config.sample_rate;
         let (producer, ring) = rtrb::RingBuffer::new(rate as usize * RING_SECONDS);
-        let lost = Arc::new(AtomicU64::new(0));
-        let flag = lost.clone();
+        let (anchor_tx, anchors) = rtrb::RingBuffer::new(4 * RETAINED);
         let clock = Arc::new(Clock {
             base: Instant::now(),
-            seq: AtomicU64::new(0),
-            end: AtomicU64::new(0),
-            at: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
         });
-        let stamps = clock.clone();
+        let stamps = SampleClock::new(clock.base);
+        let shared = clock.clone();
+        let stream_failed = Arc::new(AtomicBool::new(false));
+        let failed = stream_failed.clone();
         let stream = match format {
-            SampleFormat::F32 => capture::<f32>(&device, config, producer, flag, stamps)?,
-            SampleFormat::I16 => capture::<i16>(&device, config, producer, flag, stamps)?,
-            SampleFormat::I32 => capture::<i32>(&device, config, producer, flag, stamps)?,
-            SampleFormat::U8 => capture::<u8>(&device, config, producer, flag, stamps)?,
+            SampleFormat::F32 => {
+                capture::<f32>(&device, config, (producer, anchor_tx), shared, failed)?
+            }
+            SampleFormat::I16 => {
+                capture::<i16>(&device, config, (producer, anchor_tx), shared, failed)?
+            }
+            SampleFormat::I32 => {
+                capture::<i32>(&device, config, (producer, anchor_tx), shared, failed)?
+            }
+            SampleFormat::U8 => {
+                capture::<u8>(&device, config, (producer, anchor_tx), shared, failed)?
+            }
             other => return Err(format!("unsupported sample format {other}").into()),
         };
         stream.play()?;
         Ok(Self {
             _stream: stream,
             ring,
+            anchors,
+            stamps,
             resampler: resampler(rate)?,
             rate,
-            lost,
+            next_frame: 0,
+            next_sample: 0,
             clock,
+            stream_failed,
         })
     }
 
     /// Where the sample captured at `when` is among those that `read` has
     /// returned and will return, counting from the first. None before the
     /// first block has come in.
-    pub fn index_at(&self, when: Instant) -> Option<i64> {
-        self.clock.index_at(when)
+    pub fn sample_clock(&self) -> Option<&SampleClock> {
+        (!self.stamps.anchors.is_empty()).then_some(&self.stamps)
     }
 
-    /// Everything captured since the last call, and how many samples (at
-    /// 16 kHz) were lost after it because the ring was full. The clock counts
-    /// the lost ones too: the caller adds them to its own count, so that both
-    /// stay on one timeline. `flush` also drains the resampler's tail; use it
-    /// once, at the end.
-    pub fn read(&mut self, flush: bool) -> (Vec<f32>, u64) {
-        let (samples, frames) = drain(&mut self.ring, &self.lost, || {});
-        let lost = lost_samples(frames, self.rate);
-        if lost > 0 {
-            eprintln!("\naudio buffer overflowed; some speech was lost");
+    /// Return contiguous blocks on the absolute 16 kHz timeline. A gap resets
+    /// the filter so no output incorporates input from across the gap.
+    pub fn read(&mut self, flush: bool) -> Result<Vec<AudioChunk>> {
+        // Take the published counter first. All successfully inserted frames
+        // below it are available to this drain, even if capture has since added
+        // newer frames. This also locates any gap at the tail of the drain.
+        let published = self.clock.frames.load(Ordering::Acquire);
+        let lost = self.clock.lost.swap(false, Ordering::AcqRel);
+        self.stamps.lost |= lost;
+        while let Ok(anchor) = self.anchors.pop() {
+            self.stamps.push(anchor, false);
         }
-        (self.resampler.resample(&samples, flush), lost)
+        let mut output = Vec::new();
+        for block in drain(&mut self.ring, || {}) {
+            if block.start != self.next_frame {
+                self.skip_gap(block.start, &mut output)?;
+            }
+            self.next_frame = block.start + block.samples.len() as u64;
+            let samples = self.resampler.resample(&block.samples, false);
+            self.append(&mut output, samples);
+        }
+        if self.next_frame < published {
+            self.skip_gap(published, &mut output)?;
+        }
+        if flush {
+            self.flush(&mut output);
+        }
+        if self.stream_failed.load(Ordering::Acquire) {
+            return Err("microphone reported an unindexed capture loss".into());
+        }
+        Ok(output)
+    }
+
+    fn skip_gap(&mut self, next: u64, output: &mut Vec<AudioChunk>) -> Result<()> {
+        self.flush(output);
+        self.resampler = resampler(self.rate)?;
+        self.next_frame = next;
+        self.next_sample = scale(next, self.rate);
+        output.push(AudioChunk {
+            start: self.next_sample,
+            samples: Vec::new(),
+            after_loss: true,
+        });
+        Ok(())
+    }
+
+    fn flush(&mut self, output: &mut Vec<AudioChunk>) {
+        let mut tail = self.resampler.resample(&[], true);
+        tail.truncate(scale(self.next_frame, self.rate).saturating_sub(self.next_sample) as usize);
+        self.append(output, tail);
+    }
+
+    fn append(&mut self, output: &mut Vec<AudioChunk>, samples: Vec<f32>) {
+        if !samples.is_empty() {
+            let start = self.next_sample;
+            self.next_sample += samples.len() as u64;
+            output.push(AudioChunk {
+                start,
+                samples,
+                after_loss: false,
+            });
+        }
     }
 }
 
-/// What is in the ring now, and then the frames lost since the last call.
-/// A gap only opens when the ring is full, so it comes after everything in
-/// the ring then; what the callback pushes once the reader has made room comes
-/// after the gap. So: take no more than was there to begin with, and count the
-/// gap afterwards. (The other way round, samples pushed after the gap could be
-/// returned before it.) `popped` runs after each sample taken.
-fn drain(
-    ring: &mut rtrb::Consumer<f32>,
-    lost: &AtomicU64,
-    mut popped: impl FnMut(),
-) -> (Vec<f32>, u64) {
-    let mut samples = Vec::with_capacity(ring.slots());
+/// Snapshot the number of frames to drain. Only the per-frame indices describe
+/// gaps: the producer can push and drop more frames while we drain.
+fn drain(ring: &mut rtrb::Consumer<Frame>, mut popped: impl FnMut()) -> Vec<AudioChunk> {
+    let mut blocks: Vec<AudioChunk> = Vec::new();
     for _ in 0..ring.slots() {
-        let Ok(sample) = ring.pop() else { break };
-        samples.push(sample);
+        let Ok(frame) = ring.pop() else { break };
+        if blocks
+            .last()
+            .is_none_or(|b| b.start + b.samples.len() as u64 != frame.index)
+        {
+            blocks.push(AudioChunk {
+                start: frame.index,
+                samples: Vec::new(),
+                after_loss: false,
+            });
+        }
+        blocks.last_mut().unwrap().samples.push(frame.sample);
         popped();
     }
-    (samples, lost.swap(0, Ordering::Relaxed))
+    blocks
 }
 
-/// Frames at the device's rate, as samples at 16 kHz.
-fn lost_samples(frames: u64, rate: u32) -> u64 {
+fn scale(frames: u64, rate: u32) -> u64 {
     frames * u64::from(SAMPLE_RATE) / u64::from(rate)
 }
 
-/// Mix `data` down to mono into the ring. How many frames did not fit.
-fn fill<T: SizedSample>(ring: &mut rtrb::Producer<f32>, data: &[T], channels: usize) -> u64
-where
+/// Count hardware frames even when the ring is full.
+fn fill<T: SizedSample>(
+    ring: &mut rtrb::Producer<Frame>,
+    data: &[T],
+    channels: usize,
+    next: &mut u64,
+) where
     f32: FromSample<T>,
 {
-    let mut lost = 0;
     for frame in data.chunks_exact(channels) {
         let sum: f32 = frame.iter().map(|&s| f32::from_sample_(s)).sum();
-        if ring.push(sum / channels as f32).is_err() {
-            lost += 1;
-        }
+        let _ = ring.push(Frame {
+            index: *next,
+            sample: sum / channels as f32,
+        });
+        *next += 1;
     }
-    lost
 }
 
 fn resampler(rate: u32) -> Result<LinearResampler> {
@@ -187,38 +369,42 @@ fn resampler(rate: u32) -> Result<LinearResampler> {
 fn capture<T: SizedSample>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mut ring: rtrb::Producer<f32>,
-    lost: Arc<AtomicU64>,
+    (mut ring, mut anchors): (rtrb::Producer<Frame>, rtrb::Producer<Anchor>),
     clock: Arc<Clock>,
+    stream_failed: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
 where
     f32: FromSample<T>,
 {
     let channels = usize::from(config.channels);
-    let rate = u64::from(config.sample_rate);
+    let rate = config.sample_rate;
     let mut frames = 0_u64;
     Ok(device.build_input_stream(
         config,
         // Real-time thread: no allocation, no locks.
         move |data: &[T], info: &cpal::InputCallbackInfo| {
-            let dropped = fill(&mut ring, data, channels);
-            if dropped > 0 {
-                lost.fetch_add(dropped, Ordering::Relaxed);
-            }
-            // Counts what was lost too: this is the timeline of the clock.
-            frames += (data.len() / channels) as u64;
-            // The block was captured `delay` before this call.
+            let now = Instant::now();
             let stamp = info.timestamp();
             let delay = stamp.callback.duration_since(stamp.capture);
-            let captured = Instant::now()
-                .checked_sub(delay)
-                .unwrap_or_else(Instant::now);
-            clock.set(
-                frames * u64::from(SAMPLE_RATE) / rate,
-                captured.saturating_duration_since(clock.base),
-            );
+            let captured = (stamp.capture != cpal::StreamInstant::ZERO)
+                .then(|| now.checked_sub(delay))
+                .flatten();
+            let first = frames;
+            fill(&mut ring, data, channels, &mut frames);
+            let anchor = Anchor {
+                start: scale(first, rate),
+                period_ns: ((frames - first) as f64 / f64::from(rate) * 1e9) as u64,
+                at: captured.map_or(NO_STAMP, |at| nanos_from(clock.base, at) as i64),
+            };
+            if anchors.push(anchor).is_err() {
+                clock.lost.store(true, Ordering::Release);
+            }
+            clock.frames.store(frames, Ordering::Release);
         },
-        |err| eprintln!("\naudio stream: {err}"),
+        move |err| {
+            stream_failed.store(true, Ordering::Release);
+            eprintln!("\naudio stream: {err}");
+        },
         None,
     )?)
 }
@@ -228,63 +414,124 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frames_that_do_not_fit_are_counted_and_the_clock_counts_them_too() {
+    fn drops_on_both_sides_of_a_frame_pushed_during_drain() {
         let (mut producer, mut ring) = rtrb::RingBuffer::new(4);
-        // Stereo, 3 frames fit (a ring of 4 takes 4 samples: all 3 do), then 3 more.
-        let block = [0.5_f32, 0.5, 0.5, 0.5, 0.5, 0.5];
-        assert_eq!(fill(&mut producer, &block, 2), 0);
-        assert_eq!(fill(&mut producer, &block, 2), 2, "one fits, two do not");
-        let mut kept = 0;
-        while ring.pop().is_ok() {
-            kept += 1;
-        }
-        assert_eq!(kept, 4);
-        // 480 of 48 kHz frames are 160 samples at 16 kHz.
-        assert_eq!(lost_samples(480, 48_000), 160);
-        assert_eq!(lost_samples(441, 44_100), 160);
-        assert_eq!(lost_samples(0, 48_000), 0);
-    }
-
-    #[test]
-    fn samples_pushed_after_a_gap_are_never_returned_before_it() {
-        let (mut producer, mut ring) = rtrb::RingBuffer::new(4);
-        let lost = AtomicU64::new(0);
-        // The ring fills, and two more frames are dropped: a gap after 1..=4.
-        lost.fetch_add(
-            fill(&mut producer, &[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0], 1),
-            Ordering::Relaxed,
-        );
-        assert_eq!(lost.load(Ordering::Relaxed), 2);
-        // The reader is popping when the callback, with room now, pushes 7.
+        let mut next = 0;
+        fill(&mut producer, &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 1, &mut next);
         let mut pushed = false;
-        let (samples, frames) = drain(&mut ring, &lost, || {
+        let first = drain(&mut ring, || {
             if !pushed {
                 pushed = true;
-                assert_eq!(fill(&mut producer, &[7.0_f32], 1), 0);
+                fill(&mut producer, &[6.0, 7.0], 1, &mut next);
             }
         });
-        assert_eq!((samples, frames), (vec![1.0, 2.0, 3.0, 4.0], 2));
-        // 7 comes with the next read, after the gap, and nothing was lost then.
-        assert_eq!(drain(&mut ring, &lost, || {}), (vec![7.0], 0));
+        assert_eq!(
+            first,
+            [AudioChunk {
+                start: 0,
+                samples: vec![0.0, 1.0, 2.0, 3.0],
+                after_loss: false,
+            }]
+        );
+        fill(&mut producer, &[8.0], 1, &mut next);
+        assert_eq!(
+            drain(&mut ring, || {}),
+            [
+                AudioChunk {
+                    start: 6,
+                    samples: vec![6.0],
+                    after_loss: false,
+                },
+                AudioChunk {
+                    start: 8,
+                    samples: vec![8.0],
+                    after_loss: false,
+                },
+            ]
+        );
+        assert_eq!(next, 9);
+        assert_eq!(scale(441, 44_100), 160);
+    }
+
+    /// Blocks of 160 samples (10 ms) from sample 16 000 at 1.0 s, as the
+    /// callback would stamp them, with `skew_ms` added to every timestamp from
+    /// block `from` on.
+    fn blocks(base: Instant, n: u64, from: u64, skew_ms: i64) -> SampleClock {
+        let mut clock = SampleClock::new(base);
+        for i in 0..n {
+            let skew = if i >= from { skew_ms * 1_000_000 } else { 0 };
+            clock.push(
+                Anchor {
+                    start: 16_000 + 160 * i,
+                    period_ns: 10_000_000,
+                    at: 1_000_000_000 + 10_000_000 * i as i64 + skew,
+                },
+                false,
+            );
+        }
+        clock
     }
 
     #[test]
     fn the_clock_places_an_instant_among_the_samples() {
         let base = Instant::now();
-        let clock = Clock {
-            base,
-            seq: AtomicU64::new(0),
-            end: AtomicU64::new(0),
-            at: AtomicU64::new(0),
-        };
-        assert_eq!(clock.index_at(base), None);
-        // 16000 samples (one second) were in by 1.5 s after the start.
-        clock.set(16_000, Duration::from_millis(1500));
+        let clock = blocks(base, 20, 0, 0);
         let at = |ms: u64| clock.index_at(base + Duration::from_millis(ms));
-        assert_eq!(at(1500), Some(16_000));
-        assert_eq!(at(1000), Some(8_000));
-        assert_eq!(at(1600), Some(17_600), "not arrived yet");
-        assert_eq!(at(0), Some(-8_000), "before the stream began");
+        assert_eq!(at(1000), Some(16_000));
+        assert_eq!(at(1055), Some(16_880));
+        assert_eq!(at(1250), Some(20_000), "not arrived yet");
+        assert_eq!(at(900), None, "before the stream began");
+        assert_eq!(at(1600), None, "long after the last block");
+        assert_eq!(
+            clock.place(base + Duration::from_millis(1100), Duration::ZERO),
+            // 10 ms block and 5 ms slack each way.
+            Some((17_600 - 240, 17_600 + 240))
+        );
+    }
+
+    #[test]
+    fn a_later_timestamp_jump_does_not_move_an_earlier_edge() {
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        // From block 15 (1.15 s) the timestamps run 80 ms late.
+        let jumped = blocks(base, 30, 15, 80);
+        let steady = blocks(base, 30, 99, 0);
+        let early = Duration::from_millis(1);
+        assert_eq!(
+            jumped.place(at(1050), early),
+            steady.place(at(1050), early),
+            "an edge before the jump is placed by the blocks before it"
+        );
+        assert!(jumped.place(at(1050), early).is_some());
+        // Next to the jump, or in the gap it opens, nothing is placed.
+        for ms in [1140, 1145, 1150, 1170, 1220] {
+            assert_eq!(jumped.place(at(ms), early), None, "{ms} ms");
+        }
+        // After it, the new timestamps hold.
+        assert!(jumped.place(at(1300), early).is_some());
+        assert_eq!(jumped.index_at(at(1170)), None);
+    }
+
+    #[test]
+    fn a_missing_timestamp_or_a_lost_anchor_is_a_discontinuity() {
+        let base = Instant::now();
+        let mut clock = blocks(base, 10, 99, 0);
+        let anchor = |i: u64, at| Anchor {
+            start: 16_000 + 160 * i,
+            period_ns: 10_000_000,
+            at,
+        };
+        clock.push(anchor(10, NO_STAMP), false);
+        clock.push(anchor(11, 1_110_000_000), false);
+        clock.push(anchor(12, 1_120_000_000), true);
+        clock.push(anchor(13, 1_130_000_000), false);
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        assert!(clock.index_at(at(1050)).is_some());
+        for ms in [1095, 1105, 1115] {
+            assert_eq!(clock.index_at(at(ms)), None, "{ms} ms");
+        }
+        // Inside the block that follows the lost anchor, its own stamp holds.
+        assert!(clock.index_at(at(1125)).is_some());
     }
 
     fn tone(hz: f32, rate: u32) -> Vec<f32> {

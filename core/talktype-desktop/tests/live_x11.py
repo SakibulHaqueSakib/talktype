@@ -308,51 +308,13 @@ try:
         return dict(line.split("\t")[:2] for line in lines)
 
     def wake_check():
-        """\"Hey TalkType, <command>\" spoken after dictation, through the virtual mic (plan §4.2, G9): the
-        phrase is never typed; a command runs; what is not a command is typed as text; the phrase alone does nothing.
-        Synthetic clips: tools/wake/make_live_clip.py."""
-        live = ROOT / "models/cache/wake/live"
-        if not (ROOT / "models/cache/wake/wake.bin").exists() or not live.exists():
-            print("SKIP wake word: no models/cache/wake/wake.bin or live clips")
-            return
-        focus(first)
-        for voice in ("am_michael", "bf_emma"):
-            clear(first)
-            child, log = start("--wake")
-            check(f"wake ({voice}): starts with the wake model", "ready:" in log() and child.poll() is None, log())
-            hotkey()
-            pump(1.0)
-            play(clips[0])
-            pump(3.0)  # a pause: the dictation is typed before the phrase is said
-            before = text(first)
-            check(f"wake ({voice}): dictation typed first", len(before.split()) > 5, repr(before))
-            play(f"{voice}_hey_delete_that.wav", live)
-            pump(5.0)
-            after = text(first)
-            print(f"     before: {before!r}\n     after:  {after!r}")
-            check(f"wake ({voice}): \"Hey TalkType, delete that\" erases the last segment",
-                  len(after) < len(before) and before.startswith(after), f"{before!r} -> {after!r}")
-            check(f"wake ({voice}): the phrase and the command are not typed",
-                  not re.search(r"hey,? talk|talk ?type|delete that", after.lower()), repr(after))
-            before = after
-            play(f"{voice}_hey_banana.wav", live)
-            pump(6.0)
-            after = text(first)
-            check(f"wake ({voice}): what is not a command is typed as text, without the phrase",
-                  "banana" in after.lower()[len(before):] and not re.search(r"hey|talk ?type", after.lower()[len(before):]),
-                  repr(after[len(before):]))
-            check(f"wake ({voice}): and says so", "No command recognized. Typed as text." in log(), log()[-400:])
-            before = after
-            play(f"{voice}_hey_nothing.wav", live)
-            pump(4.0)
-            check(f"wake ({voice}): the phrase alone types nothing", text(first) == before, repr(text(first)[len(before):]))
-            play(clips[1])
-            pump(3.0)
-            check(f"wake ({voice}): dictation carries on afterwards", len(text(first)) > len(before) + 10, repr(text(first)[len(before):]))
-            hotkey()
-            pump(2.0)
-            check(f"wake ({voice}): quits cleanly", quit(child) == 0)
-            print("\n--- talktype-dictate output ---\n" + log().replace("\r\x1b[K", "\n")[-7000:])
+        """The spoken wake phrase is not a way to start a command on desktop (held commands only), so --wake
+        is rejected by the CLI with exit code 2, before anything is loaded."""
+        result = subprocess.run([BIN, "--wake"], capture_output=True, text=True, timeout=30)
+        check("--wake is rejected with exit code 2", result.returncode == 2
+              and "--wake is unsupported" in result.stderr, f"{result.returncode} {result.stderr!r}")
+        result = subprocess.run([BIN, "--lang", "en", "--wake"], capture_output=True, text=True, timeout=30)
+        check("--wake is rejected after other options too", result.returncode == 2, f"{result.returncode}")
 
     def latency(count, modes):
         clip_dir = Path(tempfile.mkdtemp())

@@ -12,7 +12,8 @@ source for the app). It then:
      screenshots of the overlay window), and the level meter moves,
   3. holds Right Ctrl over a `cmd delete that` (fed with --test-feed: there is no speech
      synthesiser here), and checks the last segment is erased and the overlay says so,
-  4. presses the hotkey again and checks history.json gained the entry with its delivery status.
+  4. verifies spoken Stop with unknown focus and checks the exact dictation history entry,
+  5. stops by hotkey during a hold in translation mode and checks the translation and its history.
 Needs: the debug build (cargo tauri build --debug --no-bundle), Xvfb, dbus-daemon, at-spi2-core,
 python3-gi (GTK 3), pactl, pw-play, xwininfo. Nothing touches the real data folder or devices.
 """
@@ -33,7 +34,8 @@ from xlib import Display  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("TALKTYPE_APP", ROOT / "app/src-tauri/target/debug/talktype-app"))
-FLEURS = ROOT / "models/cache/fleurs/en_us"
+MODELS = Path(os.environ.get("TALKTYPE_MODELS_DIR", ROOT / "models/cache"))
+FLEURS = MODELS / "fleurs/en_us"
 SHOTS = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / ".agents/results/31-shots"
 SINK, SOURCE = f"talktype_e2e_sink_{os.getpid()}", f"talktype_e2e_mic_{os.getpid()}"
 failures = []
@@ -84,8 +86,9 @@ data = Path(tempfile.mkdtemp(prefix="talktype-e2e-data-"))
 try:
     import gi
     gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
     gi.require_version("GdkX11", "3.0")
-    from gi.repository import GdkX11, Gtk  # noqa: F401  (GdkX11 adds get_xid)
+    from gi.repository import Gdk, GdkX11, Gtk  # noqa: F401  (GdkX11 adds get_xid)
 
     x11 = ctypes.CDLL("libX11.so.6")
     xtst = ctypes.CDLL("libXtst.so.6")
@@ -127,11 +130,13 @@ try:
         x11.XFlush(display)
         pump(0.1)
 
-    def hold_right_ctrl(seconds=0.4):
+    def hold_right_ctrl(seconds=0.4, during=None):
         code = x11.XKeysymToKeycode(display, 0xffe4)
         xtst.XTestFakeKeyEvent(display, code, 1, 0)
         x11.XFlush(display)
         pump(seconds)
+        if during is not None:
+            during()
         xtst.XTestFakeKeyEvent(display, code, 0, 0)
         x11.XFlush(display)
         pump(0.2)
@@ -160,16 +165,21 @@ try:
     modules.append(run("pactl", "load-module", "module-remap-source", f"source_name={SOURCE}",
                        f"master={SINK}.monitor"))
 
-    settings = {"onboarded": True, "theme": "light", "sourceLang": "en", "mode": "dictation"}
+    settings = {"onboarded": True, "theme": "light", "sourceLang": "en", "mode": "dictation",
+                "wakeWord": True}
     (data / "settings.json").write_text(json.dumps(settings))
     events_path, feed_path, log_path = data / "events.jsonl", data / "feed.txt", data / "app.log"
     feed_path.write_text("")
     env = {**os.environ, "TALKTYPE_DATA_DIR": str(data), "TALKTYPE_EVENT_LOG": str(events_path),
            "PIPEWIRE_NODE": SOURCE, "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
            "WEBKIT_DISABLE_COMPOSITING_MODE": "1", "LIBGL_ALWAYS_SOFTWARE": "1"}
-    env.pop("TALKTYPE_MODELS_DIR", None)
-    app = subprocess.Popen([str(BIN), "--hide-main", f"--test-feed={feed_path}"], env=env,
-                           stdout=subprocess.DEVNULL, stderr=open(log_path, "w"), start_new_session=True)
+    env["TALKTYPE_MODELS_DIR"] = str(MODELS)
+    def launch():
+        with open(log_path, "a") as log:
+            return subprocess.Popen([str(BIN), "--hide-main", f"--test-feed={feed_path}"], env=env,
+                                    stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
+
+    app = launch()
 
     def events():
         if not events_path.exists():
@@ -198,7 +208,7 @@ try:
 
     # 2. Dictate a clip through the virtual mic.
     references = dict(line.split("\t")[:2] for line in (FLEURS / "references.tsv").read_text().splitlines())
-    clip = sorted(references)[0]
+    clip = "10471564175308895403.wav"  # A short, audible fixture for the level check.
     press(0xffe3, 0xffe1, 0x20)  # Ctrl+Shift+Space
     check("the hotkey starts dictation (state: listening)", wait(lambda: states()[-1:] == ["listening"], 15),
           f"{states()}\n{log_path.read_text()[-600:]}")
@@ -222,41 +232,206 @@ try:
     check("the overlay got tentative text", "tentative" in kinds)
     check("the overlay got committed text", "commit" in kinds)
     committed = "".join(e["text"] for e in events() if e["type"] == "commit")
-    check("what the overlay was told was committed is what was typed", committed.strip() == typed.strip(),
+    check("what the overlay was told was committed is what was typed", committed == typed,
           f"{committed!r} vs {typed!r}")
     levels = [e["level"] for e in events() if e["type"] == "level"]
     check("the level meter moved", bool(levels) and max(levels) > 0.3 and min(levels) < 0.2,
           f"{len(levels)} events, min {min(levels, default=0):.2f}, max {max(levels, default=0):.2f}")
     shot("overlay-real-after-speech")
 
-    # 3. Right Ctrl and "delete that".
-    before = text()
+    # Exercise the saved wake flag with the wake model installed.
+    wake_clip = MODELS / "wake/live/am_michael_hey_banana.wav"
+    check("wake model is installed", (MODELS / "wake/wake.bin").is_file())
+    wake_start = len(events())
+    wake_player = subprocess.Popen(["pw-play", f"--target={SINK}", str(wake_clip)])
+    check("the wake fixture plays", wait(lambda: wake_player.poll() is not None, 15)
+          and wake_player.returncode == 0)
+    def wake_heard():
+        return "".join(e["text"] for e in events()[wake_start:] if e["type"] == "commit")
+
+    check("the wake phrase is dictated with the saved flag on",
+          wait(lambda: bool({"hey", "he"} & set(words(wake_heard())))
+               and {"talk", "banana"} <= set(words(wake_heard())), 15), wake_heard())
+    check("ordinary dictation never enters command mode for the wake phrase",
+          not any(e["type"] == "commandResult" or
+                  (e["type"] == "state" and e["state"]["kind"] == "command")
+                  for e in events()[wake_start:]))
+
+    def commits():
+        return "".join(e["text"] for e in events() if e["type"] == "commit")
+
+    def command_results(start):
+        return [e["result"] for e in events()[start:] if e["type"] == "commandResult"]
+
+    # Seed a known utterance so an ASR-dependent prefix cannot pass the erase test.
+    prefix = text()
+    segment = " Boundary fixture."
+    with open(feed_path, "a") as feed:
+        feed.write("say Boundary fixture.\n")
+    before = prefix + segment
+    check("the known utterance and caret land exactly", wait(lambda: text() == before, 10)
+          and view.get_buffer().get_property("cursor-position") == len(before))
+    check("the GTK selection starts empty", not view.get_buffer().get_has_selection())
+    clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    clipboard.set_text("TalkType clipboard fixture", -1)
+
+    erase_start = len(events())
     with open(feed_path, "a") as feed:
         feed.write("cmd delete that\n")
     pump(0.2)
     hold_right_ctrl()
-    check("a command result arrives", wait(lambda: any(e["type"] == "commandResult" for e in events()), 20),
-          log_path.read_text()[-800:])
-    pump(0.5)  # the webview draws the toast a moment after the event
+    check("Right Ctrl + 'delete that' erases exactly the known utterance",
+          wait(lambda: bool(command_results(erase_start)), 20)
+          and text() == prefix
+          and command_results(erase_start) == [{"kind": "erased", "text": segment}],
+          f"{text()!r} {command_results(erase_start)!r} {log_path.read_text()[-800:]}")
+    check("the erase leaves the exact caret, an empty selection and the clipboard",
+          view.get_buffer().get_property("cursor-position") == len(prefix)
+          and not view.get_buffer().get_has_selection()
+          and clipboard.wait_for_text() == "TalkType clipboard fixture")
     shot("overlay-real-erased")
-    after = text()
-    erased = [e["result"] for e in events() if e["type"] == "commandResult" and e["result"]["kind"] == "erased"]
-    print(f"     before: {before!r}\n     after:  {after!r}")
-    check("Right Ctrl + 'delete that' erases the last segment from the window",
-          len(after) < len(before) and before.startswith(after) and bool(erased), f"{erased}")
-    check("the overlay was told what was erased", bool(erased) and before.endswith(erased[0]["text"]), f"{erased}")
 
-    # 4. Stop; the dictation lands in history.
-    press(0xffe3, 0xffe1, 0x20)
-    check("the hotkey stops dictation (state: idle)", wait(lambda: states()[-1:] == ["idle"], 15), f"{states()}")
+    committed = commits()
+    held_start = len(events())
+    # What the held fixture really says. "Hey TalkType, banana split" must not show up anywhere
+    # after the hold, whatever the preview, commits, text or history say.
+    played = {"banana", "split"}
+
+    def heard_since(start):
+        """Events after `start` that carry words: previews, commits, translation drafts."""
+        return [e for e in events()[start:]
+                if e["type"] in {"tentative", "commit", "translationPreview"}
+                and any(isinstance(v, str) and v.strip() for k, v in e.items() if k != "type")]
+    with open(feed_path, "a") as feed:
+        feed.write("cmd held sentinel\n")
+    pump(0.2)
+    def play_held_fixture():
+        player = subprocess.Popen(["pw-play", f"--target={SINK}", str(wake_clip)])
+        check("audio plays entirely inside the hold", wait(lambda: player.poll() is not None, 15)
+              and player.returncode == 0)
+        pump(0.5)
+
+    hold_right_ctrl(during=play_held_fixture)
+    check("an unrecognized hold appears only in its command result",
+          wait(lambda: bool(command_results(held_start)), 20)
+          and command_results(held_start) == [{"kind": "notACommand", "heard": "held sentinel"}]
+          and all("held sentinel" not in e.get("text", "") for e in events()[held_start:])
+          and commits() == committed and text() == prefix)
+    check("the audio played during the hold is in no preview, commit or text",
+          not heard_since(held_start) and not played & set(words(text())) - set(words(prefix))
+          and not any(played & set(words(json.dumps(e))) for e in events()[held_start:]
+                      if e["type"] not in {"level", "state"}),
+          f"{heard_since(held_start)!r}")
+
+    # Stop must resolve in an unknown editor as well.
+    stop_start = len(events())
+    def clear_focus():
+        unknown = ctypes.c_ulong(0)
+        x11.XChangeProperty(display, x11.XDefaultRootWindow(display), active_window, 33, 32, 0,
+                            ctypes.byref(unknown), 1)
+        x11.XFlush(display)
+        pump(0.1)
+
+    with open(feed_path, "a") as feed:
+        feed.write("cmd stop listening\n")
+    pump(0.2)
+    hold_right_ctrl(during=clear_focus)
+    check("Stop with unknown focus ends capture", wait(lambda: states()[-1:] == ["idle"], 15)
+          and command_results(stop_start) == [{"kind": "executed", "name": "Stop listening"}],
+          f"{command_results(stop_start)!r} {log_path.read_text()[-800:]}")
     history_path = data / "history.json"
     check("history has the dictation", wait(history_path.exists, 10))
     entries = json.loads(history_path.read_text())["entries"] if history_path.exists() else []
+    check("through Idle, the held audio is in no preview, commit, text or history",
+          not heard_since(held_start) and text() == prefix
+          and not any(played & set(words(json.dumps(e))) for e in events()[held_start:]
+                      if e["type"] not in {"level", "state"})
+          and all(words(entry["typedText"]).count("banana") == words(committed).count("banana")
+                  and words(entry["originalText"]).count("banana") == words(committed).count("banana")
+                  for entry in entries),
+          f"{heard_since(held_start)!r} {entries!r}")
     check("the entry has the typed text, its language and delivery status",
           len(entries) == 1 and entries[0]["delivery"] == "delivered" and entries[0]["srcLang"] == "en"
-          and entries[0]["mode"] == "dictation" and words(entries[0]["typedText"]) == words(committed),
+          and entries[0]["mode"] == "dictation" and entries[0]["typedText"] == committed.strip()
+          and entries[0]["originalText"] == committed.strip(),
           f"{entries}")
-    check("no panic or error in the app log", "panicked" not in log_path.read_text(), log_path.read_text()[-600:])
+    # Repeat the sample isolation check on the translation path. This time
+    # stop capture while Right Ctrl is still down.
+    os.killpg(app.pid, signal.SIGTERM)
+    app.wait(timeout=10)
+    events_path.write_text("")
+    feed_path.write_text("")
+    settings.update(mode="translation", targetLang="es")
+    (data / "settings.json").write_text(json.dumps(settings))
+    view.get_buffer().set_text("")
+    x11.XChangeProperty(display, x11.XDefaultRootWindow(display), active_window, 33, 32, 0,
+                        ctypes.byref(xid), 1)
+    x11.XFlush(display)
+    app = launch()
+    check("the translation app loads", wait(lambda: states()[-1:] == ["idle"], 90),
+          log_path.read_text()[-600:])
+    press(0xffe3, 0xffe1, 0x20)
+    check("the translation session starts", wait(lambda: states()[-1:] == ["listening"], 10))
+    source = "This is a test"
+    with open(feed_path, "a") as feed:
+        feed.write(f"say {source}\n")
+    def translation_final():
+        return [e for e in events() if e["type"] == "translationPreview" and e["isFinal"]]
+
+    check("the source utterance is translated and delivered",
+          wait(lambda: translation_final() and bool(text())
+               and translation_final()[-1]["draft"] == text().strip(), 15))
+    translated = first_translation = text()
+    # An ordinary release in translation mode runs its command, in order, after the delivery.
+    normal_start = len(events())
+    with open(feed_path, "a") as feed:
+        feed.write("cmd delete that\n")
+    pump(0.2)
+    hold_right_ctrl()
+    check("a normal command release in translation mode erases the translated segment",
+          wait(lambda: bool(command_results(normal_start)), 20)
+          and command_results(normal_start) == [{"kind": "erased", "text": translated}]
+          and text() == "",
+          f"{text()!r} {command_results(normal_start)!r} {log_path.read_text()[-800:]}")
+    with open(feed_path, "a") as feed:
+        feed.write(f"say {source}\n")
+    check("translation carries on after the command",
+          wait(lambda: bool(text()) and translation_final()[-1]["draft"] == text().strip(), 15),
+          f"{text()!r}")
+    translated = text()
+    translated_start = len(events())
+    log_start = log_path.stat().st_size
+    with open(feed_path, "a") as feed:
+        feed.write("cmd stop listening\n")
+
+    def stop_during_hold():
+        play_held_fixture()
+        press(0xffe3, 0xffe1, 0x20)
+        check("the hotkey stops capture while Right Ctrl is still held",
+              wait(lambda: states()[-1:] == ["idle"], 15))
+
+    hold_right_ctrl(during=stop_during_hold)
+    check("stopping during a hold emits no new text, translation or decoded command",
+          text() == translated
+          and not any(e["type"] in {"commit", "tentative", "translationPreview"}
+                      for e in events()[translated_start:])
+          and command_results(translated_start) == [{"kind": "refused"}],
+          f"{command_results(translated_start)!r} {log_path.read_text()[-1000:]}")
+    # The fixture's trace prints each edge that reaches the engine. The hold's Down did; its Up
+    # (and so its decode) never did, because the stop came first.
+    hold_trace = log_path.read_text()[log_start:]
+    check("the decoder is never invoked for a hold still open at Stop",
+          "test input: Down" in hold_trace and "test input: Up" not in hold_trace
+          and "stop listening" not in hold_trace, hold_trace[-800:])
+    entries = json.loads(history_path.read_text())["entries"]
+    translation = [entry for entry in entries if entry["mode"] == "translation"]
+    # History records what was dictated, so the erased utterance is still in it. Nothing else is: the
+    # audio played during the holds is not.
+    check("translation history contains only the two source utterances and their delivered translations",
+          len(translation) == 1 and words(translation[0]["originalText"]) == words(source) * 2
+          and translation[0]["typedText"] == first_translation.strip() + translated.strip()
+          and translation[0]["delivery"] == "delivered", f"{translation!r}")
+    check("no panic in the app log", "panicked" not in log_path.read_text(), log_path.read_text()[-600:])
 finally:
     if app is not None:
         try:

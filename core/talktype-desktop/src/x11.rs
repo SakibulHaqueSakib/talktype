@@ -1,24 +1,25 @@
 //! X11: the focused window, the toggle hotkey, the command key, and typing
 //! with XTest.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::protocol::Event;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, KEY_PRESS_EVENT,
+    self, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, KEY_PRESS_EVENT,
     KEY_RELEASE_EVENT, ModMask, PropMode, Window, WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+use x11rb::x11_utils::TryParse as _;
 
-use crate::Result;
 use crate::a11y::{self, A11y};
+use crate::{KeyBatch, Result};
 use talktype_core::{Key, TextOpKind};
 
 const SPACE: u32 = 0x20;
@@ -35,6 +36,11 @@ const REMAP_SETTLE: Duration = Duration::from_millis(30);
 const REUSE_SETTLE: Duration = Duration::from_millis(300);
 /// How long typing waits for the user to let go of Ctrl, Shift, Alt or Super.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one look at the keyboard waits for the server's round trip. The
+/// thread also drains the microphone, whose FIFO cap is much longer.
+const BARRIER_WAIT: Duration = Duration::from_millis(20);
+/// A round trip pending this long means the server or connection is stuck.
+const BARRIER_STUCK: Duration = Duration::from_secs(2);
 
 fn keysym(c: char) -> Option<u32> {
     match c {
@@ -47,15 +53,6 @@ fn keysym(c: char) -> Option<u32> {
 }
 
 pub use crate::{Hotkey, KeyEvent};
-
-/// Which hotkey a grabbed key press is (the language key, else the toggle).
-fn hotkey_of(code: u8, language: u8) -> Hotkey {
-    if code == language {
-        Hotkey::NextLanguage
-    } else {
-        Hotkey::Toggle
-    }
-}
 
 /// Right Ctrl, as the raw events show it.
 #[derive(Debug, Default)]
@@ -206,8 +203,12 @@ impl Remap {
 /// What the keyboard events mean: the hotkeys, and the command key.
 #[derive(Default)]
 struct Watch {
-    /// The key of the language hotkey.
+    /// The keys of the toggle and language hotkeys.
+    space: u8,
     l: u8,
+    /// Whether each of those keys is down (the grab also delivers the
+    /// modifiers, which are none of its business).
+    hotkeys_down: [bool; 2],
     /// The command key, if the keyboard has one.
     control_r: Option<u8>,
     command: CommandKey,
@@ -231,13 +232,30 @@ impl Watch {
         }
     }
 
-    /// Sort events, in order, the same way whenever they were read. Whether a
-    /// hotkey was among them.
-    /// Each comes with the editor that had focus when it was received.
-    fn take_all(&mut self, events: &[(Event, u64)], keys: &mut Vec<KeyEvent>) -> bool {
-        events.iter().fold(false, |any, (event, editor)| {
-            self.take(event, *editor, keys) | any
-        })
+    fn take_all(&mut self, events: &[(Event, u64)], keys: &mut Vec<KeyEvent>) {
+        for (event, editor) in events {
+            match event {
+                Event::KeyPress(key) => {
+                    if let Some(slot) = self.hotkey_slot(key.detail) {
+                        self.hotkeys_down[slot] = true;
+                    }
+                }
+                Event::KeyRelease(key) => {
+                    if let Some(slot) = self.hotkey_slot(key.detail)
+                        && std::mem::take(&mut self.hotkeys_down[slot])
+                    {
+                        let hotkey = [Hotkey::Toggle, Hotkey::NextLanguage][slot];
+                        keys.push(KeyEvent::Hotkey(hotkey, self.instant(key.time)));
+                    }
+                }
+                _ => self.command_key(event, *editor, keys),
+            }
+        }
+    }
+
+    /// 0 for the toggle key, 1 for the language key, else not a hotkey.
+    fn hotkey_slot(&self, code: u8) -> Option<usize> {
+        [self.space, self.l].iter().position(|&key| key == code)
     }
 
     /// Whether `event` is Right Ctrl going down or up.
@@ -246,20 +264,6 @@ impl Watch {
             return false;
         };
         self.control_r.map(u32::from) == Some(raw.detail)
-    }
-
-    /// Sort one event: a hotkey is kept (true), the command key's are tracked.
-    fn take(&mut self, event: &Event, editor: u64, keys: &mut Vec<KeyEvent>) -> bool {
-        match event {
-            Event::KeyPress(key) => {
-                keys.push(KeyEvent::Hotkey(hotkey_of(key.detail, self.l)));
-                true
-            }
-            _ => {
-                self.command_key(event, editor, keys);
-                false
-            }
-        }
     }
 
     /// Track Right Ctrl through its raw events. Any other key or button
@@ -286,6 +290,36 @@ impl Watch {
     }
 }
 
+/// Take `event` for a round trip whose marker is request number `marker`:
+/// the marker's time, or the event kept for the batch. A failed marker request
+/// would never be answered.
+fn marker_time(
+    event: Event,
+    window: Window,
+    marker: u64,
+    raw: &mut Vec<Event>,
+) -> Result<Option<u32>> {
+    match event {
+        Event::PropertyNotify(change) if change.window == window => Ok(Some(change.time)),
+        Event::Error(error) if error.sequence == marker as u16 => {
+            Err(format!("the X server refused the timestamp request: {error:?}").into())
+        }
+        event => {
+            raw.push(event);
+            Ok(None)
+        }
+    }
+}
+
+/// A server round trip in flight: everything raw that reaches us before its
+/// marker came before the marker.
+struct Barrier {
+    marker: u64,
+    keymap: u64,
+    sent: Instant,
+    raw: Vec<Event>,
+}
+
 pub struct X11 {
     conn: RustConnection,
     root: Window,
@@ -293,8 +327,10 @@ pub struct X11 {
     space: u8,
     return_key: u8,
     watch: Watch,
-    /// Events taken while waiting for something else.
-    backlog: VecDeque<Event>,
+    probe: Option<(Window, u32)>,
+    barrier: Option<Barrier>,
+    /// Input has been taken in full through here.
+    certified: Instant,
     a11y: Option<A11y>,
     remap: Remap,
     /// When the last key was sent.
@@ -324,7 +360,9 @@ impl X11 {
             space: 0,
             return_key: 0,
             watch: Watch::default(),
-            backlog: VecDeque::new(),
+            probe: None,
+            barrier: None,
+            certified: Instant::now(),
             a11y: None,
             last_key: Instant::now(),
             typed: HashMap::new(),
@@ -338,6 +376,7 @@ impl X11 {
         (this.space, _) = keymap
             .find(SPACE, &[])
             .ok_or("no space key on this keyboard")?;
+        this.watch.space = this.space;
         (this.watch.l, _) = keymap.find(L, &[]).ok_or("no L key on this keyboard")?;
         (this.return_key, _) = keymap
             .find(RETURN, &[])
@@ -360,7 +399,6 @@ impl X11 {
         if self.watch.control_r.is_none() {
             return Err("no Right Ctrl on this keyboard".into());
         }
-        self.watch.clock = Some(self.server_clock()?);
         self.conn
             .xinput_xi_select_events(
                 self.root,
@@ -374,12 +412,23 @@ impl X11 {
                 }],
             )?
             .check()?;
-        Ok(())
+        self.probe = Some(self.clock_window()?);
+        self.certified = Instant::now();
+        match self.barrier(Duration::from_secs(1)) {
+            Ok(Some(_)) => Ok(()),
+            result => {
+                self.probe = None;
+                self.barrier = None;
+                result.and(Err(
+                    "the X server did not answer the timestamp request".into()
+                ))
+            }
+        }
     }
 
     /// What time the X server thinks it is, and the instant that was: a
     /// property change on a window of ours is answered with a timestamp.
-    fn server_clock(&mut self) -> Result<(u32, Instant)> {
+    fn clock_window(&self) -> Result<(Window, u32)> {
         let window = self.conn.generate_id()?;
         self.conn.create_window(
             0,
@@ -399,45 +448,140 @@ impl X11 {
             .intern_atom(false, b"_TALKTYPE_TIME")?
             .reply()?
             .atom;
-        let sent = Instant::now();
-        self.conn
-            .change_property8(PropMode::APPEND, window, atom, AtomEnum::STRING, &[])?;
-        self.conn.flush()?;
-        let time = loop {
-            match self.conn.wait_for_event()? {
-                Event::PropertyNotify(change) if change.window == window => break change.time,
-                other => self.backlog.push_back(other),
+        Ok((window, atom))
+    }
+
+    /// All raw input preceding the property marker comes down the same X
+    /// connection before that marker. Leave later events for the next batch.
+    /// A round trip that does not finish within [`BARRIER_WAIT`] stays
+    /// pending, and meanwhile the batch certifies nothing new.
+    pub fn key_batch(&mut self) -> Result<KeyBatch> {
+        if self.probe.is_none() {
+            let through = Instant::now();
+            let mut events = Vec::new();
+            while let Some(event) = self.conn.poll_for_event()? {
+                if matches!(event, Event::KeyPress(_) | Event::KeyRelease(_)) {
+                    self.watch.take_all(&[(event, 0)], &mut events);
+                }
             }
+            return Ok(KeyBatch {
+                events,
+                through,
+                uncertainty: Duration::ZERO,
+                keys_up: Some(true),
+            });
+        }
+        Ok(self.barrier(BARRIER_WAIT)?.unwrap_or_else(|| KeyBatch {
+            events: Vec::new(),
+            through: self.certified,
+            uncertainty: Duration::ZERO,
+            keys_up: Some(false),
+        }))
+    }
+
+    /// Send the round trip if none is pending, then collect until its marker
+    /// arrives or `wait` is over (None).
+    fn barrier(&mut self, wait: Duration) -> Result<Option<KeyBatch>> {
+        let (window, atom) = self.probe.ok_or("no X11 timestamp window")?;
+        if self.barrier.is_none() {
+            let keymap = self.conn.query_keymap()?;
+            let keymap_seq = keymap.sequence_number();
+            // Its reply comes before the marker, so it is taken once that is
+            // here, without waiting. A dropped cookie would discard it.
+            std::mem::forget(keymap);
+            let sent = Instant::now();
+            let marker = self
+                .conn
+                .change_property8(PropMode::APPEND, window, atom, AtomEnum::STRING, &[])?
+                .sequence_number();
+            self.conn.flush()?;
+            self.barrier = Some(Barrier {
+                marker,
+                keymap: keymap_seq,
+                sent,
+                raw: Vec::new(),
+            });
+        }
+        let started = Instant::now();
+        let mut stamp = None;
+        loop {
+            let barrier = self.barrier.as_mut().unwrap();
+            while let Some(event) = self.conn.poll_for_event()? {
+                stamp = marker_time(event, window, barrier.marker, &mut barrier.raw)?;
+                if stamp.is_some() {
+                    break;
+                }
+            }
+            if stamp.is_some() || started.elapsed() >= wait {
+                break;
+            }
+            sleep(Duration::from_micros(200));
+        }
+        let Some(stamp) = stamp else {
+            if self.barrier.as_ref().unwrap().sent.elapsed() > BARRIER_STUCK {
+                return Err("the X server did not answer the timestamp request".into());
+            }
+            return Ok(None);
         };
+        let Barrier {
+            keymap, sent, raw, ..
+        } = self.barrier.take().unwrap();
         let received = Instant::now();
-        self.conn.destroy_window(window)?;
-        // It happened somewhere between the two: the middle is off by half
-        // the round trip at most.
-        Ok((time, sent + (received - sent) / 2))
-    }
-
-    fn next_event(&mut self) -> Result<Option<Event>> {
-        match self.backlog.pop_front() {
-            Some(event) => Ok(Some(event)),
-            None => Ok(self.conn.poll_for_event()?),
+        let half = (received - sent) / 2;
+        let before = self
+            .conn
+            .wait_for_reply(keymap)?
+            .ok_or("the X server refused the keyboard state query")?;
+        let before = xproto::QueryKeymapReply::try_parse(before.as_ref())?.0.keys;
+        let code = self.watch.control_r.unwrap();
+        let phys_down = before[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+        if let Some((previous, _)) = self.watch.clock {
+            for event in &raw {
+                let time = match event {
+                    Event::XinputRawKeyPress(raw) | Event::XinputRawKeyRelease(raw) => raw.time,
+                    Event::XinputRawButtonPress(raw) => raw.time,
+                    _ => continue,
+                };
+                if (time.wrapping_sub(previous) as i32) < 0 {
+                    return Err("X11 command input arrived behind its server time watermark".into());
+                }
+            }
         }
-    }
-
-    /// Every event there is, each with the editor that has focus as it is
-    /// received (for the command key's edges: a command is for the field its
-    /// speaker was looking at, not the one focus has moved to by the time the
-    /// audio has caught up with the key).
-    fn next_events(&mut self) -> Result<Vec<(Event, u64)>> {
-        let mut events = Vec::new();
-        while let Some(event) = self.next_event()? {
-            let editor = if self.watch.is_command_edge(&event) {
-                self.editor()
-            } else {
-                0
-            };
-            events.push((event, editor));
+        self.watch.clock = Some((stamp, sent + half));
+        let events = raw
+            .into_iter()
+            .map(|event| {
+                let editor = if self.watch.is_command_edge(&event) {
+                    self.editor()
+                } else {
+                    0
+                };
+                (event, editor)
+            })
+            .collect::<Vec<_>>();
+        let mut keys = Vec::new();
+        self.watch.take_all(&events, &mut keys);
+        let edge_seen = keys
+            .iter()
+            .any(|event| matches!(event, KeyEvent::CmdDown(..) | KeyEvent::CmdUp { .. }));
+        // The state query can precede an edge in this batch. Compare it only
+        // when no such edge could explain a difference.
+        if !edge_seen {
+            if let Some(cancel) = self.watch.command.reconcile(phys_down) {
+                keys.push(cancel);
+            } else if phys_down && !self.watch.command.down {
+                return Err("X11 reports Right Ctrl held without a press event".into());
+            }
         }
-        Ok(events)
+        let millisecond = Duration::from_millis(1);
+        let through = sent.checked_sub(millisecond).unwrap_or(sent);
+        self.certified = self.certified.max(through);
+        Ok(Some(KeyBatch {
+            events: keys,
+            through: self.certified,
+            uncertainty: half + millisecond,
+            keys_up: Some(!self.watch.command.down && (edge_seen || !phys_down)),
+        }))
     }
 
     /// Connect to the accessibility bus. Without it nothing is read back, so
@@ -476,6 +620,15 @@ impl X11 {
     /// Grab Ctrl+Shift+Space and Ctrl+Shift+L everywhere, with or without Caps
     /// and Num Lock.
     pub fn grab_hotkeys(&self, language: bool) -> Result<()> {
+        let repeat = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+        let no_ctrl = xkb::BoolCtrl::default();
+        let reply = self
+            .conn
+            .xkb_per_client_flags(CORE_KEYBOARD, repeat, repeat, no_ctrl, no_ctrl, no_ctrl)?
+            .reply()?;
+        if u32::from(reply.value) & u32::from(repeat) == 0 {
+            return Err("X11 cannot distinguish hotkey release from key repeat".into());
+        }
         let base = ModMask::CONTROL | ModMask::SHIFT;
         let keys = [(self.space, "Space"), (self.watch.l, "L")];
         for (code, name) in &keys[..if language { 2 } else { 1 }] {
@@ -501,43 +654,8 @@ impl X11 {
         Ok(())
     }
 
-    /// What the keyboard did since the last call. A hotkey waits for its
-    /// release, so that key repeat does not trigger it again.
     pub fn keys(&mut self) -> Result<Vec<KeyEvent>> {
-        let mut keys = Vec::new();
-        let mut hotkey = self.drain(&mut keys)?;
-        // Looks at the events again, so that a hotkey pressed meanwhile is kept.
-        if self.watch.command.down {
-            hotkey |= self.reconcile_command_key(&mut keys)?;
-        }
-        if hotkey {
-            // Still held after the timeout is not fatal: typing waits again.
-            let _ = self.wait_released();
-            // What is left is the hotkey's key repeat. The command key's
-            // events are not.
-            for (event, editor) in self.next_events()? {
-                self.watch.command_key(&event, editor, &mut keys);
-            }
-        }
-        Ok(keys)
-    }
-
-    /// Take every event there is. Whether a hotkey was among them.
-    fn drain(&mut self, keys: &mut Vec<KeyEvent>) -> Result<bool> {
-        let events = self.next_events()?;
-        Ok(self.watch.take_all(&events, keys))
-    }
-
-    /// Ask the server whether Right Ctrl is down, then take whatever events
-    /// came before the answer, and see if the two agree. Whether a hotkey was
-    /// among those events.
-    fn reconcile_command_key(&mut self, keys: &mut Vec<KeyEvent>) -> Result<bool> {
-        let code = self.watch.control_r.unwrap_or(0);
-        let state = self.conn.query_keymap()?.reply()?.keys;
-        let held = state[usize::from(code / 8)] & (1 << (code % 8)) != 0;
-        let hotkey = self.drain(keys)?;
-        keys.extend(self.watch.command.reconcile(held));
-        Ok(hotkey)
+        Ok(self.key_batch()?.events)
     }
 
     /// Type `text` into `window`. On failure, returns how many bytes of
@@ -892,49 +1010,149 @@ impl talktype_engine::Sink for X11 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_hotkey_pressed_while_the_command_key_is_held_is_still_a_hotkey() {
-        let press = |code| {
-            Event::KeyPress(x11rb::protocol::xproto::KeyPressEvent {
-                response_type: 2,
-                detail: code,
-                sequence: 0,
-                time: 0,
-                root: 0,
-                event: 0,
-                child: 0,
-                root_x: 0,
-                root_y: 0,
-                event_x: 0,
-                event_y: 0,
-                state: x11rb::protocol::xproto::KeyButMask::default(),
-                same_screen: true,
-            })
-        };
-        // Right Ctrl is down: the drain that follows the keymap query is the
-        // one that used to drop the grabbed keys.
-        let mut watch = Watch {
+    fn key_event(code: u8, time: u32) -> x11rb::protocol::xproto::KeyPressEvent {
+        x11rb::protocol::xproto::KeyPressEvent {
+            response_type: 2,
+            detail: code,
+            sequence: 0,
+            time,
+            root: 0,
+            event: 0,
+            child: 0,
+            root_x: 0,
+            root_y: 0,
+            event_x: 0,
+            event_y: 0,
+            state: x11rb::protocol::xproto::KeyButMask::default(),
+            same_screen: true,
+        }
+    }
+
+    fn press(code: u8) -> (Event, u64) {
+        (Event::KeyPress(key_event(code, 0)), 0)
+    }
+
+    fn release(code: u8, time: u32) -> (Event, u64) {
+        (Event::KeyRelease(key_event(code, time)), 0)
+    }
+
+    fn hotkey_watch() -> Watch {
+        Watch {
+            space: 65,
             l: 46,
             control_r: Some(105),
             ..Watch::default()
-        };
+        }
+    }
+
+    #[test]
+    fn a_hotkey_pressed_while_the_command_key_is_held_is_still_a_hotkey() {
+        // Right Ctrl is down: the drain that follows the keymap query is the
+        // one that used to drop the grabbed keys.
+        let mut watch = hotkey_watch();
         let now = Instant::now();
         assert_eq!(
             watch.command.pressed(true, now, 7),
             Some(KeyEvent::CmdDown(now, 7))
         );
         let mut keys = Vec::new();
-        assert!(watch.take_all(&[(press(65), 0), (press(46), 0)], &mut keys));
-        assert_eq!(
-            keys,
+        watch.take_all(&[press(65), press(65), press(46)], &mut keys);
+        assert!(keys.is_empty());
+        watch.take_all(&[release(65, 0), release(46, 0)], &mut keys);
+        assert!(matches!(
+            keys[..],
             [
-                KeyEvent::Hotkey(Hotkey::Toggle),
-                KeyEvent::Hotkey(Hotkey::NextLanguage)
+                KeyEvent::Hotkey(Hotkey::Toggle, _),
+                KeyEvent::Hotkey(Hotkey::NextLanguage, _)
             ]
-        );
+        ));
         // The command key is still held, and tracked as before.
         assert!(watch.command.down);
-        assert!(!watch.take_all(&[], &mut keys));
+    }
+
+    #[test]
+    fn modifiers_released_before_space_do_not_lose_or_invent_the_toggle() {
+        const CTRL: u8 = 37;
+        const SHIFT: u8 = 50;
+        // The grab delivers Ctrl, Shift and Space, in either release order,
+        // while Right Ctrl stays down.
+        for order in [[SHIFT, CTRL, 65], [CTRL, SHIFT, 65], [SHIFT, 65, CTRL]] {
+            let mut watch = hotkey_watch();
+            let now = Instant::now();
+            watch.command.pressed(true, now, 0);
+            let mut keys = Vec::new();
+            watch.take_all(&[press(CTRL), press(SHIFT), press(65)], &mut keys);
+            let events: Vec<_> = order.map(|code| release(code, 0)).into();
+            watch.take_all(&events, &mut keys);
+            assert!(
+                matches!(keys[..], [KeyEvent::Hotkey(Hotkey::Toggle, _)]),
+                "{order:?}: {keys:?}"
+            );
+            assert!(watch.command.down);
+        }
+        // Keys that are not hotkeys never are, and a release with no press
+        // of the hotkey does nothing.
+        let mut watch = hotkey_watch();
+        let mut keys = Vec::new();
+        watch.take_all(
+            &[press(38), release(38, 0), release(65, 0), release(46, 0)],
+            &mut keys,
+        );
+        assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn a_hotkey_is_stamped_with_the_time_of_its_release() {
+        let mut watch = hotkey_watch();
+        let now = Instant::now();
+        watch.clock = Some((1000, now));
+        let mut keys = Vec::new();
+        watch.take_all(&[press(65), release(65, 1040)], &mut keys);
+        assert_eq!(
+            keys,
+            [KeyEvent::Hotkey(
+                Hotkey::Toggle,
+                now + Duration::from_millis(40)
+            )]
+        );
+    }
+
+    #[test]
+    fn a_failed_timestamp_request_is_an_error_and_other_events_wait_for_the_batch() {
+        use x11rb::protocol::xproto::PropertyNotifyEvent;
+        let error = |sequence| {
+            Event::Error(x11rb::x11_utils::X11Error {
+                error_kind: x11rb::protocol::ErrorKind::Window,
+                error_code: 3,
+                sequence,
+                bad_value: 0,
+                minor_opcode: 0,
+                major_opcode: 18,
+                extension_name: None,
+                request_name: None,
+            })
+        };
+        let notify = |window| {
+            Event::PropertyNotify(PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window,
+                atom: 0,
+                time: 777,
+                state: x11rb::protocol::xproto::Property::NEW_VALUE,
+            })
+        };
+        let mut raw = Vec::new();
+        // The marker is request 65 539: errors name only the low 16 bits.
+        assert!(marker_time(error(3), 9, 65_539, &mut raw).is_err());
+        assert_eq!(marker_time(error(4), 9, 65_539, &mut raw).unwrap(), None);
+        assert_eq!(marker_time(notify(8), 9, 65_539, &mut raw).unwrap(), None);
+        assert_eq!(raw.len(), 2);
+        assert_eq!(
+            marker_time(notify(9), 9, 65_539, &mut raw).unwrap(),
+            Some(777)
+        );
+        assert_eq!(raw.len(), 2);
     }
 
     #[test]

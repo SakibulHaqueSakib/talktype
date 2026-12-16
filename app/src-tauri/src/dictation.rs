@@ -7,17 +7,18 @@ use crate::store::{self, HistoryEntry, Paths, Settings};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use talktype_desktop::engine::{Fault, Lang, Listener, Options, Script, State, Status, Target};
-use talktype_desktop::{serve, Control, Feed, Setup};
+use talktype_desktop::{serve, CommandButton, Control, Feed, Setup};
 use tauri::AppHandle;
 
 /// What the running service was last told to load; a settings change that leaves this alone
 /// (theme, zoom…) does not reload anything.
-type Key = (Lang, Script, Option<String>, bool, u32, bool, bool);
+type Key = (Lang, Script, Option<String>, bool, u32, bool);
 
 pub struct Dictation {
     tx: mpsc::Sender<Control>,
     quit: Arc<AtomicBool>,
     applied: Mutex<Key>,
+    button: CommandButton,
     view: Arc<Mutex<View>>,
 }
 
@@ -55,9 +56,8 @@ fn options(s: &Settings) -> (Options, Key, View) {
     o.plain = !s.auto_punctuation;
     o.pause_s = s.pause_ms as f32 / 1000.0;
     o.type_at_pause_only = s.type_at_pause_only;
-    // Off unless the wake model is installed: loading it is an error, and the setting is off by default.
-    o.wake = s.wake_word;
-    let key = (lang, script, target, o.plain, s.pause_ms, o.type_at_pause_only, o.wake);
+    o.wake = false;
+    let key = (lang, script, target, o.plain, s.pause_ms, o.type_at_pause_only);
     let view = View { translating, src: s.source_lang.clone(), dst: s.target_lang.clone() };
     (o, key, view)
 }
@@ -71,11 +71,13 @@ pub fn start(app: &AppHandle, paths: &Paths, s: &Settings, feed: Option<String>)
     let mapper = Mapper { app: app.clone(), paths: paths.clone(), view: view.clone(), inner: Mutex::default() };
     let listener: Listener = Arc::new(move |status| mapper.handle(status));
     let (models, flag) = (paths.models.clone(), quit.clone());
+    let button = CommandButton::default();
+    let service_button = button.clone();
     let spawned = std::thread::Builder::new().name("dictation".into()).spawn(move || {
         let mut options = o;
         while !flag.load(Ordering::Relaxed) {
             let feed = feed.as_ref().and_then(|path| Feed::open(path.into()).map_err(|e| eprintln!("talktype: --test-feed: {e}")).ok());
-            let setup = Setup { options, models: &models, asr_dir: None, feed, language_hotkey: false };
+            let setup = Setup { options, models: &models, asr_dir: None, feed, language_hotkey: false, command_button: Some(service_button.clone()) };
             match serve(setup, Some(&rx), &flag, &listener) {
                 Ok(()) => return,
                 Err(e) => {
@@ -101,15 +103,15 @@ pub fn start(app: &AppHandle, paths: &Paths, s: &Settings, feed: Option<String>)
     if let Err(e) = spawned {
         eprintln!("talktype: cannot start the dictation thread: {e}");
     }
-    Dictation { tx, quit, applied: Mutex::new(key), view }
+    Dictation { tx, quit, applied: Mutex::new(key), button, view }
 }
 
 impl Dictation {
     pub fn toggle(&self) {
-        let _ = self.tx.send(Control::Toggle);
+        let _ = self.tx.send(Control::Toggle(std::time::Instant::now()));
     }
     pub fn command_key(&self, down: bool) {
-        let _ = self.tx.send(Control::CommandKey(down));
+        self.button.set(down);
     }
     pub fn undo(&self) {
         let _ = self.tx.send(Control::Undo);
