@@ -415,7 +415,7 @@ try:
           text() == translated
           and not any(e["type"] in {"commit", "tentative", "translationPreview"}
                       for e in events()[translated_start:])
-          and command_results(translated_start) == [{"kind": "refused"}],
+          and [r["kind"] for r in command_results(translated_start)] == ["refused"],
           f"{command_results(translated_start)!r} {log_path.read_text()[-1000:]}")
     # The fixture's trace prints each edge that reaches the engine. The hold's Down did; its Up
     # (and so its decode) never did, because the stop came first.
