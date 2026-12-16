@@ -1,4 +1,4 @@
-# TalkType for Windows (test build 0.1.2)
+# TalkType for Windows (test build 0.1.6)
 
 Early Windows test build with the English speech and punctuation models bundled (offline after install, no account).
 
@@ -10,7 +10,7 @@ Early Windows test build with the English speech and punctuation models bundled 
 
 ## How to install
 
-1. Download the `TalkType_0.1.2_x64-setup.exe` installer from the GitHub Actions workflow artifact (`talktype-0.1.2-windows-x64-nsis`).
+1. Download `talktype-0.1.6-x64-setup.exe` from the GitHub release `v0.1.6-test`, and optionally check it against `talktype-0.1.6-x64-setup.exe.sha256`.
 2. Double-click the installer to run it.
 3. **Windows SmartScreen warning:** Because this test build is **unsigned**, Windows Defender SmartScreen will show *"Windows protected your PC"*. Click **More info**, then click **Run anyway**.
 4. Follow the installer prompts (installs for the current user — no Administrator privileges required).
@@ -19,7 +19,12 @@ Early Windows test build with the English speech and punctuation models bundled 
 ## Shortcuts
 
 - **Ctrl+Shift+Space** — start or stop dictation.
-- **Hold Right Ctrl** (while dictating) — speak a voice command (`delete last word`, `delete that`, `undo`, `new line`, `new paragraph`, `stop listening`). Holding Right Ctrl together with another key or mouse click keeps working as a normal shortcut.
+- **Hold Right Ctrl** (while dictating) — speak a voice command, then release: **erase** / **delete** (last word), **delete three** (up to 20 words), **delete that** / **scratch that**, **undo**, **new line**, **new paragraph**, **stop**. Holding Right Ctrl together with another key or mouse click keeps working as a normal shortcut. If Windows reports the key late or inconsistently, the command is cancelled and nothing is typed.
+
+## If something goes wrong
+
+- Startup problems (shortcut taken by another app, microphone blocked by Windows privacy settings, missing model) now show a message in the TalkType window with **Retry**.
+- A diagnostic log is kept at `%APPDATA%\org.talktype.app\logs\talktype.log` (also via **Settings → Open log folder** or the tray menu). It records errors and crash details, never your dictated text. Please send it along with any bug report.
 
 ## Known limits in this test build
 
