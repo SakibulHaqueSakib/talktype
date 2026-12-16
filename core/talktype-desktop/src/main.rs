@@ -83,7 +83,7 @@ fn print(status: Status) {
         Status::Stopped => {}
         Status::CommandCancelled(why) => line(format!("Command cancelled: {why}")),
         Status::NotTyped(text) => line(format!("not typed (copy it from here): {text}")),
-        Status::Refused(text) | Status::Note(text) | Status::Error { message: text, .. } => {
+        Status::Refused(text) | Status::Note(text) | Status::ConfirmPending(text) | Status::Error { message: text, .. } => {
             line(text);
         }
     }

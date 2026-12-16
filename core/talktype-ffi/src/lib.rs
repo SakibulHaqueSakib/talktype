@@ -253,7 +253,7 @@ fn convert(status: Status) -> Option<StatusEvent> {
             },
             message,
         },
-        Status::Note(text) => StatusEvent::Note { text },
+        Status::Note(text) | Status::ConfirmPending(text) => StatusEvent::Note { text },
         Status::Original { source, ms } => StatusEvent::Original { source, ms },
         Status::TranslationFailed { error, source } => {
             StatusEvent::TranslationFailed { error, source }

@@ -127,6 +127,8 @@ pub enum Status {
         fault: Fault,
         message: String,
     },
+    /// A command waits for a second identical hold to confirm it.
+    ConfirmPending(String),
     /// Anything else worth a line (focus moved...).
     Note(String),
 }
@@ -1531,7 +1533,7 @@ impl<'a> Session<'a> {
                     generation,
                     armed: Instant::now(),
                 });
-                self.emit(Status::Note(
+                self.emit(Status::ConfirmPending(
                     "Hold and say the same command again to confirm".into(),
                 ));
                 return;

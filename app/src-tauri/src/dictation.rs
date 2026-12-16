@@ -280,7 +280,7 @@ impl Mapper {
                 };
                 self.error(kind, message, None);
             }
-            Status::Note(text) if text == "Hold and say the same command again to confirm" => {
+            Status::ConfirmPending(text) => {
                 self.emit(E::CommandResult { result: C::Confirm { text } });
             }
             Status::Note(text) => eprintln!("talktype: {text}"),
