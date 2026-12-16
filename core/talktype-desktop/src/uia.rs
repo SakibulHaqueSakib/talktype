@@ -444,9 +444,9 @@ impl Uia {
         };
         if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
             eprintln!(
-                "uia: read_back waited_ok={} still_quiet={still_quiet} typed={:?}",
+                "uia: read_back waited_ok={} still_quiet={still_quiet} typed_chars={}",
                 waited.is_ok(),
-                typed_norm
+                typed_norm.chars().count()
             );
         }
         let Ok(seen) = waited else {
@@ -513,7 +513,7 @@ impl Uia {
         };
         if std::env::var_os("TALKTYPE_DEBUG_UIA").is_some() {
             eprintln!(
-                "uia: erase check gen_ok={generation_ok} rid_eq={} chars={}/{} sel={} bh={} bl={}/{} ah={} al={}/{} ends={} before_tail={:?}",
+                "uia: erase check gen_ok={generation_ok} rid_eq={} chars={}/{} sel={} bh={} bl={}/{} ah={} al={}/{} ends={}",
                 owned.runtime_id == runtime_id,
                 expected_chars,
                 owned.chars,
@@ -525,7 +525,6 @@ impl Uia {
                 before.after_len,
                 owned.after_len,
                 before.before.ends_with(&expected_norm),
-                before.before.chars().rev().take(30).collect::<String>()
             );
         }
         if !generation_ok

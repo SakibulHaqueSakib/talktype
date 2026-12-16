@@ -150,14 +150,18 @@ export async function deleteModels(id: string) {
 function onDictation(e: DictationEvent) {
   if (e.type === "state") {
     app.session = e.state;
-    if (e.state.kind === "listening" || e.state.kind === "loading") app.error = null;
-    if (e.state.kind === "listening") app.rescue = null;
+    if (e.state.kind === "listening") {
+      app.error = null;
+      app.rescue = null;
+    }
   } else if (e.type === "error") {
     if (e.kind === "deliveryFailed") {
       app.rescue = e.savedText ?? e.message;
     } else {
       app.error = { kind: e.kind, message: e.message };
     }
+  } else if (e.type === "errorCleared") {
+    app.error = null;
   }
 }
 
@@ -167,7 +171,6 @@ export async function dismissError() {
 }
 
 export async function retryDictation() {
-  app.error = null;
   await api.dictationRetry();
 }
 

@@ -173,13 +173,23 @@
         break;
       case "commandResult": showToast({ kind: "outcome", result: e.result }, e.result.kind === "confirm" ? 5000 : 2500); break;
       case "error": showToast({ kind: "error", error: e.kind, message: e.message, saved: e.savedText }, 8000); break;
+      case "errorCleared":
+        if (toast?.kind === "error") {
+          toast = null;
+          clearTimeout(toastTimer);
+        }
+        break;
     }
   }
 
+  let presentSeq = 0;
   function present(v: Variant) {
+    const seq = ++presentSeq;
     shown = v;
     visible = true;
-    void api.overlaySet(v);
+    void api.overlaySet(v).catch(() => {
+      if (seq === presentSeq) visible = false;
+    });
   }
 
   $effect(() => {
@@ -197,9 +207,10 @@
         else if (visible) {
           leaving = true;
           t2 = window.setTimeout(() => {
+            presentSeq++;
             visible = false;
             leaving = false;
-            void api.overlaySet(null);
+            void api.overlaySet(null).catch(() => {});
           }, 180);
         }
       }, hold ? 0 : 1200);

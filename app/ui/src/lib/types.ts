@@ -27,7 +27,8 @@ export type DictationEvent =
   | { type: "commit"; text: string; lang: string }
   | { type: "translationPreview"; source: string; sourceLang: string; draft: string; targetLang: string; isFinal: boolean }
   | { type: "commandResult"; result: CommandOutcome }
-  | { type: "error"; kind: ErrorKind; message: string; savedText: string | null };
+  | { type: "error"; kind: ErrorKind; message: string; savedText: string | null }
+  | { type: "errorCleared" };
 
 export type ThemeSetting = "system" | "light" | "dark" | "hc-light" | "hc-dark";
 

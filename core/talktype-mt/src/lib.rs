@@ -5,10 +5,50 @@ mod ffi;
 
 pub use ffi::OpenCc;
 
-use std::path::Path;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub type Result<T> = std::result::Result<T, String>;
+#[derive(Debug)]
+pub enum Error {
+    MissingModel { path: PathBuf, detail: String },
+    AccessDenied { path: PathBuf, source: io::Error },
+    Io { path: PathBuf, source: io::Error },
+    Script(String),
+    Model(String),
+    InvalidLanguage(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingModel { path, detail } => {
+                write!(f, "missing translation model {}: {detail}", path.display())
+            }
+            Self::AccessDenied { path, source } => {
+                write!(f, "cannot access translation model {}: {source}", path.display())
+            }
+            Self::Io { path, source } => {
+                write!(f, "cannot read translation model {}: {source}", path.display())
+            }
+            Self::Script(msg) | Self::Model(msg) | Self::InvalidLanguage(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::AccessDenied { source, .. } | Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -39,7 +79,7 @@ impl Lang {
 }
 
 impl FromStr for Lang {
-    type Err = String;
+    type Err = Error;
 
     fn from_str(name: &str) -> Result<Self> {
         match name {
@@ -55,7 +95,9 @@ impl FromStr for Lang {
             .into_iter()
             .find(|lang| lang.code() == name)
             .ok_or_else(|| {
-                format!("unknown language {name:?}: use en, es, bn, zh (zh-Hans), zh-Hant or yue")
+                Error::InvalidLanguage(format!(
+                    "unknown language {name:?}: use en, es, bn, zh (zh-Hans), zh-Hant or yue"
+                ))
             }),
         }
     }
@@ -165,8 +207,20 @@ impl Translator {
 
 /// The Marian config for the model files in `dir` (Firefox's names).
 fn config(dir: &Path) -> Result<String> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("missing translation model {}: {e}", dir.display()))?;
+    let entries = std::fs::read_dir(dir).map_err(|source| match source.kind() {
+        io::ErrorKind::NotFound => Error::MissingModel {
+            path: dir.to_path_buf(),
+            detail: source.to_string(),
+        },
+        io::ErrorKind::PermissionDenied => Error::AccessDenied {
+            path: dir.to_path_buf(),
+            source,
+        },
+        _ => Error::Io {
+            path: dir.to_path_buf(),
+            source,
+        },
+    })?;
     let files: Vec<String> = entries
         .filter_map(|entry| entry.ok()?.path().to_str().map(str::to_owned))
         .collect();
@@ -179,7 +233,10 @@ fn config(dir: &Path) -> Result<String> {
         })
     };
     let need = |prefix: &str| {
-        find(prefix).ok_or_else(|| format!("no {prefix}* file in {}", dir.display()))
+        find(prefix).ok_or_else(|| Error::MissingModel {
+            path: dir.to_path_buf(),
+            detail: format!("no {prefix}* file"),
+        })
     };
     let (source_vocab, target_vocab) = match find("vocab.") {
         Some(shared) => (shared, shared),
@@ -260,5 +317,39 @@ mod tests {
         assert_eq!(convert(ZhHans, ZhHant, "汉语"), "漢語");
         assert_eq!(convert(ZhHant, ZhHans, "漢語"), "汉语");
         assert_eq!(convert(Yue, ZhHans, "佢唔嚟咗"), "他不嚟了");
+    }
+
+    #[test]
+    fn config_distinguishes_missing_files_from_access_denied() {
+        let base = std::env::temp_dir().join(format!(
+            "talktype-mt-cfg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let missing = base.join("does-not-exist");
+        assert!(matches!(config(&missing), Err(Error::MissingModel { .. })));
+
+        // Existing pack directory missing `model.*` must still report MissingModel.
+        let incomplete = base.join("incomplete");
+        std::fs::create_dir_all(&incomplete).unwrap();
+        std::fs::write(incomplete.join("vocab.en.spm"), b"v").unwrap();
+        std::fs::write(incomplete.join("lex.s2t.bin"), b"l").unwrap();
+        assert!(matches!(config(&incomplete), Err(Error::MissingModel { .. })));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = base.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = config(&locked);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(err, Err(Error::AccessDenied { .. })), "{err:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

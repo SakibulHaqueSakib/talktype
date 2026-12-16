@@ -54,9 +54,7 @@ impl Recognizer {
     ) -> Result<Self> {
         let file = |name: &str| -> Result<Option<String>> {
             let path = dir.join(name);
-            if !path.is_file() {
-                return Err(format!("missing model file {}", path.display()).into());
-            }
+            crate::check_model_file(&path)?;
             Ok(Some(
                 path.to_str().ok_or("model path must be UTF-8")?.into(),
             ))

@@ -53,9 +53,7 @@ pub fn load(model: &Path, canary: bool, pause_s: f32) -> Result<Vad> {
 }
 
 fn detector(model: &Path, silence_s: f32) -> Result<VoiceActivityDetector> {
-    if !model.is_file() {
-        return Err(format!("missing model file {}", model.display()).into());
-    }
+    crate::check_model_file(model)?;
     let config = VadModelConfig {
         silero_vad: SileroVadModelConfig {
             model: Some(model.to_str().ok_or("model path must be UTF-8")?.into()),

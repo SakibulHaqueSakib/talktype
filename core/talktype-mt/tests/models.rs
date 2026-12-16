@@ -30,5 +30,5 @@ fn a_missing_model_is_an_error() {
     let error = Translator::load(Path::new("/nonexistent"), Lang::En, Lang::Es)
         .err()
         .unwrap();
-    assert!(error.contains("en_es"), "{error}");
+    assert!(error.to_string().contains("en_es"), "{error}");
 }

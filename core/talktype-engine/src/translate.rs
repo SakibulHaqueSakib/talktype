@@ -69,6 +69,23 @@ pub(crate) fn start_from(
         let id = format!("mt-{from}-{to}");
         let legacy = Path::new("mt").join(format!("{from}_{to}"));
         talktype_models::model_dir(cache, fallback, &id, &legacy)
+    })
+    .map_err(|err| -> Box<dyn std::error::Error> {
+        match err {
+            talktype_mt::Error::MissingModel { path, detail } => {
+                Box::new(crate::ModelLoadError::Missing {
+                    path,
+                    detail: Some(detail),
+                })
+            }
+            talktype_mt::Error::AccessDenied { path, source } => {
+                Box::new(crate::ModelLoadError::AccessDenied { path, source })
+            }
+            talktype_mt::Error::Io { path, source } => {
+                Box::new(crate::ModelLoadError::Io { path, source })
+            }
+            other => Box::new(other),
+        }
     })?;
     // The first translation sets up the model's backend: do it now, not on
     // the first thing the user says.

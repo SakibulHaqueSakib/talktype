@@ -87,6 +87,7 @@ mod dictation {
         pub fn quit(&self) {}
         pub fn settings_changed(&self, _: &crate::store::Settings) {}
         pub fn models_changed(&self, _: &crate::store::Settings) {}
+        pub fn retry(&self, _: &crate::store::Settings, _: Option<crate::events::ErrorKind>) {}
     }
 }
 
@@ -107,7 +108,7 @@ pub fn emit(app: &AppHandle, ev: DictationEvent) {
                 let ctx = app.state::<Ctx>();
                 let mut s = ctx.session.lock().unwrap_or_else(|e| e.into_inner());
                 s.state = state.clone();
-                if matches!(state, SessionState::Listening { .. } | SessionState::Loading { .. }) {
+                if matches!(state, SessionState::Listening { .. }) {
                     s.last_error = None;
                 }
             }
@@ -118,6 +119,15 @@ pub fn emit(app: &AppHandle, ev: DictationEvent) {
                 app.state::<Ctx>().session.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(ev.clone());
             }
             tray::on_error(app, *kind);
+        }
+        DictationEvent::ErrorCleared => {
+            let state = {
+                let ctx = app.state::<Ctx>();
+                let mut s = ctx.session.lock().unwrap_or_else(|e| e.into_inner());
+                s.last_error = None;
+                s.state.clone()
+            };
+            tray::on_session(app, &state);
         }
         _ => {}
     }
@@ -257,10 +267,13 @@ fn dictation_state(ctx: State<Ctx>) -> DictationSnapshot {
 
 #[tauri::command]
 fn dictation_retry(ctx: State<Ctx>) {
-    ctx.session.lock().unwrap_or_else(|e| e.into_inner()).last_error = None;
+    let last_kind = match &ctx.session.lock().unwrap_or_else(|e| e.into_inner()).last_error {
+        Some(DictationEvent::Error { kind, .. }) => Some(*kind),
+        _ => None,
+    };
     let settings = store::settings_get(&ctx.paths);
     if let Some(d) = ctx.dictation.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        d.models_changed(&settings);
+        d.retry(&settings, last_kind);
     }
 }
 

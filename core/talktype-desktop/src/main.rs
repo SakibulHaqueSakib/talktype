@@ -110,6 +110,8 @@ fn dictate(
         feed: feed.map(Feed::open).transpose()?,
         language_hotkey: true,
         command_button: None,
+        start_on_ready: None,
+        on_ready: None,
     };
     if ibus {
         talktype_desktop::serve_ibus(setup, None, &quit, &listener())

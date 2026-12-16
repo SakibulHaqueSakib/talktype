@@ -38,6 +38,65 @@ use x11::X11;
 
 pub type Result<T> = talktype_engine::Result<T>;
 
+/// Win32 `ERROR_HOTKEY_ALREADY_REGISTERED` (1409 / `0x0581`).
+pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
+
+/// Typed Windows global-hotkey registration failure carrying the Win32 error code when present.
+#[derive(Debug)]
+pub struct HotkeyError {
+    pub hotkey: &'static str,
+    pub win32_code: Option<u32>,
+    pub detail: String,
+}
+
+impl std::fmt::Display for HotkeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for HotkeyError {}
+
+/// Parse a Win32 error code out of an `HRESULT_FROM_WIN32` hex token (`0x8007XXXX`).
+pub fn parse_win32_hresult_code(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(9) {
+        if bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            let hex = text.get(i + 2..i + 10)?;
+            if let Ok(hr) = u32::from_str_radix(hex, 16)
+                && (hr & 0xFFFF_0000) == 0x8007_0000
+            {
+                return Some(hr & 0x0000_FFFF);
+            }
+        }
+    }
+    None
+}
+
+/// Wrap Windows `RegisterHotKey` startup errors into a typed [`HotkeyError`] preserving the Win32 code.
+pub fn classify_windows_hotkey_error(
+    err: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    let detail = err.to_string();
+    let lower = detail.to_ascii_lowercase();
+    let hotkey = if lower.contains("cannot register ctrl+shift+space") {
+        Some("Ctrl+Shift+Space")
+    } else if lower.contains("cannot register ctrl+shift+l") {
+        Some("Ctrl+Shift+L")
+    } else {
+        None
+    };
+    let Some(hotkey) = hotkey else {
+        return err;
+    };
+    let win32_code = parse_win32_hresult_code(&detail);
+    Box::new(HotkeyError {
+        hotkey,
+        win32_code,
+        detail,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hotkey {
     /// Ctrl+Shift+Space: start or stop dictation.
@@ -159,6 +218,10 @@ pub struct Setup<'a> {
     /// tool; the app has a picker).
     pub language_hotkey: bool,
     pub command_button: Option<CommandButton>,
+    /// Start dictation once the route and models are ready (e.g. carried through startup recovery).
+    pub start_on_ready: Option<Instant>,
+    /// Called once models and route are ready, and after a requested `Control::Configure` succeeds.
+    pub on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 enum Fed {
@@ -367,18 +430,18 @@ pub fn serve(
         true,
         listener.clone(),
     )?;
-    let route = windows::Windows::connect(setup.language_hotkey)?;
+    let route = windows::Windows::connect(setup.language_hotkey)
+        .map_err(classify_windows_hotkey_error)?;
+    if let Some(err) = route.uia_error() {
+        return Err(format!(
+            "UI Automation is unavailable ({err}): dictation needs it to check for password fields"
+        )
+        .into());
+    }
     note(
         listener,
         "Right Ctrl commands are unavailable on this route. Use the command button in the app.",
     );
-    if let Some(err) = route.uia_error() {
-        error(
-            listener,
-            Fault::Other,
-            format!("UI Automation is unavailable ({err}): dictation needs it to check for password fields"),
-        );
-    }
     serve_on(setup, models, route, control, quit, listener)
 }
 
@@ -420,6 +483,30 @@ pub fn serve_ibus(
     Err("IBus is only supported on Linux".into())
 }
 
+/// Coalesce controls queued while models or the route were initializing:
+/// keep at most one pending Start so extra queued toggles never flip recording back off.
+pub fn drain_startup_controls(
+    mut pending_start: Option<Instant>,
+    queued: impl IntoIterator<Item = Control>,
+) -> (Option<Instant>, Option<Options>) {
+    let mut pending_config = None;
+    for asked in queued {
+        match asked {
+            Control::Start(at) | Control::Toggle(at) => {
+                pending_start.get_or_insert(at);
+            }
+            Control::Stop(_) => {
+                pending_start = None;
+            }
+            Control::Configure(wanted) => {
+                pending_config = Some(wanted);
+            }
+            Control::Undo => {}
+        }
+    }
+    (pending_start, pending_config)
+}
+
 fn serve_on(
     mut setup: Setup,
     mut models: Models,
@@ -429,6 +516,7 @@ fn serve_on(
     listener: &Listener,
 ) -> Result<()> {
     let mut options = setup.options;
+    let mut pending_start = setup.start_on_ready.take();
     note(
         listener,
         format!(
@@ -452,11 +540,31 @@ fn serve_on(
             (false, true) => "ready: Ctrl+Shift+Space starts and stops dictation",
         },
     );
+    if let Some(on_ready) = &setup.on_ready {
+        on_ready();
+    }
+    let mut initial_configure = None;
+    if let Some(rx) = control {
+        let (start, cfg) = drain_startup_controls(pending_start, rx.try_iter());
+        pending_start = start;
+        initial_configure = cfg;
+    }
 
     loop {
-        let next = run(
-            &models, &mut route, quit, options, &mut setup, control, listener,
-        )?;
+        let next = if let Some(wanted) = initial_configure.take() {
+            Next::Configure(wanted)
+        } else {
+            run(
+                &models,
+                &mut route,
+                quit,
+                options,
+                &mut setup,
+                control,
+                pending_start.take(),
+                listener,
+            )?
+        };
         let start = Instant::now();
         let wanted = match next {
             Next::Quit => return Ok(()),
@@ -467,6 +575,7 @@ fn serve_on(
         // at once (plan §1.5).
         drop(models);
         let before = options;
+        let mut configure_failed = false;
         models = loop {
             let mut trying = wanted.unwrap_or(options);
             trying.wake = false;
@@ -479,10 +588,19 @@ fn serve_on(
                     break models;
                 }
                 Err(e) if wanted.is_some() => {
+                    configure_failed = true;
                     // Asked for by name: say why not, and go back.
+                    let fault = if matches!(
+                        e.downcast_ref::<engine::ModelLoadError>(),
+                        Some(engine::ModelLoadError::Missing { .. })
+                    ) {
+                        Fault::ModelMissing
+                    } else {
+                        Fault::Other
+                    };
                     error(
                         listener,
-                        Fault::ModelMissing,
+                        fault,
                         format!("cannot switch to {}: {e}", trying.lang.name()),
                     );
                     options = before;
@@ -507,8 +625,16 @@ fn serve_on(
                 start.elapsed().as_millis()
             ),
         );
+        if !configure_failed && let Some(on_ready) = &setup.on_ready {
+            on_ready();
+        }
         // Presses made while loading are not further switches.
         route.keys()?;
+        if let Some(rx) = control {
+            let (start, cfg) = drain_startup_controls(pending_start, rx.try_iter());
+            pending_start = start;
+            initial_configure = cfg;
+        }
     }
 }
 
@@ -998,6 +1124,7 @@ impl Active<'_> {
 
 /// Dictate with one set of models until the user quits, asks for the next
 /// language, or requests other options.
+#[allow(clippy::too_many_arguments)]
 fn run(
     models: &Models,
     route: &mut impl Route,
@@ -1005,6 +1132,7 @@ fn run(
     options: Options,
     setup: &mut Setup,
     control: Option<&Receiver<Control>>,
+    mut pending_start: Option<Instant>,
     listener: &Listener,
 ) -> Result<Next> {
     let mut feed = setup.feed.as_mut();
@@ -1063,6 +1191,11 @@ fn run(
             })
             .collect();
         let mut undo = false;
+        if let Some(at) = pending_start.take()
+            && session.is_none()
+        {
+            hotkeys.push((Hotkey::Toggle, at));
+        }
         for asked in control.into_iter().flat_map(|c| c.try_iter()) {
             match asked {
                 Control::Toggle(at) => hotkeys.push((Hotkey::Toggle, at)),
@@ -1747,5 +1880,49 @@ mod boundary_tests {
         assert!(fifo.recovering && !keyboard_down && resync.is_none());
         let (fifo, _, resync) = input(Vec::new(), true).start_state();
         assert!(!fifo.recovering && resync == Some(0));
+    }
+
+    #[test]
+    fn startup_controls_carry_one_start_without_extra_toggles_flipping_it_off() {
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_millis(50);
+        let t3 = t1 + Duration::from_millis(100);
+        let (start, cfg) = drain_startup_controls(
+            Some(t1),
+            [Control::Toggle(t2), Control::Toggle(t3), Control::Undo],
+        );
+        assert_eq!(start, Some(t1));
+        assert!(cfg.is_none());
+
+        let (start, _) = drain_startup_controls(None, [Control::Toggle(t1), Control::Toggle(t2)]);
+        assert_eq!(start, Some(t1));
+
+        let opts = Options::new(engine::Lang::Es, engine::Script::Hans);
+        let (start, cfg) = drain_startup_controls(
+            Some(t1),
+            [Control::Configure(opts), Control::Stop(t2)],
+        );
+        assert_eq!(start, None);
+        assert_eq!(cfg.map(|o| o.lang), Some(engine::Lang::Es));
+    }
+
+    #[test]
+    fn windows_hotkey_error_preserves_win32_error_code() {
+        let already = classify_windows_hotkey_error(
+            "cannot register Ctrl+Shift+Space (already taken?): Hot key is already registered. (0x80070581)".into(),
+        );
+        let hk = already.downcast_ref::<HotkeyError>().unwrap();
+        assert_eq!(hk.hotkey, "Ctrl+Shift+Space");
+        assert_eq!(hk.win32_code, Some(ERROR_HOTKEY_ALREADY_REGISTERED));
+
+        let denied = classify_windows_hotkey_error(
+            "cannot register Ctrl+Shift+Space (already taken?): Access is denied. (0x80070005)".into(),
+        );
+        let hk = denied.downcast_ref::<HotkeyError>().unwrap();
+        assert_eq!(hk.hotkey, "Ctrl+Shift+Space");
+        assert_eq!(hk.win32_code, Some(5));
+
+        let other = classify_windows_hotkey_error("cannot install Windows input hooks: boom".into());
+        assert!(other.downcast_ref::<HotkeyError>().is_none());
     }
 }

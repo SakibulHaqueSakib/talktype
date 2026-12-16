@@ -240,8 +240,7 @@ pub struct WakeNet {
 
 impl WakeNet {
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("missing wake model {} ({e})", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|e| crate::map_model_io(path, e))?;
         Self::parse(&bytes)
     }
 
