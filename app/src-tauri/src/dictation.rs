@@ -257,9 +257,9 @@ impl Mapper {
             Status::PutBack(text) => self.emit(E::CommandResult { result: C::Undone { text } }),
             Status::LineBreak => self.emit(E::CommandResult { result: C::Executed { name: "New line".into() } }),
             Status::Stopped => self.emit(E::CommandResult { result: C::Executed { name: "Stop listening".into() } }),
-            Status::Refused(why) | Status::CommandCancelled(why) => {
-                eprintln!("talktype: {why}");
-                self.emit(E::CommandResult { result: C::Refused });
+            Status::Refused(reason) | Status::CommandCancelled(reason) => {
+                eprintln!("talktype: {reason}");
+                self.emit(E::CommandResult { result: C::Refused { reason } });
             }
             Status::NotTyped(text) => {
                 if let Some(entry) = &mut inner.entry {
@@ -277,6 +277,9 @@ impl Mapper {
                     Fault::Other => ErrorKind::Other,
                 };
                 self.error(kind, message, None);
+            }
+            Status::Note(text) if text == "Hold and say the same command again to confirm" => {
+                self.emit(E::CommandResult { result: C::Confirm { text } });
             }
             Status::Note(text) => eprintln!("talktype: {text}"),
         }

@@ -14,7 +14,7 @@ use crate::Language;
 /// An edit to the text TalkType has typed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
-    /// The last N words (2 to 20, or 1).
+    /// The last N words (1 to 20).
     DeleteWords(usize),
     /// The last segment: an utterance, or a translated sentence.
     DeleteSegment,
@@ -27,6 +27,17 @@ pub enum Intent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Edit(Intent),
+    Backspace,
+    DeleteSentence,
+    DeleteAll,
+    Redo,
+    SelectWord,
+    SelectSentence,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    Send,
     /// End capture.
     Stop,
 }
@@ -56,14 +67,9 @@ struct Table {
     language: Language,
     reviewed: bool,
     spoken_phrases: Vec<String>,
-    delete_word: Vec<String>,
+    phrases: Vec<(String, Command)>,
     /// (before {n}, after {n})
     delete_words: Vec<(String, String)>,
-    delete_segment: Vec<String>,
-    undo: Vec<String>,
-    new_line: Vec<String>,
-    new_paragraph: Vec<String>,
-    stop: Vec<String>,
 }
 
 pub struct Commands {
@@ -105,10 +111,42 @@ impl Commands {
 
     /// The command that `heard` says exactly, in this language or English.
     pub fn parse(&self, heard: &str) -> Option<Command> {
-        [Some(&self.own), self.english.as_ref()]
-            .into_iter()
-            .flatten()
-            .find_map(|table| table.find(&normalize(table.language, heard, &self.simplify)))
+        self.parse_unambiguous(heard).ok().flatten()
+    }
+
+    /// Distinguish conflicting full matches from an unrecognized phrase.
+    pub fn parse_unambiguous(&self, heard: &str) -> Result<Option<Command>, AmbiguousCommand> {
+        let mut matched = None;
+        for table in std::iter::once(&self.own).chain(self.english.as_ref()) {
+            let text = normalize(table.language, heard, &self.simplify);
+            let mut candidates = vec![(text.as_str(), false, false)];
+            let (hesitation, polite) = edge_markers(table.language);
+            let mut at = 0;
+            while let Some(&(candidate, hesitated, softened)) = candidates.get(at) {
+                at += 1;
+                for (markers, used, next) in [
+                    (hesitation, hesitated, (true, softened)),
+                    (polite, softened, (hesitated, true)),
+                ] {
+                    if !used {
+                        for marker in markers {
+                            candidates.extend(
+                                strip_edges(table.language, candidate, marker)
+                                    .map(|text| (text, next.0, next.1)),
+                            );
+                        }
+                    }
+                }
+
+                for command in table.find(candidate, hesitated || softened) {
+                    if matched.is_some_and(|previous| previous != command) {
+                        return Err(AmbiguousCommand);
+                    }
+                    matched = Some(command);
+                }
+            }
+        }
+        Ok(matched)
     }
 }
 
@@ -120,19 +158,48 @@ fn chinese(language: Language) -> bool {
     matches!(language, Language::Mandarin | Language::Cantonese)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmbiguousCommand;
+
+fn edge_markers(language: Language) -> (&'static [&'static str], &'static [&'static str]) {
+    match language {
+        Language::English => (&["uh", "um"], &["please"]),
+        Language::Spanish => (&["eh", "em"], &["por favor"]),
+        Language::Bengali => (&["উম"], &["দয়া করে", "দয়া করে"]),
+        Language::Mandarin => (&["呃", "嗯"], &["请", "請"]),
+        Language::Cantonese => (&["呃", "嗯"], &["唔该", "唔該"]),
+    }
+}
+
+fn strip_edges<'a>(
+    language: Language,
+    text: &'a str,
+    marker: &str,
+) -> impl Iterator<Item = &'a str> {
+    let prefix = text.strip_prefix(marker);
+    let suffix = text.strip_suffix(marker);
+    let (prefix, suffix) = if chinese(language) {
+        (prefix, suffix)
+    } else {
+        (
+            prefix.and_then(|rest| rest.strip_prefix(' ')),
+            suffix.and_then(|rest| rest.strip_suffix(' ')),
+        )
+    };
+    prefix
+        .into_iter()
+        .chain(suffix)
+        .filter(|rest| !rest.is_empty())
+}
+
 impl Table {
     fn load(language: Language, simplify: &Simplify) -> Result<Self, String> {
         let mut table = Self {
             language,
             reviewed: false,
             spoken_phrases: vec![],
-            delete_word: vec![],
+            phrases: vec![],
             delete_words: vec![],
-            delete_segment: vec![],
-            undo: vec![],
-            new_line: vec![],
-            new_paragraph: vec![],
-            stop: vec![],
         };
         for (key, value) in toml_subset(file(language))? {
             let Value::List(phrases) = value else {
@@ -150,67 +217,61 @@ impl Table {
                     table
                         .spoken_phrases
                         .extend(spoken_counts(language).map(|count| phrase.replace("{n}", count)));
+                    let phrase = normalize_phrase(language, phrase, simplify);
+                    let (before, after) = phrase
+                        .split_once("{n}")
+                        .ok_or_else(|| format!("{phrase:?} has no {{n}}"))?;
+                    table.delete_words.push((before.into(), after.into()));
                 }
-            } else {
-                table.spoken_phrases.extend(phrases.iter().cloned());
+                continue;
             }
-            let phrases: Vec<String> = phrases
-                .iter()
-                .map(|phrase| normalize_phrase(language, phrase, simplify))
-                .collect();
-            match key.as_str() {
-                "delete_word" => table.delete_word = phrases,
-                "delete_words" => {
-                    for phrase in phrases {
-                        let (before, after) = phrase
-                            .split_once("{n}")
-                            .ok_or_else(|| format!("{phrase:?} has no {{n}}"))?;
-                        table.delete_words.push((before.into(), after.into()));
-                    }
-                }
-                "delete_segment" => table.delete_segment = phrases,
-                "undo" => table.undo = phrases,
-                "new_line" => table.new_line = phrases,
-                "new_paragraph" => table.new_paragraph = phrases,
-                "stop" => table.stop = phrases,
+
+            let command = match key.as_str() {
+                "delete_word" => Command::Edit(Intent::DeleteWords(1)),
+                "delete_segment" => Command::Edit(Intent::DeleteSegment),
+                "undo" => Command::Edit(Intent::Undo),
+                "new_line" => Command::Edit(Intent::NewLine),
+                "new_paragraph" => Command::Edit(Intent::NewParagraph),
+                "stop" => Command::Stop,
+                "backspace" => Command::Backspace,
+                "delete_sentence" => Command::DeleteSentence,
+                "delete_all" => Command::DeleteAll,
+                "redo" => Command::Redo,
+                "select_word" => Command::SelectWord,
+                "select_sentence" => Command::SelectSentence,
+                "select_all" => Command::SelectAll,
+                "copy" => Command::Copy,
+                "cut" => Command::Cut,
+                "paste" => Command::Paste,
+                "send" => Command::Send,
                 other => return Err(format!("unknown command {other:?}")),
-            }
+            };
+            table.phrases.extend(
+                phrases
+                    .iter()
+                    .map(|phrase| (normalize_phrase(language, phrase, simplify), command)),
+            );
+            table.spoken_phrases.extend(phrases);
         }
         Ok(table)
     }
 
-    fn find(&self, text: &str) -> Option<Command> {
-        let any = |phrases: &[String]| phrases.iter().any(|phrase| phrase == text);
-        let edit = Command::Edit;
-        if any(&self.stop) {
-            Some(Command::Stop)
-        } else if any(&self.delete_word) {
-            Some(edit(Intent::DeleteWords(1)))
-        } else if any(&self.delete_segment) {
-            Some(edit(Intent::DeleteSegment))
-        } else if any(&self.undo) {
-            Some(edit(Intent::Undo))
-        } else if any(&self.new_line) {
-            Some(edit(Intent::NewLine))
-        } else if any(&self.new_paragraph) {
-            Some(edit(Intent::NewParagraph))
-        } else {
-            self.delete_words.iter().find_map(|(before, after)| {
-                let n = text
-                    .strip_prefix(before.as_str())?
-                    .strip_suffix(after.as_str())?;
-                // A plain unsigned integer: parse() would also take "+2".
-                let n: usize = n
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
-                    .then(|| n.parse().ok())
-                    .flatten()
-                    .filter(|_| !n.starts_with('0'))?;
-                (2..=MAX_WORDS)
-                    .contains(&n)
-                    .then_some(edit(Intent::DeleteWords(n)))
-            })
-        }
+    fn find<'a>(&'a self, text: &'a str, stripped: bool) -> impl Iterator<Item = Command> + 'a {
+        let phrases = self.phrases.iter().filter_map(move |(phrase, command)| {
+            (phrase == text && !(stripped && matches!(command, Command::Send | Command::DeleteAll)))
+                .then_some(*command)
+        });
+        let counts = self.delete_words.iter().filter_map(move |(before, after)| {
+            let n = text.strip_prefix(before)?.strip_suffix(after)?;
+            if n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n = n.parse().ok()?;
+            (1..=MAX_WORDS)
+                .contains(&n)
+                .then_some(Command::Edit(Intent::DeleteWords(n)))
+        });
+        phrases.chain(counts)
     }
 }
 
@@ -317,7 +378,19 @@ fn normalize_phrase(language: Language, phrase: &str, simplify: &Simplify) -> St
 /// Case, accents (Spanish), punctuation and spacing do not count, and number
 /// words become digits.
 fn normalize(language: Language, text: &str, simplify: &Simplify) -> String {
-    let mut text = ComposingNormalizer::new_nfkc().normalize(text).into_owned();
+    // Compatibility forms such as superscripts and circled numbers cannot
+    // become part of a valid count.
+    let text: String = text
+        .chars()
+        .map(|c| match c {
+            '0'..='9' | '０'..='９' | '০'..='৯' => c,
+            c if c.is_numeric() => '\u{fffd}',
+            c => c,
+        })
+        .collect();
+    let mut text = ComposingNormalizer::new_nfkc()
+        .normalize(&text)
+        .into_owned();
     if chinese(language) {
         text = ComposingNormalizer::new_nfkc()
             .normalize(&simplify(&text))
@@ -333,30 +406,34 @@ fn normalize(language: Language, text: &str, simplify: &Simplify) -> String {
             'í' => 'i',
             'ó' => 'o',
             'ú' | 'ü' => 'u',
-            // Bengali digits
-            '\u{9e6}'..='\u{9ef}' => char::from(b'0' + (c as u32 - 0x9e6) as u8),
             c => c,
         })
         .collect();
     // Before punctuation becomes spacing, which would hide a sign or a point.
-    let text: String = poison_numbers(&categories, chinese(language), &text)
+    let text: String = poison_numbers(&categories, language, &text)
         .chars()
-        .map(|c| {
-            if GeneralCategoryGroup::Punctuation.contains(categories.get(c)) {
-                ' '
-            } else {
-                c
-            }
+        .map(|c| match c {
+            '\u{9e6}'..='\u{9ef}' => char::from(b'0' + (c as u32 - 0x9e6) as u8),
+            c if GeneralCategoryGroup::Punctuation.contains(categories.get(c)) => ' ',
+            c => c,
         })
         .collect();
     if chinese(language) {
         let text: String = text.split_whitespace().collect();
         return chinese_numerals(&text);
     }
-    text.split_whitespace()
+    let text = text
+        .split_whitespace()
         .map(|token| number_word(language, token).unwrap_or_else(|| token.to_owned()))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    if language == Language::Bengali {
+        text.replace(" টি", "টি")
+            .replace(" টা", "টা")
+            .replace(" টো", "টা")
+    } else {
+        text
+    }
 }
 
 /// A count is a whole unsigned integer or a number word. A digit run next to a
@@ -366,22 +443,43 @@ fn normalize(language: Language, text: &str, simplify: &Simplify) -> String {
 /// too, two digit runs with only spaces between ("2 0") are not one.
 fn poison_numbers(
     categories: &CodePointMapDataBorrowed<GeneralCategory>,
-    chinese: bool,
+    language: Language,
     text: &str,
 ) -> String {
+    let chinese = chinese(language);
     let punct = |c: Option<char>| {
         c.is_some_and(|c| GeneralCategoryGroup::Punctuation.contains(categories.get(c)) || c == '+')
+    };
+    let sign = |c: char| {
+        matches!(c, '+' | '\u{2212}' | '\u{b1}')
+            || categories.get(c) == GeneralCategory::DashPunctuation
     };
     let chars: Vec<char> = text.chars().collect();
     // Spaces do not separate a sign or a point from its digits ("- 2", "2 . 0").
     let before = |from: usize| (0..from).rev().find(|&i| !chars[i].is_whitespace());
     let after = |from: usize| (from..chars.len()).find(|&i| !chars[i].is_whitespace());
     let at_char = |at: Option<usize>| at.and_then(|i| chars.get(i).copied());
-    let digit = |at: Option<usize>| at_char(at).is_some_and(|c| c.is_ascii_digit());
+    let number = |c: char| {
+        c.is_ascii_digit()
+            || ('০'..='৯').contains(&c)
+            || (chinese && (c == '十' || chinese_digit(c).is_some()))
+    };
+    let digit = |at: Option<usize>| at_char(at).is_some_and(number);
     let mut out = String::new();
     let mut at = 0;
     while at < chars.len() {
-        if !chars[at].is_ascii_digit() {
+        if !number(chars[at]) {
+            if sign(chars[at]) {
+                let token: String = chars[at + 1..]
+                    .iter()
+                    .copied()
+                    .skip_while(|c| c.is_whitespace() || punct(Some(*c)))
+                    .take_while(|c| !c.is_whitespace() && !punct(Some(*c)))
+                    .collect();
+                if token.starts_with(number) || number_word(language, &token).is_some() {
+                    out.push('\u{fffd}');
+                }
+            }
             out.push(chars[at]);
             at += 1;
             continue;
@@ -394,15 +492,30 @@ fn poison_numbers(
         let prev = at_char(prev_at);
         let next_at = after(at);
         let next = at_char(next_at);
-        let signed = prev.is_some_and(|c| {
-            matches!(c, '+' | '\u{2212}' | '\u{b1}')
-                || categories.get(c) == GeneralCategory::DashPunctuation
-        });
-        let point_before =
-            punct(prev) && (matches!(prev, Some('.' | ',')) || digit(prev_at.and_then(&before)));
-        let point_after = punct(next) && digit(after(next_at.map_or(chars.len(), |i| i + 1)));
-        let split_run = chinese && (digit(prev_at) || digit(next_at));
-        if signed || point_before || point_after || split_run {
+        let signed = prev.is_some_and(sign);
+        let point_before = punct(prev)
+            && (matches!(prev, Some('.' | ','))
+                || digit(
+                    (0..start)
+                        .rev()
+                        .find(|&i| !chars[i].is_whitespace() && !punct(Some(chars[i]))),
+                ));
+        let point_after = punct(next)
+            && digit(
+                (at..chars.len()).find(|&i| !chars[i].is_whitespace() && !punct(Some(chars[i]))),
+            );
+        let written = |c| c == '十' || chinese_digit(c).is_some();
+        let same_script = |c: char| {
+            c.is_ascii_digit() == chars[start].is_ascii_digit()
+                && written(c) == written(chars[start])
+        };
+        let mixed = !chars[start..at].iter().copied().all(same_script);
+        let split_run = chinese
+            && [prev, next]
+                .into_iter()
+                .flatten()
+                .any(|c| number(c) && !(written(c) && written(chars[start])));
+        if signed || point_before || point_after || split_run || mixed {
             out.push('\u{fffd}');
         } else {
             out.extend(&chars[start..at]);
@@ -484,6 +597,7 @@ const BN: &[(&str, u8)] = &[
 ];
 // Include both words for two, since the natural choice depends on the phrase.
 const ZH_COUNTS: &[(&str, u8)] = &[
+    ("一", 1),
     ("二", 2),
     ("两", 2),
     ("三", 3),
@@ -514,7 +628,7 @@ fn spoken_counts(language: Language) -> impl Iterator<Item = &'static str> {
         Language::Mandarin | Language::Cantonese => ZH_COUNTS,
     };
     words.iter().filter_map(|&(word, count)| {
-        (2..=MAX_WORDS)
+        (1..=MAX_WORDS)
             .contains(&usize::from(count))
             .then_some(match word {
                 "dieciseis" => "dieciséis",
@@ -565,9 +679,8 @@ fn number_word(language: Language, token: &str) -> Option<String> {
     None
 }
 
-/// Replace each run of Chinese numerals (一二两兩三…十) by its value.
-fn chinese_numerals(text: &str) -> String {
-    let digit = |c: char| match c {
+fn chinese_digit(c: char) -> Option<u8> {
+    match c {
         '零' | '〇' => Some(0),
         '一' => Some(1),
         '二' | '两' | '兩' => Some(2),
@@ -579,7 +692,12 @@ fn chinese_numerals(text: &str) -> String {
         '八' => Some(8),
         '九' => Some(9),
         _ => None,
-    };
+    }
+}
+
+/// Replace each run of Chinese numerals (一二两兩三…十) by its value.
+fn chinese_numerals(text: &str) -> String {
+    let digit = chinese_digit;
     let numeral = |c: char| c == '十' || digit(c).is_some();
     let mut out = String::new();
     let mut rest = text;
@@ -591,9 +709,11 @@ fn chinese_numerals(text: &str) -> String {
         // 十, 十五, 二十, 二十五, or a single digit.
         let value = match run.as_slice() {
             [c] => digit(*c).or((*c == '十').then_some(10)),
-            ['十', u] => digit(*u).map(|u| 10 + u),
-            [t, '十'] => digit(*t).map(|t| t * 10),
-            [t, '十', u] => digit(*t).zip(digit(*u)).map(|(t, u)| t * 10 + u),
+            [
+                '十',
+                u @ ('一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九'),
+            ] => digit(*u).map(|u| 10 + u),
+            ['二', '十'] => Some(20),
             _ => None,
         };
         match value {
@@ -682,20 +802,13 @@ mod tests {
     fn the_bundled_files_parse_and_every_phrase_survives_normalisation() {
         for (language, _) in FILES {
             let table = Table::load(language, &(Box::new(str::to_owned) as Simplify)).unwrap();
-            for list in [
-                &table.delete_word,
-                &table.delete_segment,
-                &table.undo,
-                &table.new_line,
-                &table.new_paragraph,
-                &table.stop,
-            ] {
-                assert!(!list.is_empty(), "{language:?}");
-                assert!(
-                    list.iter()
-                        .all(|phrase| !phrase.is_empty() && !phrase.contains("{n}"))
-                );
-            }
+            assert!(!table.phrases.is_empty(), "{language:?}");
+            assert!(
+                table
+                    .phrases
+                    .iter()
+                    .all(|(phrase, _)| !phrase.is_empty() && !phrase.contains("{n}"))
+            );
             assert!(!table.delete_words.is_empty(), "{language:?}");
         }
         assert!(Commands::plain(Language::English).reviewed());
@@ -740,7 +853,7 @@ mod tests {
             ("删除十个词", "删除10个词"),
             ("删除十五个词", "删除15个词"),
             ("删除二十个词", "删除20个词"),
-            ("删除二十五个词", "删除25个词"),
+            ("删除二十五个词", "删除二十五个词"),
             ("删除三个词", "删除3个词"),
             ("一二三", "一二三"),
         ] {

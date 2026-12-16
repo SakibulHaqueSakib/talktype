@@ -12,6 +12,10 @@ delete_word = [
   "elimina la última palabra",
   "borrar una palabra",
   "borra una palabra",
+  "borra",
+  "borrar",
+  "elimina",
+  "eliminar",
 ]
 delete_words = [
   "borrar {n} palabras",
@@ -20,9 +24,28 @@ delete_words = [
   "eliminar {n} palabras",
   "elimina {n} palabras",
   "elimina las últimas {n} palabras",
+  "borra {n}",
+  "borra {n} palabra",
+  "borrar {n}",
+  "borrar {n} palabra",
+  "elimina {n}",
+  "elimina {n} palabra",
+  "eliminar {n}",
+  "eliminar {n} palabra",
 ]
 delete_segment = ["borra eso", "borrar eso", "elimina eso", "eliminar eso", "tacha eso"]
 undo = ["deshacer", "deshaz", "deshacer eso", "deshaz eso"]
 new_line = ["nueva línea", "salto de línea"]
 new_paragraph = ["nuevo párrafo", "nuevo parrafo"]
 stop = ["deja de escuchar", "para de escuchar", "detener dictado", "parar dictado", "detén el dictado"]
+delete_sentence = ["borra la última oración", "borra la última frase", "borra una oración"]
+backspace = ["retroceso", "tecla de retroceso"]
+delete_all = ["borra todo", "borrar todo", "elimina todo"]
+redo = ["rehacer", "rehaz"]
+select_word = ["selecciona la última palabra", "selecciona palabra"]
+select_sentence = ["selecciona la última oración", "selecciona la última frase"]
+select_all = ["selecciona todo"]
+copy = ["copia", "copiar"]
+cut = ["corta", "cortar"]
+paste = ["pega", "pegar"]
+send = ["envía", "enviar"]

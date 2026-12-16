@@ -38,7 +38,7 @@ fn trans(src: &str, dst: &str) -> E {
 }
 
 pub const STATE_NAMES: &[&str] = &[
-    "loading", "listening", "committed", "command", "erased", "refused", "not-command", "no-command", "finishing", "rescue",
+    "loading", "listening", "committed", "command", "erased", "refused", "refused-unclear", "refused-unsupported", "confirm", "not-command", "no-command", "finishing", "rescue",
     "error-mic", "translation", "translation-bn", "translation-command", "translation-loading",
 ];
 
@@ -51,7 +51,10 @@ pub fn hold(name: &str) -> Option<Vec<E>> {
         "committed" => vec![dict(), committed, tent("and add the budget", "en")],
         "command" => vec![dict(), cmd("delete last word")],
         "erased" => vec![dict(), res(C::Erased { text: "on Thursday".into() })],
-        "refused" => vec![dict(), res(C::Refused)],
+        "refused" => vec![dict(), res(C::Refused { reason: "Can't erase here: the text changed".into() })],
+        "refused-unclear" => vec![dict(), res(C::Refused { reason: "Command decoders disagreed".into() })],
+        "refused-unsupported" => vec![dict(), res(C::Refused { reason: "Command not supported yet".into() })],
+        "confirm" => vec![listening(Mode::Dictation, "es", None), res(C::Confirm { text: "Hold and say the same command again to confirm".into() })],
         "not-command" => vec![dict(), res(C::NotACommand { heard: "delete the next word".into() })],
         "no-command" => vec![dict(), res(C::NoCommandRecognized)],
         "finishing" => vec![dict(), E::State { state: S::Finishing }],
@@ -103,7 +106,7 @@ fn script() -> Vec<(u64, E)> {
         (0, dict()),
         (3000, res(C::NoCommandRecognized)),
         (3000, cmd("delete that")),
-        (700, res(C::Refused)),
+        (700, res(C::Refused { reason: "Can't erase here: the text changed".into() })),
         (0, dict()),
         (3000, E::State { state: S::Finishing }),
         (1000, E::State { state: S::Idle }),

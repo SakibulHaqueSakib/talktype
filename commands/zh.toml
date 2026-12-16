@@ -4,10 +4,37 @@
 # matched. Chinese numerals become digits, and spaces are ignored.
 reviewed = false
 
-delete_word = ["删除一个词", "删除上一个词", "删除最后一个词", "删掉一个词", "删除词"]
-delete_words = ["删除{n}个词", "删除最后{n}个词", "删掉{n}个词", "删除上{n}个词"]
-delete_segment = ["删除那个", "删除这句", "删除这句话", "删掉那个", "删掉这句"]
+delete_word = [
+  "删除一个词",
+  "删除上一个词",
+  "删除最后一个词",
+  "删掉一个词",
+  "删除词",
+  "删除",
+]
+delete_words = [
+  "删除{n}个词",
+  "删除最后{n}个词",
+  "删掉{n}个词",
+  "删除上{n}个词",
+  "删除{n}",
+  "删除{n}个",
+  "删掉{n}",
+  "删除最后{n}个",
+]
+delete_segment = ["删除那个", "删掉那个"]
 undo = ["撤销", "撤销那个", "撤销刚才的", "撤回"]
 new_line = ["换行", "新的一行", "新行"]
 new_paragraph = ["新段落", "换段", "另起一段"]
 stop = ["停止听写", "停止聆听", "停止录音"]
+delete_sentence = ["删除这句", "删除这句话", "删掉这句", "删除最后一句", "删除句子"]
+backspace = ["退格"]
+delete_all = ["全部删除", "删除全部"]
+redo = ["重做"]
+select_word = ["选择词", "选择最后一个词"]
+select_sentence = ["选择句子", "选择最后一句"]
+select_all = ["全选"]
+copy = ["复制"]
+cut = ["剪切"]
+paste = ["粘贴"]
+send = ["发送", "回车"]

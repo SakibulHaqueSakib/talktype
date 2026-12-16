@@ -12,7 +12,8 @@ export type SessionState =
 export type CommandOutcome =
   | { kind: "erased"; text: string }
   | { kind: "undone"; text: string }
-  | { kind: "refused" }
+  | { kind: "refused"; reason: string }
+  | { kind: "confirm"; text: string }
   | { kind: "notACommand"; heard: string }
   | { kind: "noCommandRecognized" }
   | { kind: "executed"; name: string };

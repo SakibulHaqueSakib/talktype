@@ -28,14 +28,14 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "native")]
 use talktype_core::Translation;
 use talktype_core::agc::Agc;
 use talktype_core::{
-    AudioTime, Capture, Command, Commands, CommitPolicy, Config, Event, SinkAck, TextOp,
-    TextOpKind, WakeClearance, Word,
+    Capture, Command, Commands, CommitPolicy, Config, Event, SinkAck, TextOp, TextOpKind,
+    WakeClearance, Word,
 };
 #[cfg(feature = "native")]
 use talktype_mt::OpenCc;
@@ -412,6 +412,7 @@ pub struct Session<'a> {
     copies_shown: usize,
     /// While the command key is held, or a command follows "Hey TalkType".
     command: Option<CommandKey>,
+    pending_confirmation: Option<PendingConfirmation>,
     wake: Option<wake::Run<'a>>,
     command_pre_roll: Option<command_audio::PreRoll>,
     /// Where the audio has got to, and the command key's edges not yet there.
@@ -612,6 +613,17 @@ fn focus_refusal(down: u64, up: u64, now: u64) -> Option<&'static str> {
     }
 }
 
+const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
+
+struct PendingConfirmation {
+    command: Command,
+    editor: u64,
+    generation: u64,
+    armed: Instant,
+}
+
+type CommandDecode = (String, std::result::Result<Option<String>, &'static str>);
+
 /// What the command key collects while it is down.
 #[derive(Default)]
 struct CommandKey {
@@ -804,6 +816,7 @@ impl<'a> Session<'a> {
             clock_base,
             copies_shown: 0,
             command: None,
+            pending_confirmation: None,
             // A command-only session discards audio outside the key: nothing to listen to.
             wake: models
                 .wake
@@ -893,6 +906,11 @@ impl<'a> Session<'a> {
             self.emit(Status::Level(level_of(rms)));
         }
         self.hear_wake(sink, &samples);
+        if self.pending_confirmation.as_ref().is_some_and(|pending| {
+            pending.armed.elapsed() >= CONFIRM_WINDOW || pending.editor != sink.focused()
+        }) {
+            self.pending_confirmation = None;
+        }
         if let Some(command) = &mut self.command {
             // The audio clock counts what the command heard too: the wake detector's does,
             // and core compares the two.
@@ -1084,6 +1102,9 @@ impl<'a> Session<'a> {
                 }
                 continue;
             }
+            if !words.is_empty() {
+                self.pending_confirmation = None;
+            }
             if last || !words.is_empty() {
                 self.onset_peek.mark_main();
             }
@@ -1159,6 +1180,7 @@ impl<'a> Session<'a> {
         if focused == self.editor {
             return None;
         }
+        self.pending_confirmation = None;
         self.editor = focused;
         if let Some(pre_roll) = &mut self.command_pre_roll {
             pre_roll.clear();
@@ -1175,6 +1197,12 @@ impl<'a> Session<'a> {
 
     /// Apply ops to the sink and acknowledge each one.
     fn deliver(&mut self, sink: &mut impl Sink, mut next: Option<TextOp>) {
+        if next.as_ref().is_some_and(|op| {
+            matches!(&op.kind, TextOpKind::Commit { .. })
+                || matches!(&op.kind, TextOpKind::Tentative(text) if !text.is_empty())
+        }) {
+            self.pending_confirmation = None;
+        }
         if let Some(command) = &mut self.command {
             // Typing waits for the command key to come up.
             if let Some(op) = next {
@@ -1184,6 +1212,9 @@ impl<'a> Session<'a> {
             return;
         }
         while let Some(op) = next {
+            if matches!(&op.kind, TextOpKind::Commit { .. }) {
+                self.pending_confirmation = None;
+            }
             let moved = self.focus_change(sink);
             let before = self.policy.ledger().to_owned();
             let ack = if self.policy.can_apply(&op) {
@@ -1249,6 +1280,13 @@ impl<'a> Session<'a> {
         if self.command.is_some() {
             return;
         }
+        if self.pending_confirmation.as_ref().is_some_and(|pending| {
+            pending.editor != editor
+                || pending.generation != self.policy.capture().generation
+                || pending.armed.elapsed() >= CONFIRM_WINDOW
+        }) {
+            self.pending_confirmation = None;
+        }
         if let Some(why) = cancel {
             self.emit(Status::CommandCancelled(why.into()));
         }
@@ -1290,10 +1328,18 @@ impl<'a> Session<'a> {
                 words = heard;
             }
         }
+        if !words.is_empty() {
+            self.pending_confirmation = None;
+        }
         let last = self
             .policy
             .handle(Event::CmdFinalized(capture.generation, words));
         self.deliver(sink, last);
+        // Closing pre-hold capture advances core's generation even during
+        // silence. Carry confirmation across that boundary after settling it.
+        if let Some(pending) = &mut self.pending_confirmation {
+            pending.generation = self.policy.capture().generation;
+        }
         self.new_utterance();
         self.gate = self.models.vad.as_ref().map(Gate::new);
         self.reset_level();
@@ -1312,13 +1358,27 @@ impl<'a> Session<'a> {
         slow: Duration,
         at_up: u64,
     ) {
-        let Some(mut command) = self.command.take() else {
+        self.command_up_with_decoder(sink, used, said, slow, at_up, Self::decode_command);
+    }
+
+    fn command_up_with_decoder(
+        &mut self,
+        sink: &mut impl Sink,
+        used: bool,
+        said: Option<String>,
+        slow: Duration,
+        at_up: u64,
+        decode: impl FnOnce(&Self, &[f32]) -> std::result::Result<CommandDecode, &'static str>,
+    ) {
+        let released = Instant::now();
+        let Some(command) = self.command.take() else {
             return;
         };
         let down = command.editor;
         self.deliver(sink, command.held);
         #[cfg(feature = "native")]
         self.poll_translation(sink, true);
+        let pending = self.pending_confirmation.take();
         if used || command.cancelled.is_some() {
             return;
         }
@@ -1340,33 +1400,46 @@ impl<'a> Session<'a> {
             command.pre_roll.len(),
             said.is_some()
         ));
-        let live_audio = said.is_none();
-        let mut heard = said.unwrap_or_else(|| self.hear(&command.audio).0);
         let after_wake = command.wake.is_some();
-        if after_wake {
-            heard = wake::strip_phrase(&heard);
-        }
-        let parsed = self.models.commands.parse(&heard);
-        let (heard, parsed) = if live_audio
-            && parsed.is_none()
-            && !command.pre_roll.is_empty()
-            && !command.audio.is_empty()
-        {
-            // A previous dictated phrase can be in the pre-roll. Only use a
-            // result from it if the recognizer also heard a token during the hold.
-            let down_ms = command.pre_roll.len() as u64 * 1_000 / u64::from(SAMPLE_RATE);
-            command.pre_roll.append(&mut command.audio);
-            let (with_roll, last_token) = self.hear(&command.pre_roll);
-            match self.models.commands.parse(&with_roll) {
-                Some(parsed) if last_token.is_some_and(|at| at >= down_ms) => {
-                    (with_roll, Some(parsed))
-                }
-                _ => (heard, parsed),
+        let live_audio = said.is_none();
+        let strip_wake = |heard: String| {
+            if after_wake {
+                wake::strip_phrase(&heard)
+            } else {
+                heard
             }
-        } else {
-            (heard, parsed)
         };
+        let (heard, biased) = if let Some(said) = said {
+            (strip_wake(said), Ok(None))
+        } else {
+            if !command_audio::clean_hold(&command.audio) {
+                self.emit(Status::CommandCancelled(
+                    "Hold needs speech with quiet audio at both edges".into(),
+                ));
+                return;
+            }
+            let (heard, biased) = match decode(self, &command.audio) {
+                Ok(decoded) => decoded,
+                Err(reason) => {
+                    self.emit(Status::Refused(reason.into()));
+                    return;
+                }
+            };
+            (strip_wake(heard), biased.map(|text| text.map(strip_wake)))
+        };
+        let parsed = command_audio::agreed_command(
+            &self.models.commands,
+            &heard,
+            biased.as_ref().map(Option::as_deref).map_err(|e| *e),
+        );
         self.emit(Status::Heard(heard.clone()));
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                self.emit(Status::Refused(reason.into()));
+                return;
+            }
+        };
         let Some(command) = parsed else {
             if after_wake && !heard.trim().is_empty() {
                 // Not a command: what was said is dictation after all (plan §4.1).
@@ -1383,12 +1456,37 @@ impl<'a> Session<'a> {
             self.emit(Status::CommandCancelled(why.into()));
             return;
         }
+        if live_audio
+            && !command_audio::supports_bias(self.models.lang)
+            && matches!(command, Command::Edit(_))
+        {
+            let generation = self.policy.capture().generation;
+            let confirmed = pending.is_some_and(|pending| {
+                pending.command == command
+                    && pending.editor == down
+                    && pending.generation == generation
+                    && released.duration_since(pending.armed) < CONFIRM_WINDOW
+            });
+            if !confirmed {
+                self.pending_confirmation = Some(PendingConfirmation {
+                    command,
+                    editor: down,
+                    generation,
+                    armed: Instant::now(),
+                });
+                self.emit(Status::Note(
+                    "Hold and say the same command again to confirm".into(),
+                ));
+                return;
+            }
+        }
         self.stopping |= self.run_command(sink, command);
     }
 
     /// What the command key did can't be known: its audio is dropped, and
     /// nothing runs.
     fn command_cancel(&mut self, sink: &mut impl Sink) {
+        self.pending_confirmation = None;
         if let Some(command) = self.command.take() {
             self.deliver(sink, command.held);
             #[cfg(feature = "native")]
@@ -1474,23 +1572,24 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// The command hypothesis and the start time of its last timed word.
-    fn hear(&self, audio: &[f32]) -> (String, Option<AudioTime>) {
-        if audio.is_empty() {
-            return (String::new(), None);
-        }
-        // Give the command transducer context even if the mic started at
-        // the first sound. Keep its timestamps relative to the captured audio.
-        const LEAD_IN_MS: AudioTime = 200;
-        let command_decoder = self.models.command_recognizer();
-        let recognizer = command_decoder.unwrap_or(&self.models.recognizer);
-        let mut utterance = recognizer.start();
-        let lead_in_ms = if command_decoder.is_some() {
-            utterance.accept(&[0.0; SAMPLE_RATE as usize * LEAD_IN_MS as usize / 1_000]);
-            LEAD_IN_MS
+    fn decode_command(&self, audio: &[f32]) -> std::result::Result<CommandDecode, &'static str> {
+        let heard = self.hear(&self.models.recognizer, audio);
+        let biased = if command_audio::supports_bias(self.models.lang) {
+            self.models
+                .command_recognizer()
+                .map(|decoder| Some(self.hear(decoder, audio)))
+                .ok_or("biased decoder unavailable")
         } else {
-            0
+            Ok(None)
         };
+        Ok((heard, biased))
+    }
+
+    /// Decode the full retained hold through a fresh recognizer stream.
+    fn hear(&self, recognizer: &Recognizer, audio: &[f32]) -> String {
+        const LEAD_IN: usize = SAMPLE_RATE as usize / 5;
+        let mut utterance = recognizer.start();
+        utterance.accept(&[0.0; LEAD_IN]);
         let mut agc = Agc::default();
         for chunk in audio.chunks(CHUNK) {
             let mut chunk = chunk.to_vec();
@@ -1510,23 +1609,25 @@ impl<'a> Session<'a> {
         ) {
             words = heard;
         }
-        let last_word = words
-            .last()
-            .and_then(|word| word.timestamps.as_ref())
-            .and_then(|span| span.start.checked_sub(lead_in_ms));
-        let text = words
+        words
             .iter()
             .map(|word| word.text.as_str())
             .collect::<Vec<_>>()
-            .join(" ");
-        (text, last_word)
+            .join(" ")
     }
 
     /// Carry out a command. Returns true for `stop`.
     fn run_command(&mut self, sink: &mut impl Sink, command: Command) -> bool {
-        let Command::Edit(intent) = command else {
-            self.emit(Status::Stopped);
-            return true;
+        let intent = match command {
+            Command::Edit(intent) => intent,
+            Command::Stop => {
+                self.emit(Status::Stopped);
+                return true;
+            }
+            _ => {
+                self.emit(Status::Refused("Command not supported yet".into()));
+                return false;
+            }
         };
         // Core must be on the editor that has focus.
         let moved = self.focus_change(sink);
@@ -1546,6 +1647,7 @@ impl<'a> Session<'a> {
     /// Undo the last erase or line break, as the voice command does (the
     /// overlay's Undo button).
     pub fn undo(&mut self, sink: &mut impl Sink) {
+        self.pending_confirmation = None;
         self.run_command(sink, Command::Edit(talktype_core::Intent::Undo));
     }
 
@@ -1560,6 +1662,9 @@ impl<'a> Session<'a> {
     }
 
     fn test_hypothesis(&mut self, sink: &mut impl Sink, text: &str, endpoint: bool) {
+        if !text.trim().is_empty() {
+            self.pending_confirmation = None;
+        }
         let moved = self.focus_change(sink);
         self.deliver(sink, moved);
         let capture = self.policy.capture();
@@ -1893,6 +1998,212 @@ mod tests {
         };
         timeline.drive(&mut recorder, vec![0.0; 500], 100, vec![(30_000, down())]);
         assert!(recorder.log.is_empty());
+    }
+
+    struct RecordingSink {
+        editor: u64,
+        text: String,
+        commits: Vec<String>,
+        edits: Vec<TextOpKind>,
+        edit_attempts: usize,
+    }
+
+    impl Sink for RecordingSink {
+        fn focused(&self) -> u64 {
+            self.editor
+        }
+
+        fn type_text(&mut self, _: u64, text: &str) -> std::result::Result<(), (usize, String)> {
+            self.commits.push(text.into());
+            self.text.push_str(text);
+            Ok(())
+        }
+
+        fn typed_before(&self, _: u64) -> &str {
+            &self.text
+        }
+
+        fn read_back(&mut self, editor: u64, ledger: &str, _: &str) -> String {
+            if editor == self.editor && self.text.ends_with(ledger) {
+                ledger.into()
+            } else {
+                String::new()
+            }
+        }
+
+        fn edit(&mut self, editor: u64, op: &TextOpKind) -> std::result::Result<(), String> {
+            self.edit_attempts += 1;
+            if let TextOpKind::Erase { expected, .. } = op
+                && editor == self.editor
+                && self.text.ends_with(expected)
+            {
+                self.text.truncate(self.text.len() - expected.len());
+                self.edits.push(op.clone());
+                Ok(())
+            } else {
+                Err("owned text changed".into())
+            }
+        }
+    }
+
+    fn release_models(lang: Lang, commands: Commands) -> Models {
+        let asr_dir = PathBuf::from(
+            std::env::var_os("TALKTYPE_RELEASE_TEST_EN_MODEL").expect("set the English model dir"),
+        );
+        Models {
+            lang,
+            recognizer: Recognizer::load(Lang::En, &asr_dir, asr::PAUSE_S, None).unwrap(),
+            asr_dir,
+            command_recognizer: OnceCell::from(None),
+            vad: None,
+            #[cfg(feature = "native")]
+            opencc: None,
+            commands,
+            #[cfg(feature = "native")]
+            translation: None,
+            plain: true,
+            type_at_pause_only: false,
+            wake: None,
+            listener: Arc::new(|_| {}),
+        }
+    }
+
+    fn release_fixture(models: &Models) -> (Session<'_>, RecordingSink) {
+        let mut sink = RecordingSink {
+            editor: 1,
+            text: String::new(),
+            commits: Vec::new(),
+            edits: Vec::new(),
+            edit_attempts: 0,
+        };
+        let mut session = Session::new(models, sink.editor, &sink);
+        let (spoken, suffix) = if models.lang == Lang::Yue {
+            ("我 喜歡 蘋果", "喜歡蘋果")
+        } else {
+            ("one two three", " two three")
+        };
+        session.say(&mut sink, spoken);
+        assert!(sink.text.ends_with(suffix), "{:?}", sink.text);
+        sink.commits.clear();
+        (session, sink)
+    }
+
+    fn release(
+        session: &mut Session<'_>,
+        sink: &mut RecordingSink,
+        decoded: std::result::Result<CommandDecode, &'static str>,
+    ) {
+        let editor = sink.editor;
+        session.command_down(sink, None, editor);
+        let mut audio = vec![0.0; SAMPLE_RATE as usize / 5];
+        audio[1200..2000].fill(0.1);
+        session.route(sink, audio);
+        let mut decoder_called = false;
+        session.command_up_with_decoder(sink, false, None, Duration::ZERO, editor, |_, _| {
+            decoder_called = true;
+            decoded
+        });
+        assert!(decoder_called);
+    }
+
+    #[test]
+    #[ignore = "requires the cached English ASR model for the surrounding dictation session"]
+    fn held_command_release_dispatches_only_an_agreed_edit() {
+        // Force a real collision between the English and Mandarin tables.
+        let commands = Commands::new(
+            Language::Mandarin,
+            Box::new(|text| match text {
+                "undo" => "换行".into(),
+                _ => text.into(),
+            }),
+        );
+        let models = release_models(Lang::En, commands);
+        let (mut session, mut sink) = release_fixture(&models);
+        let before = sink.text.clone();
+        for decoded in [
+            Ok(("".into(), Ok(Some("".into())))),
+            Ok(("delete two words".into(), Ok(Some("".into())))),
+            Ok(("".into(), Ok(Some("delete two words".into())))),
+            Err("plain decoder failed"),
+            Ok(("delete two words".into(), Err("biased decoder failed"))),
+            Ok(("undo".into(), Ok(Some("undo".into())))),
+            Ok((
+                "delete two words".into(),
+                Ok(Some("delete twelve words".into())),
+            )),
+            Ok(("delete two words".into(), Ok(Some("delete that".into())))),
+        ] {
+            release(&mut session, &mut sink, decoded);
+            assert_eq!(sink.edit_attempts, 0);
+            assert!(sink.edits.is_empty());
+            assert!(sink.commits.is_empty());
+            assert_eq!(sink.text, before);
+        }
+        release(
+            &mut session,
+            &mut sink,
+            Ok(("delete two words".into(), Ok(Some("erase 2".into())))),
+        );
+        assert_eq!(sink.edit_attempts, 1);
+        assert_eq!(sink.edits.len(), 1);
+        assert!(matches!(&sink.edits[0], TextOpKind::Erase { expected, .. }
+            if expected == " two three"));
+        assert_eq!(sink.text, before.trim_end_matches(" two three"));
+        assert!(sink.commits.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the cached English ASR model for the surrounding dictation session"]
+    fn held_command_release_confirms_plain_only_edits_and_expires_pending_holds() {
+        for (lang, two, one) in [
+            (Lang::Es, "borra dos palabras", "borra una palabra"),
+            (Lang::Yue, "删走兩個詞", "删走一個詞"),
+        ] {
+            let models = release_models(lang, commands(lang).unwrap());
+            let say = |session: &mut Session<'_>, sink: &mut RecordingSink, text: &str| {
+                release(session, sink, Ok((text.into(), Ok(None))));
+            };
+
+            let (mut session, mut sink) = release_fixture(&models);
+            say(&mut session, &mut sink, two);
+            assert!(sink.edits.is_empty());
+            say(&mut session, &mut sink, two);
+            assert_eq!(sink.edits.len(), 1);
+
+            let (mut session, mut sink) = release_fixture(&models);
+            say(&mut session, &mut sink, two);
+            session.pending_confirmation.as_mut().unwrap().armed -= CONFIRM_WINDOW;
+            say(&mut session, &mut sink, two);
+            assert!(sink.edits.is_empty());
+            say(&mut session, &mut sink, one);
+            assert!(sink.edits.is_empty());
+            assert_eq!(
+                session.pending_confirmation.as_ref().unwrap().command,
+                Command::Edit(Intent::DeleteWords(1))
+            );
+            say(&mut session, &mut sink, two);
+            assert!(sink.edits.is_empty());
+            session.say(&mut sink, "four");
+            assert!(!sink.commits.is_empty());
+            say(&mut session, &mut sink, two);
+            assert!(sink.edits.is_empty());
+
+            sink.editor = 2;
+            session.route(&mut sink, vec![0.0]);
+            sink.editor = 1;
+            session.route(&mut sink, vec![0.0]);
+            assert!(session.pending_confirmation.is_none());
+            say(&mut session, &mut sink, two);
+            assert!(sink.edits.is_empty());
+
+            let (mut session, mut sink) = release_fixture(&models);
+            say(&mut session, &mut sink, two);
+            sink.text.push_str(" external");
+            say(&mut session, &mut sink, two);
+            assert!(sink.edits.is_empty());
+            assert!(sink.commits.is_empty());
+            assert_eq!(session.policy.refusal(), Some("owned text changed"));
+        }
     }
 
     #[test]
